@@ -1,0 +1,15 @@
+[package]
+name = "portico-rdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ironrdp-core.workspace = true
+ironrdp-pdu.workspace = true
+
+[lints]
+workspace = true

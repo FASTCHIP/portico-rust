@@ -18,3 +18,12 @@ native/rdp/*-x64/
 *.rpm
 *.log
 __pycache__/
+/target/
+/.cargo-local/
+/.hermes/
+/.hermes.md
+/docs/plans/rdp-first.md
+*.sam
+*.der
+*.crt
+*.pdb
