@@ -1,0 +1,28 @@
+[package]
+name = "portico-rdp-auth-proof"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+# Isolate IronRDP's current prerelease RSA stack from the SSH workspace.
+[workspace]
+
+[dependencies]
+ironrdp-core = { version = "=0.3.1", features = ["std"] }
+ironrdp-pdu = { version = "=0.11.0", features = ["std"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+ironrdp-blocking = "=0.12.0"
+ironrdp-connector = "=0.12.0"
+ironrdp-session = "=0.13.0"
+ironrdp-graphics = "=0.11.0"
+picky-asn1-der = "0.5"
+picky-asn1-x509 = "0.15"
+
+[dev-dependencies]
+rcgen = "=0.14.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+# The production GUI modules in the included gate are intentionally not features of this QA crate.
+unexpected_cfgs = {level="warn",check-cfg=['cfg(feature, values("desktop-session"))']}

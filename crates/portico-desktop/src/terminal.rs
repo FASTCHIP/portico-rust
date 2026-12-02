@@ -1,0 +1,344 @@
+pub(crate) mod mouse;
+use crate::vt::Terminal;
+use eframe::egui::{self, Align2, Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
+use portico_model::palette::Palette;
+
+pub(crate) struct TerminalAction {
+    pub geometry: (u16, u16),
+    pub input: Vec<u8>,
+    pub clicked: bool,
+}
+
+impl Terminal {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: Palette,
+        font_size: u8,
+        ssh: Option<portico_model::Language>,
+        interactive: bool,
+        focus_on_open: bool,
+    ) -> TerminalAction {
+        let size = self.mouse.size(font_size);
+        let font = FontId::monospace(f32::from(size));
+        let (w, h) = ui.fonts_mut(|f| {
+            (
+                f.glyph_width(&font, 'M').max(1.0),
+                f.row_height(&font).max(1.0),
+            )
+        });
+        let width = ui.available_width().max(1.0);
+        let height = ui.available_height().max(1.0);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(width, height),
+            if ssh.is_some() {
+                Sense::click_and_drag()
+            } else {
+                Sense::click()
+            },
+        );
+        if interactive && (response.clicked() || response.secondary_clicked() || focus_on_open) {
+            response.request_focus();
+        }
+        if interactive && response.has_focus() {
+            ui.memory_mut(|mem| {
+                mem.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
+        }
+        let rect = rect.shrink(4.0);
+        let cols = ((rect.width() / w) as u16).clamp(2, 500);
+        let rows = ((rect.height() / h) as u16).clamp(2, 300);
+        let mut input = Vec::new();
+        self.resize(cols, rows);
+        if response.hovered() {
+            let wheel = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|event| {
+                        if let Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                            ..
+                        } = event
+                        {
+                            if modifiers.ctrl || modifiers.command || modifiers.shift {
+                                return None;
+                            }
+                            Some(
+                                delta.y
+                                    * match unit {
+                                        egui::MouseWheelUnit::Point => 1.0,
+                                        egui::MouseWheelUnit::Line => h * 3.0,
+                                        egui::MouseWheelUnit::Page => h * f32::from(rows),
+                                    },
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .sum::<f32>()
+            });
+            if wheel != 0.0 {
+                let lines = (wheel.abs() / h).ceil() as usize;
+                self.scroll = if wheel > 0.0 {
+                    self.scroll.saturating_add(lines)
+                } else {
+                    self.scroll.saturating_sub(lines)
+                };
+            }
+        }
+        self.apply_scroll();
+        let mut mouse = std::mem::take(&mut self.mouse);
+        let using_dialog = if let Some(language) = ssh.filter(|_| interactive) {
+            mouse.handle(
+                &response,
+                rect,
+                (w, h),
+                self,
+                language,
+                font_size,
+                &mut input,
+            )
+        } else {
+            mouse.deactivate();
+            false
+        };
+        self.mouse = mouse;
+        if interactive && response.has_focus() && !using_dialog {
+            let mode = self.screen().application_cursor();
+            let bracketed = self.screen().bracketed_paste();
+            ui.input(|i| {
+                for event in &i.events {
+                    if let Event::Paste(text) = event
+                        && bracketed
+                    {
+                        input.extend_from_slice(b"\x1b[200~");
+                        input.extend_from_slice(text.as_bytes());
+                        input.extend_from_slice(b"\x1b[201~");
+                    } else {
+                        append_input(&mut input, event, mode);
+                    }
+                }
+            });
+            if !input.is_empty() {
+                self.scroll = 0;
+            }
+        }
+        self.apply_scroll();
+        let screen = self.screen();
+        let origin = screen.scrollback_len().saturating_sub(screen.scrollback());
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        for row in 0..rows {
+            for col in 0..cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let pos = rect.min + Vec2::new(f32::from(col) * w, f32::from(row) * h);
+                let mut fg = ansi(cell.fgcolor(), palette.text);
+                let mut bg = ansi(cell.bgcolor(), palette.panel);
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if let Some(active) = self
+                    .find
+                    .as_ref()
+                    .and_then(|f| f.paint_hit(crate::find::Pos(origin + usize::from(row), col)))
+                {
+                    bg = if active {
+                        Color32::from_rgb(255, 170, 60)
+                    } else {
+                        Color32::from_rgb(150, 205, 255)
+                    };
+                    fg = Color32::BLACK;
+                }
+                if ssh.is_some() && self.mouse.selected((row, col)) {
+                    bg = Color32::from_rgb(90, 160, 230);
+                    fg = Color32::BLACK;
+                }
+                let span = if cell.is_wide() { 2.0 * w } else { w };
+                if bg != crate::rgb(palette.panel) {
+                    painter.rect_filled(Rect::from_min_size(pos, Vec2::new(span, h)), 0.0, bg);
+                }
+                if cell.has_contents() {
+                    painter.text(pos, Align2::LEFT_TOP, cell.contents(), font.clone(), fg);
+                }
+                if cell.underline() {
+                    painter.hline(pos.x..=pos.x + span, pos.y + h - 1.0, Stroke::new(1.0, fg));
+                }
+            }
+        }
+        if interactive && !screen.hide_cursor() && self.scroll == 0 {
+            let (row, col) = screen.cursor_position();
+            let pos = rect.min + Vec2::new(f32::from(col) * w, f32::from(row) * h);
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(pos.x, pos.y + h - 2.0), Vec2::new(w, 2.0)),
+                0.0,
+                crate::rgb(palette.text),
+            );
+        }
+        TerminalAction {
+            clicked: response.clicked() || response.clicked_by(egui::PointerButton::Secondary),
+            geometry: (cols, rows),
+            input,
+        }
+    }
+}
+
+fn append_input(buf: &mut Vec<u8>, event: &Event, app_cursor: bool) {
+    match event {
+        Event::Text(text) | Event::Paste(text) => buf.extend_from_slice(text.as_bytes()),
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            let ctrl = modifiers.ctrl && !modifiers.alt;
+            let table = [
+                Key::A,
+                Key::B,
+                Key::C,
+                Key::D,
+                Key::E,
+                Key::F,
+                Key::G,
+                Key::H,
+                Key::I,
+                Key::J,
+                Key::K,
+                Key::L,
+                Key::M,
+                Key::N,
+                Key::O,
+                Key::P,
+                Key::Q,
+                Key::R,
+                Key::S,
+                Key::T,
+                Key::U,
+                Key::V,
+                Key::W,
+                Key::X,
+                Key::Y,
+                Key::Z,
+            ];
+            if ctrl && let Some(n) = table.iter().position(|k| k == key) {
+                if !(modifiers.shift && matches!(key, Key::T | Key::V | Key::F)) {
+                    buf.push((n + 1) as u8);
+                }
+                return;
+            }
+            let seq: &[u8] = match key {
+                Key::Enter => b"\r",
+                Key::Tab if modifiers.shift => b"\x1b[Z",
+                Key::Tab => b"\t",
+                Key::Backspace => b"\x7f",
+                Key::Escape => b"\x1b",
+                Key::ArrowUp => {
+                    if app_cursor {
+                        b"\x1bOA"
+                    } else {
+                        b"\x1b[A"
+                    }
+                }
+                Key::ArrowDown => {
+                    if app_cursor {
+                        b"\x1bOB"
+                    } else {
+                        b"\x1b[B"
+                    }
+                }
+                Key::ArrowRight => {
+                    if app_cursor {
+                        b"\x1bOC"
+                    } else {
+                        b"\x1b[C"
+                    }
+                }
+                Key::ArrowLeft => {
+                    if app_cursor {
+                        b"\x1bOD"
+                    } else {
+                        b"\x1b[D"
+                    }
+                }
+                Key::Home => b"\x1b[H",
+                Key::End => b"\x1b[F",
+                Key::Delete => b"\x1b[3~",
+                Key::Insert => b"\x1b[2~",
+                Key::PageUp => b"\x1b[5~",
+                Key::PageDown => b"\x1b[6~",
+                Key::F1 => b"\x1bOP",
+                Key::F2 => b"\x1bOQ",
+                Key::F3 => b"\x1bOR",
+                Key::F4 => b"\x1bOS",
+                Key::F5 => b"\x1b[15~",
+                Key::F6 => b"\x1b[17~",
+                Key::F7 => b"\x1b[18~",
+                Key::F8 => b"\x1b[19~",
+                Key::F9 => b"\x1b[20~",
+                Key::F10 => b"\x1b[21~",
+                Key::F11 => b"\x1b[23~",
+                Key::F12 => b"\x1b[24~",
+                _ => b"",
+            };
+            buf.extend_from_slice(seq);
+        }
+        _ => {}
+    }
+}
+fn ansi(color: vt100::Color, default: u32) -> Color32 {
+    const BASIC: [u32; 16] = [
+        0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5, 0x666666,
+        0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+    ];
+    match color {
+        vt100::Color::Default => crate::rgb(default),
+        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+        vt100::Color::Idx(i @ 0..=15) => crate::rgb(BASIC[usize::from(i)]),
+        vt100::Color::Idx(i @ 16..=231) => {
+            let n = i - 16;
+            let x = [0, 95, 135, 175, 215, 255];
+            Color32::from_rgb(
+                x[usize::from(n / 36)],
+                x[usize::from(n / 6 % 6)],
+                x[usize::from(n % 6)],
+            )
+        }
+        vt100::Color::Idx(i) => Color32::from_gray(8 + (i - 232) * 10),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_ctrl_and_application_cursor_encode_to_bytes() {
+        let mut bytes = vec![];
+        append_input(&mut bytes, &Event::Text("Я".into()), false);
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        append_input(&mut bytes, &key(Key::Enter, egui::Modifiers::NONE), false);
+        append_input(&mut bytes, &key(Key::ArrowUp, egui::Modifiers::NONE), true);
+        append_input(&mut bytes, &key(Key::C, egui::Modifiers::CTRL), false);
+        assert_eq!(bytes, b"\xd0\xaf\r\x1bOA\x03");
+    }
+}

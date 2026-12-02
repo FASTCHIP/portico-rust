@@ -1,0 +1,135 @@
+{
+  "AccessKit/accesskit": {
+    "1bbcf100942bac96c2c3a4a91cb67b0b20201a24": {
+      "LICENSE-APACHE": {
+        "git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      },
+      "LICENSE.chromium": {
+        "git_blob": "a32e00ce6be3620adca152e53734f7de8fda38cf"
+      }
+    },
+    "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969": {
+      "LICENSE-APACHE": {
+        "git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      },
+      "LICENSE.chromium": {
+        "git_blob": "a32e00ce6be3620adca152e53734f7de8fda38cf"
+      }
+    }
+  },
+  "Devolutions/IronRDP": {
+    "b13befa0db86f48f523a0b2b007e399f9811e0ec": {
+      "LICENSE-APACHE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      }
+    },
+    "e899a8261170063ef995e6d337ea873da2e449e2": {
+      "LICENSE-APACHE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      }
+    }
+  },
+  "DoumanAsh/clipboard-win": {
+    "ed27008ae5d1f10cfbb266de039f0fb35fd05a56": {
+      "LICENSE": {
+        "git_blob": "36b7cd93cdfbac762f5be4c6ce276df2ea6305c2"
+      }
+    }
+  },
+  "aclysma/profiling": {
+    "8271551172eb6fa4cba47369aedd93790c623df9": {
+      "LICENSE-APACHE": {
+        "git_blob": "139dce95d473c201a8561ef17536314d8b8cda65"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d"
+      }
+    }
+  },
+  "brendanzab/gl-rs": {
+    "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e": {
+      "LICENSE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    },
+    "f150967b1c44ae888e6676f93f639ebc82771bdc": {
+      "LICENSE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    }
+  },
+  "devolutions/sspi-rs": {
+    "b21f4581a880cfb5eb096d95c64d0dcea5229158": {
+      "LICENSE-APACHE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      }
+    }
+  },
+  "emilk/egui": {
+    "6f15dc0e16b26edce1fc2a05212eaf7e749c1d05": {
+      "LICENSE-APACHE": {
+        "git_blob": "11069edd79019f7dafbe3138841cf289209270dd"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "673ea5f0505d6fa65c6a2b6a753c93b8e19d11b9"
+      }
+    }
+  },
+  "kobzol/rust-delegate": {
+    "b129d4cbf4cc499eff7743365dcb0fe5d8d2e820": {
+      "LICENSE-APACHE": {
+        "git_blob": "8dada3edaf50dbc082c9a125058f25def75e625a"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "688d43f92fad946c826ac49c4edf7ec280fdad66"
+      }
+    }
+  },
+  "rusticata/asn1-rs": {
+    "a20e5f7319c896737ad0f2557037817b91ad854f": {
+      "LICENSE-APACHE": {
+        "git_blob": "16fe87b06e802f094b3fbb0894b137bca2b16ef1"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "290e7b9be19d39a81c8eb24c75a6b5f1e57fea71"
+      }
+    }
+  },
+  "warp-tech/russh": {
+    "183a22e8f8f490fa09b6eb7bd044ef99d8c4414f": {
+      "LICENSE.txt": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    },
+    "3d09c20c52a542ffa327723d3a44cb1edd9b0ca4": {
+      "LICENSE-2.0.txt": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    },
+    "4977b1afba8802137ac93f3e2c8bf916c35f437c": {
+      "LICENSE.txt": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    },
+    "907c732562c5732aad6c140dba958eafddc41ba0": {
+      "LICENSE.txt": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    }
+  }
+}

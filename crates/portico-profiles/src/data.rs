@@ -1,0 +1,431 @@
+use std::collections::{BTreeSet, HashSet};
+
+use portico_model::{AccountMeta, ProfileDraft, ProfileMeta, Protocol, Settings};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{Error, Result, vault::Credential};
+
+pub(crate) const MAX_ROWS: usize = 25_000;
+pub(crate) const EXPORT_FORMAT: &str = "portico-rust-sessions-v1";
+
+fn nullable<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Credential>, D::Error> {
+    Option::deserialize(d)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Profile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<Box<portico_model::GatewayRef>>,
+
+    pub id: String,
+    pub fields: SessionFields,
+    #[serde(deserialize_with = "nullable")]
+    pub password: Option<Credential>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Account {
+    pub meta: AccountMeta,
+    pub password: Credential,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Database {
+    pub version: u8,
+    pub profiles: Vec<Profile>,
+    pub accounts: Vec<Account>,
+    pub folders: BTreeSet<String>,
+    pub settings: Settings,
+}
+
+impl Default for Database {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            profiles: Vec::new(),
+            accounts: Vec::new(),
+            folders: BTreeSet::new(),
+            settings: Settings::default(),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pins {
+    pub version: u8,
+    pub entries: Vec<Pin>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pin {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+}
+
+/// Only portable session metadata: no accounts, credentials, pins, settings or local IDs.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataExport {
+    pub(crate) format: String,
+    pub(crate) folders: BTreeSet<String>,
+    pub(crate) sessions: Vec<SessionFields>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionFields {
+    pub name: String,
+    pub folder: String,
+    pub protocol: ProtocolKey,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ProtocolKey {
+    Ssh,
+    Telnet,
+    Rdp,
+}
+
+impl From<Protocol> for ProtocolKey {
+    fn from(p: Protocol) -> Self {
+        match p {
+            Protocol::Ssh => Self::Ssh,
+            Protocol::Telnet => Self::Telnet,
+            Protocol::Rdp => Self::Rdp,
+        }
+    }
+}
+
+impl From<ProtocolKey> for Protocol {
+    fn from(p: ProtocolKey) -> Self {
+        match p {
+            ProtocolKey::Ssh => Self::Ssh,
+            ProtocolKey::Telnet => Self::Telnet,
+            ProtocolKey::Rdp => Self::Rdp,
+        }
+    }
+}
+
+impl SessionFields {
+    pub fn from_draft(draft: ProfileDraft) -> Result<Self> {
+        let fields = Self {
+            name: draft.name.trim().into(),
+            folder: folder_path(&draft.folder)?,
+            protocol: draft.protocol.into(),
+            host: draft.host.trim().into(),
+            port: draft.port,
+            username: draft.username,
+        };
+        fields.validate()?;
+        Ok(fields)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        check_name(&self.name, 1024)?;
+        if folder_path(&self.folder)? != self.folder {
+            return Err(Error::InvalidInput("folder"));
+        }
+        check_host(&self.host, self.port)?;
+        check_username(&self.username, false)
+    }
+
+    pub fn matches(&self, protocol: Protocol, host: &str, port: u16, username: &str) -> bool {
+        self.protocol == protocol.into()
+            && self.host == host
+            && self.port == port
+            && self.username == username
+    }
+
+    pub fn password_binding(
+        &self,
+        id: &str,
+        gateway: Option<&portico_model::GatewayRef>,
+    ) -> Vec<u8> {
+        if let Some(g) = gateway {
+            return serde_json::to_vec(&(
+                "portico.profile.jump.v1",
+                id,
+                g,
+                self.protocol,
+                &self.host,
+                self.port,
+                &self.username,
+            ))
+            .expect("primitive fields");
+        }
+        // Metadata only; domain separator and exact destination prevent ciphertext transplant.
+        serde_json::to_vec(&(
+            "portico.profile.password.v1",
+            id,
+            self.protocol,
+            &self.host,
+            self.port,
+            &self.username,
+        ))
+        .expect("serializing a primitive tuple cannot fail")
+    }
+
+    pub fn supports_book(&self) -> bool {
+        matches!(self.protocol, ProtocolKey::Ssh | ProtocolKey::Rdp)
+    }
+}
+
+impl Profile {
+    pub fn meta(&self) -> ProfileMeta {
+        let f = &self.fields;
+        ProfileMeta {
+            gateway: self.gateway.clone(),
+            id: self.id.clone(),
+            name: f.name.clone(),
+            folder: f.folder.clone(),
+            protocol: f.protocol.into(),
+            host: f.host.clone(),
+            port: f.port,
+            username: f.username.clone(),
+            has_password: self.password.is_some(),
+        }
+    }
+
+    pub fn use_password<T>(&self, callback: impl FnOnce(Option<&str>) -> T) -> Result<T> {
+        if let Some(credential) = &self.password {
+            credential.use_for(
+                &self
+                    .fields
+                    .password_binding(&self.id, self.gateway.as_deref()),
+                |value| callback(Some(value)),
+            )
+        } else {
+            Ok(callback(None))
+        }
+    }
+}
+
+pub(crate) fn account_binding(meta: &AccountMeta) -> Vec<u8> {
+    serde_json::to_vec(&("portico.account.password.v1", &meta.id, &meta.username))
+        .expect("serializing a string tuple cannot fail")
+}
+
+pub(crate) fn validate_database(db: &Database) -> Result<()> {
+    if db.version != 1 || !db.settings.valid() {
+        return Err(Error::InvalidStore);
+    }
+    if db.profiles.len() > MAX_ROWS || db.accounts.len() > MAX_ROWS || db.folders.len() > MAX_ROWS {
+        return Err(Error::Limit);
+    }
+    let mut ids = HashSet::new();
+    for row in &db.profiles {
+        check_id(&row.id)?;
+        if !ids.insert(&row.id) {
+            return Err(Error::InvalidStore);
+        }
+        row.fields.validate()?;
+        if row.password.is_some() {
+            check_username(&row.fields.username, true)?;
+        }
+    }
+    let by_id: std::collections::HashMap<_, _> =
+        db.profiles.iter().map(|p| (p.id.as_str(), p)).collect();
+    for row in &db.profiles {
+        if let Some(g) = &row.gateway {
+            let peer = by_id
+                .get(g.id.as_str())
+                .ok_or(Error::InvalidInput("SSH gateway in use or missing"))?;
+            if row.fields.protocol != ProtocolKey::Ssh
+                || row.id == g.id
+                || peer.gateway.is_some()
+                || !peer
+                    .fields
+                    .matches(Protocol::Ssh, &g.host, g.port, &g.username)
+                || (row.fields.host == g.host && row.fields.port == g.port)
+            {
+                return Err(Error::InvalidInput("SSH gateway identity or chain"));
+            }
+        }
+    }
+    let mut names = HashSet::new();
+    for account in &db.accounts {
+        let meta = &account.meta;
+        check_id(&meta.id)?;
+        check_username(&meta.username, true)?;
+        check_name(&meta.name, 160)?;
+        if !ids.insert(&meta.id) || !names.insert(meta.name.to_lowercase()) {
+            return Err(Error::InvalidStore);
+        }
+    }
+    for folder in &db.folders {
+        if folder.is_empty() || folder_path(folder)? != *folder {
+            return Err(Error::InvalidInput("folder"));
+        }
+    }
+    if folder_set(db).len() > MAX_ROWS {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_pins(pins: &Pins) -> Result<()> {
+    if pins.version != 1 || pins.entries.len() > MAX_ROWS {
+        return Err(Error::InvalidStore);
+    }
+    let mut endpoints = HashSet::new();
+    for pin in &pins.entries {
+        check_host(&pin.host, pin.port)?;
+        check_fingerprint(&pin.fingerprint)?;
+        if !endpoints.insert((&pin.host, pin.port)) {
+            return Err(Error::InvalidStore);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_fingerprint(fp: &str) -> Result<()> {
+    let b64 = fp
+        .strip_prefix("SHA256:")
+        .ok_or(Error::InvalidInput("SSH fingerprint"))?;
+    if b64.len() != 43
+        || !b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        || !b"AEIMQUYcgkosw048".contains(&b64.as_bytes()[42])
+    {
+        return Err(Error::InvalidInput("SSH fingerprint"));
+    }
+    Ok(())
+}
+
+pub(crate) fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+pub(crate) fn check_id(id: &str) -> Result<()> {
+    if id.len() != 36
+        || !Uuid::parse_str(id).is_ok_and(|uuid| {
+            uuid.get_version_num() == 4
+                && uuid.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == id
+        })
+    {
+        return Err(Error::InvalidInput("identifier"));
+    }
+    Ok(())
+}
+
+pub(crate) fn account_index(db: &Database, id: &str) -> Result<usize> {
+    check_id(id)?;
+    db.accounts
+        .iter()
+        .position(|a| a.meta.id == id)
+        .ok_or(Error::NotFound)
+}
+
+pub(crate) fn profile_index(db: &Database, id: &str) -> Result<usize> {
+    check_id(id)?;
+    db.profiles
+        .iter()
+        .position(|r| r.id == id)
+        .ok_or(Error::NotFound)
+}
+
+pub(crate) fn check_name(name: &str, max_chars: usize) -> Result<()> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.chars().count() > max_chars
+        || !name.chars().all(safe_text)
+    {
+        return Err(Error::InvalidInput("name"));
+    }
+    Ok(())
+}
+
+fn safe_text(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(crate) fn check_username(username: &str, required: bool) -> Result<()> {
+    if (required && username.trim().is_empty())
+        || username.chars().count() > 256
+        || !username.chars().all(safe_text)
+    {
+        return Err(Error::InvalidInput("username"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_host(host: &str, port: u16) -> Result<()> {
+    if port == 0
+        || host.is_empty()
+        || host.len() > 255
+        || !host.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'[' | b']' | b'-')
+        })
+    {
+        return Err(Error::InvalidInput("endpoint"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_segment(segment: &str) -> Result<()> {
+    if matches!(segment, "." | "..") || segment.contains(['/', '\\']) {
+        return Err(Error::InvalidInput("folder segment"));
+    }
+    check_name(segment, 1024)
+}
+
+pub(crate) fn folder_path(path: &str) -> Result<String> {
+    if path.chars().count() > 2048 {
+        return Err(Error::Limit);
+    }
+    let parts: Vec<_> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    if parts.len() > 32 {
+        return Err(Error::Limit);
+    }
+    for part in &parts {
+        check_segment(part)?;
+    }
+    Ok(parts.join("/"))
+}
+
+pub(crate) fn within(path: &str, parent: &str) -> bool {
+    path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+pub(crate) fn join_folder(parent: &str, segment: &str) -> String {
+    if parent.is_empty() {
+        segment.into()
+    } else {
+        format!("{parent}/{segment}")
+    }
+}
+
+pub(crate) fn folder_set(db: &Database) -> BTreeSet<&str> {
+    let mut folders = BTreeSet::new();
+    for path in db
+        .folders
+        .iter()
+        .chain(db.profiles.iter().map(|r| &r.fields.folder))
+    {
+        if !path.is_empty() {
+            for (i, _) in path.match_indices('/') {
+                folders.insert(&path[..i]);
+            }
+            folders.insert(path);
+        }
+    }
+    folders
+}

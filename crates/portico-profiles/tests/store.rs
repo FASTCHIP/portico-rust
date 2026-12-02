@@ -1,0 +1,822 @@
+use std::fs;
+
+use portico_model::{
+    Language, PasswordChange, ProfileDraft, ProfileMeta, Protocol, Settings, Theme,
+};
+use portico_profiles::{Error, MetadataExport, Store};
+
+const DB: &str = "profiles-v1.json";
+const PINS: &str = "ssh-pins-v1.json";
+const HOST: &str = "example.invalid";
+const USER: &str = "ДОМЕН\\оператор";
+const KEY_1: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const KEY_2: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBE";
+
+fn draft() -> ProfileDraft {
+    ProfileDraft {
+        gateway: None,
+        id: None,
+        name: "Профиль".into(),
+        folder: "Сеансы/Лаборатория".into(),
+        protocol: Protocol::Ssh,
+        host: HOST.into(),
+        port: 22,
+        username: USER.into(),
+    }
+}
+
+fn edit(profile: &ProfileMeta) -> ProfileDraft {
+    ProfileDraft {
+        gateway: profile.gateway.clone(),
+        id: Some(profile.id.clone()),
+        name: profile.name.clone(),
+        folder: profile.folder.clone(),
+        protocol: profile.protocol,
+        host: profile.host.clone(),
+        port: profile.port,
+        username: profile.username.clone(),
+    }
+}
+
+fn fixture() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("portico-profiles-test-")
+        .tempdir()
+        .unwrap()
+}
+
+#[test]
+fn jump_profile_survives_restart_and_refuses_unsafe_graph_changes() {
+    let tmp = fixture();
+    let mut s = Store::open(tmp.path()).unwrap();
+    let mut g = draft();
+    g.host = "gateway.invalid".into();
+    let gateway = s.save_profile(g, PasswordChange::Clear).unwrap();
+    let mut target = draft();
+    target.gateway = Some(portico_model::GatewayRef::from_profile(&gateway));
+    let t = s.save_profile(target, PasswordChange::Clear).unwrap();
+    assert_eq!(
+        t.gateway.as_ref(),
+        Some(&portico_model::GatewayRef::from_profile(&gateway))
+    );
+    drop(s);
+    let mut s = Store::open(tmp.path()).unwrap();
+    assert!(s.snapshot().profiles.contains(&t));
+    assert!(s.export_metadata().is_err());
+    assert!(s.delete_profile(&gateway.id).is_err());
+    let mut modified = edit(&gateway);
+    modified.port = 2200;
+    assert!(s.save_profile(modified, PasswordChange::Clear).is_err());
+    let mut cycle = edit(&gateway);
+    cycle.gateway = Some(portico_model::GatewayRef::from_profile(&t));
+    assert!(s.save_profile(cycle, PasswordChange::Clear).is_err());
+    let mut invalid = edit(&t);
+    invalid.gateway = Some(portico_model::GatewayRef::from_profile(&t));
+    assert!(
+        s.save_profile(invalid.clone(), PasswordChange::Clear)
+            .is_err()
+    );
+    invalid.protocol = Protocol::Rdp;
+    invalid.gateway = Some(portico_model::GatewayRef::from_profile(&gateway));
+    assert!(s.save_profile(invalid, PasswordChange::Clear).is_err());
+    assert_eq!(s.snapshot().profiles.len(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn jump_credential_is_bound_to_route_and_export_refuses_before_writing() {
+    use portico_model::{GatewayRef, SecretText};
+    use portico_profiles::adapter::ExportFormat;
+    let tmp = fixture();
+    let mut s = Store::open(tmp.path()).unwrap();
+    let mut gateway = draft();
+    gateway.host = "gw.invalid".into();
+    let g = s.save_profile(gateway, PasswordChange::Clear).unwrap();
+    let mut target = draft();
+    target.gateway = Some(GatewayRef::from_profile(&g));
+    let dest = s
+        .save_profile(
+            target,
+            PasswordChange::New(SecretText::new("disposable-test-only".into())),
+        )
+        .unwrap();
+    let mut direct = edit(&dest);
+    direct.gateway = None;
+    assert!(matches!(
+        s.save_profile(direct, PasswordChange::Keep),
+        Err(Error::ConsentRequired)
+    ));
+    for (name, fmt) in [
+        ("native.json", ExportFormat::NativeJson),
+        ("legacy.json", ExportFormat::PorticoJson),
+    ] {
+        let path = tmp.path().join(name);
+        assert!(s.export_metadata_file(&path, fmt).is_err());
+        assert!(!path.exists());
+    }
+    drop(s);
+    let path = tmp.path().join(DB);
+    let mut db: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    db["profiles"][1].as_object_mut().unwrap().remove("gateway");
+    let bytes = serde_json::to_vec(&db).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        Store::open(tmp.path()),
+        Err(Error::CredentialLocked)
+    ));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+#[test]
+fn appearance_reads_legacy_settings_and_round_trips_independently() {
+    use portico_model::UiFontWeight;
+    let tmp = fixture();
+    let base: Settings =
+        serde_json::from_str(r#"{"theme":"dark","font_size":20,"language":"en"}"#).unwrap();
+    assert_eq!(
+        (base.ui_scale_percent, base.ui_font_weight),
+        (100, UiFontWeight::Regular)
+    );
+    let mut store = Store::open(tmp.path()).unwrap();
+    for scale in [80, 90, 100, 110, 125, 150] {
+        for weight in [
+            UiFontWeight::Light,
+            UiFontWeight::Regular,
+            UiFontWeight::Bold,
+        ] {
+            let s = Settings {
+                theme: Theme::BlackGreen,
+                ui_scale_percent: scale,
+                ui_font_weight: weight,
+                ..base.clone()
+            };
+            store.save_settings(s.clone()).unwrap();
+            drop(store);
+            store = Store::open(tmp.path()).unwrap();
+            assert_eq!(store.snapshot().settings, s);
+            assert_eq!(serde_json::to_value(&s).unwrap()["theme"], "black-green");
+        }
+    }
+    let kept = store.snapshot().settings;
+    for bad in [0, 79, 99, 151, u16::MAX] {
+        assert!(matches!(
+            store.save_settings(Settings {
+                ui_scale_percent: bad,
+                ..kept.clone()
+            }),
+            Err(Error::InvalidInput("settings"))
+        ));
+    }
+    drop(store);
+    assert_eq!(Store::open(tmp.path()).unwrap().snapshot().settings, kept);
+}
+
+#[test]
+fn stores_long_cyrillic_names_and_settings_across_reopen() {
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let mut row = draft();
+    row.name = "Ж".repeat(1024);
+    let folder = "Я".repeat(720);
+    row.folder = format!("Сеансы\\{folder}");
+    let profile = store.save_profile(row, PasswordChange::Keep).unwrap();
+    store.add_folder("Пустая/Дочерняя").unwrap();
+    let settings = Settings {
+        theme: Theme::Dark,
+        language: Language::En,
+        font_size: 20,
+        ..Settings::default()
+    };
+    store.save_settings(settings.clone()).unwrap();
+    assert!(matches!(
+        store.save_settings(Settings {
+            font_size: 91,
+            ..Settings::default()
+        }),
+        Err(Error::InvalidInput("settings"))
+    ));
+    assert!(matches!(
+        store.delete_profile("../profiles-v1.json"),
+        Err(Error::InvalidInput("identifier"))
+    ));
+    let before = store.snapshot();
+    assert_eq!(before.settings, settings);
+    assert_eq!(before.profiles, std::slice::from_ref(&profile));
+    assert!(before.folders.contains(&format!("Сеансы/{folder}")));
+    assert!(before.folders.contains(&"Пустая".into()));
+    drop(store);
+    let mut reopened = Store::open(tmp.path()).unwrap();
+    assert_eq!(reopened.snapshot(), before);
+    reopened.delete_profile(&profile.id).unwrap();
+    drop(reopened);
+    assert!(
+        Store::open(tmp.path())
+            .unwrap()
+            .snapshot()
+            .profiles
+            .is_empty()
+    );
+}
+
+#[test]
+fn folder_subtree_operations_are_atomic_and_do_not_escape() {
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let first = store.save_profile(draft(), PasswordChange::Clear).unwrap();
+    let mut sibling = draft();
+    sibling.folder = "Сеансы/Лаборатория-2".into();
+    let sibling = store.save_profile(sibling, PasswordChange::Clear).unwrap();
+    store.add_folder("Сеансы/Лаборатория/Пустая").unwrap();
+    store.add_folder("Архив").unwrap();
+    assert!(matches!(
+        store.move_folder("Сеансы", "Сеансы/Лаборатория"),
+        Err(Error::InvalidInput("folder destination"))
+    ));
+    assert!(matches!(
+        store.rename_folder("Сеансы/Лаборатория", "Лаборатория-2"),
+        Err(Error::DuplicateName)
+    ));
+    assert!(store.add_folder("Сеансы/../Запрещено").is_err());
+    store
+        .rename_folder("Сеансы/Лаборатория", "Испытания")
+        .unwrap();
+    store.move_folder("Сеансы/Испытания", "Архив").unwrap();
+    let snap = store.snapshot();
+    assert_eq!(snap.profiles[0].id, first.id);
+    assert_eq!(snap.profiles[0].folder, "Архив/Испытания");
+    assert_eq!(snap.profiles[1], sibling);
+    assert!(snap.folders.contains(&"Архив/Испытания/Пустая".into()));
+    store.delete_folder("Архив/Испытания").unwrap();
+    assert_eq!(store.snapshot().profiles, [sibling]);
+}
+
+#[test]
+fn duplicate_profile_and_folder_copy_without_touching_the_source() {
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let original = store
+        .save_profile(
+            draft(),
+            PasswordChange::New(portico_model::SecretText::new("qa-secret".into())),
+        )
+        .unwrap();
+    store.add_folder("Сеансы/Лаборатория/Вложенная").unwrap();
+    let mut nested = draft();
+    nested.folder = "Сеансы/Лаборатория/Вложенная".into();
+    nested.name = "Вложенный".into();
+    let nested = store.save_profile(nested, PasswordChange::Clear).unwrap();
+
+    // A copy gets a new identity and a free name in the same folder; the saved
+    // password travels with it and is re-bound to the new row inside the store.
+    let copy = store.duplicate_profile(&original.id).unwrap();
+    assert_ne!(copy.id, original.id);
+    assert_eq!(copy.name, "Профиль (copy)");
+    assert_eq!(copy.folder, original.folder);
+    assert_eq!(copy.host, original.host);
+    assert_eq!(copy.username, original.username);
+    for id in [&original.id, &copy.id] {
+        assert_eq!(
+            store
+                .with_transport_password(id, Protocol::Ssh, HOST, 22, USER, |p| p
+                    .map(str::to_owned))
+                .unwrap(),
+            Some("qa-secret".into())
+        );
+    }
+    // The original password still decrypts under its own binding: a transplanted
+    // ciphertext would be refused, so the comparison above is not a tautology.
+    assert!(matches!(
+        store.with_transport_password(&copy.id, Protocol::Ssh, HOST, 22, "чужой", |p| p
+            .map(str::to_owned)),
+        Err(_) | Ok(None)
+    ));
+    // A second copy never reuses the first name.
+    let second = store.duplicate_profile(&original.id).unwrap();
+    assert_eq!(second.name, "Профиль (copy 2)");
+    assert!(matches!(
+        store.duplicate_profile("missing"),
+        Err(Error::InvalidInput("identifier"))
+    ));
+
+    // Duplicating the folder copies the subtree, subfolders and every row.
+    let target = store.duplicate_folder("Сеансы/Лаборатория").unwrap();
+    assert_eq!(target, "Сеансы/Лаборатория (copy)");
+    let snap = store.snapshot();
+    // Four rows before (two originals, two copies), four more copied with the
+    // folder subtree — the nested folder's row is inside that subtree.
+    assert_eq!(snap.profiles.len(), 8);
+    assert!(snap.folders.contains(&"Сеансы/Лаборатория (copy)".into()));
+    assert!(
+        snap.folders
+            .contains(&"Сеансы/Лаборатория (copy)/Вложенная".into())
+    );
+    // Originals keep their identities, folders and names.
+    for id in [&original.id, &copy.id, &second.id, &nested.id] {
+        assert!(snap.profiles.iter().any(|p| &p.id == id));
+    }
+    assert_eq!(
+        snap.profiles
+            .iter()
+            .filter(|p| p.folder == "Сеансы/Лаборатория")
+            .count(),
+        3
+    );
+    assert_eq!(
+        snap.profiles
+            .iter()
+            .filter(|p| p.folder == "Сеансы/Лаборатория (copy)")
+            .count(),
+        3
+    );
+    assert_eq!(
+        snap.profiles
+            .iter()
+            .filter(|p| p.folder == "Сеансы/Лаборатория (copy)/Вложенная")
+            .count(),
+        1
+    );
+    // Copied rows carry the secret too, and one name copy is enough for a folder
+    // whose rows already ended in " (copy)".
+    let copied_row = snap
+        .profiles
+        .iter()
+        .find(|p| p.folder == "Сеансы/Лаборатория (copy)" && p.name == "Профиль (copy)")
+        .unwrap();
+    assert_eq!(
+        store
+            .with_transport_password(&copied_row.id, Protocol::Ssh, HOST, 22, USER, |p| p
+                .map(str::to_owned))
+            .unwrap(),
+        Some("qa-secret".into())
+    );
+    // A second folder copy is refused by name rules only when the name is taken:
+    // here it simply picks the next free name.
+    assert_eq!(
+        store.duplicate_folder("Сеансы/Лаборатория").unwrap(),
+        "Сеансы/Лаборатория (copy 2)"
+    );
+    // Unknown and root folders are refused, and nothing is written.
+    let before = store.snapshot();
+    assert!(matches!(
+        store.duplicate_folder("Нет/Такой"),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(store.duplicate_folder(""), Err(Error::NotFound)));
+    assert!(matches!(
+        store.duplicate_folder("Сеансы/../Сеансы"),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(store.snapshot().profiles, before.profiles);
+    assert_eq!(store.snapshot().folders, before.folders);
+
+    // Both copies must survive a restart, i.e. they were committed to disk.
+    let count = store.snapshot().profiles.len();
+    drop(store);
+    let reopened = Store::open(tmp.path()).unwrap();
+    assert_eq!(reopened.snapshot().profiles.len(), count);
+    assert!(
+        reopened
+            .snapshot()
+            .profiles
+            .iter()
+            .any(|p| p.name == "Профиль (copy)")
+    );
+}
+
+#[test]
+fn profile_move_changes_only_the_folder_and_refuses_a_name_clash() {
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let moving = store
+        .save_profile(
+            draft(),
+            PasswordChange::New(portico_model::SecretText::new("qa-secret".into())),
+        )
+        .unwrap();
+    store.add_folder("Архив").unwrap();
+    store.move_profile(&moving.id, "Архив").unwrap();
+    let snap = store.snapshot();
+    assert_eq!(snap.profiles.len(), 1);
+    assert_eq!(snap.profiles[0].id, moving.id);
+    assert_eq!(snap.profiles[0].folder, "Архив");
+    // Identity, route and the saved password are untouched by the move: the
+    // route check inside with_transport_password must still match.
+    assert_eq!(
+        store
+            .with_transport_password(&moving.id, Protocol::Ssh, HOST, 22, USER, |p| {
+                p.map(str::to_owned)
+            })
+            .unwrap(),
+        Some("qa-secret".into())
+    );
+    // The same drop again is a successful no-op.
+    store.move_profile(&moving.id, "Архив").unwrap();
+    // Root move, then refusal of an unknown folder and an unknown profile.
+    store.move_profile(&moving.id, "").unwrap();
+    assert_eq!(store.snapshot().profiles[0].folder, "");
+    assert!(matches!(
+        store.move_profile(&moving.id, "Нет/Такой"),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        store.move_profile("missing", ""),
+        Err(Error::InvalidInput("identifier"))
+    ));
+    assert!(matches!(
+        store.move_profile("00000000-0000-4000-8000-000000000000", ""),
+        Err(Error::NotFound)
+    ));
+    // Two connections with one name cannot share a folder.
+    let mut twin = draft();
+    twin.folder = "Архив".into();
+    let twin = store.save_profile(twin, PasswordChange::Clear).unwrap();
+    assert!(matches!(
+        store.move_profile(&twin.id, ""),
+        Err(Error::DuplicateName)
+    ));
+    assert_eq!(
+        store
+            .snapshot()
+            .profiles
+            .iter()
+            .find(|p| p.id == twin.id)
+            .unwrap()
+            .folder,
+        "Архив"
+    );
+    drop(store);
+    let reopened = Store::open(tmp.path()).unwrap();
+    assert_eq!(reopened.snapshot().profiles[0].folder, "");
+}
+
+#[test]
+fn exclusive_open_and_corruption_never_rewrite_either_file() {
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert!(matches!(Store::open(tmp.path()), Err(Error::InUse)));
+    store.add_folder("Сеансы").unwrap();
+    store.pin_ssh_key(HOST, 22, KEY_1).unwrap();
+    let path = tmp.path().join(DB);
+    let pin_path = tmp.path().join(PINS);
+    let old_db = fs::read(&path).unwrap();
+    let old_pins = fs::read(&pin_path).unwrap();
+    let corrupt = b"{not valid json";
+    fs::write(&path, corrupt).unwrap();
+    assert!(matches!(
+        store.save_settings(Settings::default()),
+        Err(Error::ChangedOnDisk)
+    ));
+    assert!(matches!(
+        store.pin_ssh_key(HOST, 2222, KEY_2),
+        Err(Error::ChangedOnDisk)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+    assert_eq!(fs::read(&pin_path).unwrap(), old_pins);
+    drop(store);
+    assert!(matches!(Store::open(tmp.path()), Err(Error::InvalidStore)));
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+    fs::write(&path, &old_db).unwrap();
+    let malformed_pins = format!(
+        r#"{{"version":1,"entries":[{{"host":"{HOST}","port":22,"fingerprint":"{KEY_1}"}},{{"host":"{HOST}","port":22,"fingerprint":"{KEY_2}"}}]}}"#
+    );
+    fs::write(&pin_path, &malformed_pins).unwrap();
+    assert!(matches!(Store::open(tmp.path()), Err(Error::InvalidStore)));
+    assert_eq!(fs::read(&path).unwrap(), old_db);
+    assert_eq!(fs::read_to_string(&pin_path).unwrap(), malformed_pins);
+}
+
+#[test]
+fn import_does_not_copy_or_replace_pins_or_existing_profiles() {
+    let tmp = fixture();
+    let mut source = Store::open(&tmp.path().join("source")).unwrap();
+    let mut target = Store::open(&tmp.path().join("target")).unwrap();
+    source.save_profile(draft(), PasswordChange::Clear).unwrap();
+    let mut different_port = draft();
+    different_port.port = 2222;
+    source
+        .save_profile(different_port, PasswordChange::Clear)
+        .unwrap();
+    source.pin_ssh_key(HOST, 22, KEY_1).unwrap();
+    target.pin_ssh_key(HOST, 22, KEY_2).unwrap();
+    let old_pins = fs::read(tmp.path().join("target").join(PINS)).unwrap();
+    let data = serde_json::to_value(source.export_metadata().unwrap()).unwrap();
+    assert!(data.get("fingerprint").is_none());
+    assert!(data["sessions"][0].get("id").is_none());
+    let mut foreign_pin = data.clone();
+    foreign_pin["pins"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<MetadataExport>(foreign_pin).is_err());
+    let mut foreign_password = data.clone();
+    foreign_password["sessions"][0]["password"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<MetadataExport>(foreign_password).is_err());
+    let data: MetadataExport = serde_json::from_value(data).unwrap();
+    assert_eq!(target.import_metadata(data.clone()).unwrap(), 2);
+    assert_eq!(target.import_metadata(data).unwrap(), 0);
+    assert_eq!(target.ssh_pin(HOST, 22).unwrap(), Some(KEY_2));
+    assert_eq!(target.ssh_pin(HOST, 2222).unwrap(), None);
+    assert_eq!(target.ssh_pin("Example.invalid", 22).unwrap(), None);
+    assert!(matches!(
+        target.pin_ssh_key(HOST, 22, KEY_1),
+        Err(Error::PinConflict)
+    ));
+    target.pin_ssh_key(HOST, 22, KEY_2).unwrap();
+    assert_eq!(
+        fs::read(tmp.path().join("target").join(PINS)).unwrap(),
+        old_pins
+    );
+    assert!(target.snapshot().profiles.iter().all(|r| !r.has_password));
+    drop(target);
+    let target = Store::open(&tmp.path().join("target")).unwrap();
+    assert_eq!(target.ssh_pin(HOST, 22).unwrap(), Some(KEY_2));
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use portico_model::SecretText;
+    use std::{ffi::OsStr, path::Path, process::Command};
+
+    const FIRST: &str = "Synthetic-only-Юникод-73z5!";
+    const SECOND: &str = "Synthetic-only-other-4yB3!";
+    const CHILD: &str = "PORTICO_PROFILES_TEST_CHILD_DIRECTORY";
+
+    fn secret(value: &str) -> SecretText {
+        SecretText::new(value.into())
+    }
+
+    fn password_matches(store: &Store, row: &ProfileMeta, expected: Option<&str>) {
+        assert!(
+            store
+                .with_transport_password(
+                    &row.id,
+                    row.protocol,
+                    &row.host,
+                    row.port,
+                    &row.username,
+                    |actual| actual == expected
+                )
+                .unwrap()
+        );
+    }
+
+    fn no_secret(bytes: &[u8]) {
+        for marker in [FIRST, SECOND] {
+            assert!(
+                !bytes
+                    .windows(marker.len())
+                    .any(|part| part == marker.as_bytes())
+            );
+            // JSON arrays of UTF-8 bytes must not be used as plaintext "encryption" either.
+            let numeric = serde_json::to_vec(marker.as_bytes()).unwrap();
+            let numeric = &numeric[1..numeric.len() - 1];
+            assert!(!bytes.windows(numeric.len()).any(|part| part == numeric));
+        }
+    }
+
+    #[test]
+    fn dpapi_native_round_trip_and_child_reopen_no_secret_output() {
+        let tmp = fixture();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let account = store
+            .create_account("Д".repeat(160), USER.into(), secret(FIRST))
+            .unwrap();
+        let row = store
+            .save_profile(draft(), PasswordChange::FromAccount(account.id))
+            .unwrap();
+        assert!(row.has_password);
+        password_matches(&store, &row, Some(FIRST));
+        let bytes = fs::read(tmp.path().join(DB)).unwrap();
+        no_secret(&bytes);
+        let on_disk: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let book_blob = on_disk["accounts"][0]["password"]["dpapi"]
+            .as_array()
+            .unwrap();
+        let session_blob = on_disk["profiles"][0]["password"]["dpapi"]
+            .as_array()
+            .unwrap();
+        assert!(book_blob.len() > FIRST.len() && session_blob.len() > FIRST.len());
+        assert!(book_blob != session_blob);
+        let debug = format!(
+            "{:?} {:?} {:?} {:?}",
+            store,
+            secret(FIRST),
+            PasswordChange::New(secret(SECOND)),
+            store.snapshot()
+        );
+        no_secret(debug.as_bytes());
+        assert!(!debug.contains("dpapi"));
+        let snapshot = serde_json::to_string(&store.snapshot()).unwrap();
+        no_secret(snapshot.as_bytes());
+        assert!(!snapshot.contains("dpapi"));
+        let export = serde_json::to_string(&store.export_metadata().unwrap()).unwrap();
+        no_secret(export.as_bytes());
+        assert!(
+            !export.contains("dpapi")
+                && !export.contains("password")
+                && !export.contains("accounts")
+        );
+        let launch_child = |mode: &str| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "windows::dpapi_child_entry"])
+                .env(CHILD, tmp.path())
+                .env("PORTICO_PROFILES_TEST_CHILD_MODE", mode)
+                .output()
+                .unwrap()
+        };
+        let locked = launch_child("exclusive");
+        no_secret(&locked.stdout);
+        no_secret(&locked.stderr);
+        assert!(locked.status.success());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("child-ok")).unwrap(),
+            "locked"
+        );
+        drop(store);
+        let child = launch_child("reopen");
+        no_secret(&child.stdout);
+        no_secret(&child.stderr);
+        assert!(child.status.success());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("child-ok")).unwrap(),
+            "reopened"
+        );
+    }
+
+    #[test]
+    fn dpapi_child_entry() {
+        let Some(path) = std::env::var_os(CHILD) else {
+            return;
+        };
+        let path = Path::new(&path);
+        // Never open a supplied application directory: only the parent's newly created fixture.
+        assert!(path.starts_with(std::env::temp_dir()));
+        assert!(
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("portico-profiles-test-"))
+        );
+        if std::env::var("PORTICO_PROFILES_TEST_CHILD_MODE").as_deref() == Ok("exclusive") {
+            assert!(matches!(Store::open(path), Err(Error::InUse)));
+            fs::write(path.join("child-ok"), "locked").unwrap();
+            return;
+        }
+        let store = Store::open(path).unwrap();
+        let snap = store.snapshot();
+        assert_eq!(snap.profiles.len(), 1);
+        password_matches(&store, &snap.profiles[0], Some(FIRST));
+        fs::write(path.join("child-ok"), "reopened").unwrap();
+    }
+
+    #[test]
+    fn copied_credentials_survive_book_edit_delete_and_profile_clear() {
+        let tmp = fixture();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let account = store
+            .create_account("Дежурный".into(), USER.into(), secret(FIRST))
+            .unwrap();
+        assert!(matches!(
+            store.create_account("  дЕЖУРНЫЙ ".into(), USER.into(), secret(SECOND)),
+            Err(Error::DuplicateName)
+        ));
+        let mut wrong = draft();
+        wrong.username = "иной".into();
+        assert!(matches!(
+            store.save_profile(wrong, PasswordChange::FromAccount(account.id.clone())),
+            Err(Error::AccountMismatch)
+        ));
+        let old = store
+            .save_profile(draft(), PasswordChange::FromAccount(account.id.clone()))
+            .unwrap();
+        let copy = store.promote_profile(&old.id, "Из профиля".into()).unwrap();
+        assert!(matches!(
+            store.edit_account(&account.id, account.name.clone(), "другой".into(), None),
+            Err(Error::ConsentRequired)
+        ));
+        store
+            .edit_account(&account.id, "Дежурный 2".into(), USER.into(), None)
+            .unwrap();
+        store
+            .edit_account(
+                &account.id,
+                "Дежурный 2".into(),
+                USER.into(),
+                Some(secret(SECOND)),
+            )
+            .unwrap();
+        let newer = store
+            .save_profile(draft(), PasswordChange::FromAccount(account.id.clone()))
+            .unwrap();
+        store.remove_account(&account.id).unwrap();
+        password_matches(&store, &old, Some(FIRST));
+        password_matches(&store, &newer, Some(SECOND));
+        let cleared = store
+            .save_profile(edit(&old), PasswordChange::Clear)
+            .unwrap();
+        password_matches(&store, &cleared, None);
+        let upgraded = store
+            .save_profile(draft(), PasswordChange::FromAccount(copy.id))
+            .unwrap();
+        password_matches(&store, &upgraded, Some(FIRST));
+    }
+
+    #[test]
+    fn destination_edits_and_password_use_require_exact_identity() {
+        let tmp = fixture();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let row = store
+            .save_profile(draft(), PasswordChange::New(secret(FIRST)))
+            .unwrap();
+        let mut changes = [edit(&row), edit(&row), edit(&row), edit(&row)];
+        changes[0].host = "different.invalid".into();
+        changes[1].port = 2222;
+        changes[2].username = "другой".into();
+        changes[3].protocol = Protocol::Rdp;
+        for new in changes {
+            let result = store.with_transport_password(
+                &row.id,
+                new.protocol,
+                &new.host,
+                new.port,
+                &new.username,
+                |_| panic!("callback ran for wrong destination"),
+            );
+            assert!(matches!(result, Err(Error::DestinationMismatch)));
+            assert!(matches!(
+                store.save_profile(new, PasswordChange::Keep),
+                Err(Error::ConsentRequired)
+            ));
+        }
+        let mut rename = edit(&row);
+        rename.name = "Новое имя".into();
+        let renamed = store.save_profile(rename, PasswordChange::Keep).unwrap();
+        password_matches(&store, &renamed, Some(FIRST));
+        let mut moved = edit(&row);
+        moved.host = "different.invalid".into();
+        let moved = store
+            .save_profile(moved, PasswordChange::New(secret(SECOND)))
+            .unwrap();
+        password_matches(&store, &moved, Some(SECOND));
+    }
+
+    #[test]
+    fn dpapi_rejects_rebinding_and_damaged_envelopes_without_rewrite() {
+        let tmp = fixture();
+        let mut store = Store::open(tmp.path()).unwrap();
+        store
+            .save_profile(draft(), PasswordChange::New(secret(FIRST)))
+            .unwrap();
+        store
+            .save_profile(draft(), PasswordChange::New(secret(SECOND)))
+            .unwrap();
+        store.pin_ssh_key(HOST, 22, KEY_1).unwrap();
+        drop(store);
+        let path = tmp.path().join(DB);
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let pins = fs::read(tmp.path().join(PINS)).unwrap();
+        for case in 0..4 {
+            let mut bad = original.clone();
+            match case {
+                0 => bad["profiles"][0]["fields"]["host"] = "different.invalid".into(),
+                1 => bad["profiles"][0]["password"] = original["profiles"][1]["password"].clone(),
+                2 => bad["profiles"][0]["password"]["dpapi"][0] = 255.into(),
+                _ => {
+                    bad["profiles"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("password");
+                }
+            }
+            let tampered = serde_json::to_vec(&bad).unwrap();
+            assert!(bad != original);
+            fs::write(&path, &tampered).unwrap();
+            assert!(matches!(
+                Store::open(tmp.path()),
+                Err(Error::CredentialLocked | Error::InvalidStore)
+            ));
+            assert!(fs::read(&path).unwrap() == tampered);
+            assert_eq!(fs::read(tmp.path().join(PINS)).unwrap(), pins);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn without_verified_backend_refuses_to_persist_even_a_new_secret() {
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let secret = || portico_model::SecretText::new("Synthetic-value-only".into());
+    assert!(matches!(
+        store.save_profile(draft(), PasswordChange::New(secret())),
+        Err(Error::VaultUnavailable)
+    ));
+    assert!(matches!(
+        store.create_account("Alias".into(), USER.into(), secret()),
+        Err(Error::VaultUnavailable)
+    ));
+    assert!(!tmp.path().join(DB).exists());
+    let row = store.save_profile(draft(), PasswordChange::Keep).unwrap();
+    assert!(
+        store
+            .save_profile(edit(&row), PasswordChange::Clear)
+            .is_ok()
+    );
+}

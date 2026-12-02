@@ -9,6 +9,14 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
+#[cfg(feature = "desktop-session")]
+pub mod peer;
+#[cfg(feature = "desktop-session")]
+pub mod session;
+mod tls;
+
+pub use tls::{VerifiedTls, with_verified_loopback_tls};
+
 const TIMEOUT: Duration = Duration::from_secs(3);
 const CONFIRM_SIZE: usize = 19; // TPKT(4), X.224 CC(7), RDP_NEG_RSP or FAILURE(8)
 const LEGACY_SIZE: usize = 11;
@@ -35,6 +43,11 @@ pub enum Error {
     ServerRefused(u32),
     NlaRequired,
     InvalidPort,
+    PinIo(io::Error),
+    InvalidPin,
+    UnsupportedKey,
+    CertificateRejected(rustls::Error),
+    Tls(rustls::Error),
 }
 
 impl fmt::Display for Error {
@@ -45,6 +58,15 @@ impl fmt::Display for Error {
             Self::ServerRefused(code) => write!(f, "RDP negotiation refused (code {code})"),
             Self::NlaRequired => f.write_str("server did not select a requested NLA protocol"),
             Self::InvalidPort => f.write_str("a non-zero loopback port is required"),
+            Self::PinIo(e) => write!(f, "cannot read profile/server-cert.der: {e}"),
+            Self::UnsupportedKey => f.write_str("RDP desktop requires an RSA certificate"),
+            Self::InvalidPin => f.write_str(
+                "profile/server-cert.der must contain one DER certificate of at most 64 KiB",
+            ),
+            Self::CertificateRejected(e) => {
+                write!(f, "TLS server certificate verification failed: {e}")
+            }
+            Self::Tls(e) => write!(f, "TLS: {e}"),
         }
     }
 }
@@ -58,23 +80,42 @@ impl From<io::Error> for Error {
 /// The TCP stream is dropped as soon as the server selects a mode. No hostname,
 /// account, cookie, password, TLS override or general-purpose dial target is accepted.
 pub fn negotiate_loopback(port: u16) -> Result<NlaMode, Error> {
+    negotiate(&mut connect_loopback(port)?)
+}
+
+fn connect_loopback(port: u16) -> Result<TcpStream, Error> {
     if port == 0 {
         return Err(Error::InvalidPort);
     }
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&target, TIMEOUT)?;
+    let stream = TcpStream::connect_timeout(&target, TIMEOUT)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    negotiate(&mut stream)
+    Ok(stream)
 }
 
 fn negotiate(stream: &mut (impl Read + Write)) -> Result<NlaMode, Error> {
+    negotiate_with_confirm(stream).map(|(mode, _)| mode)
+}
+
+fn negotiate_with_confirm(
+    stream: &mut (impl Read + Write),
+) -> Result<(NlaMode, [u8; CONFIRM_SIZE]), Error> {
+    negotiate_request(
+        stream,
+        SecurityProtocol::SSL | SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX,
+    )
+}
+fn negotiate_request(
+    stream: &mut (impl Read + Write),
+    advertised: SecurityProtocol,
+) -> Result<(NlaMode, [u8; CONFIRM_SIZE]), Error> {
     let request = X224(ConnectionRequest {
         nego_data: None,
         flags: RequestFlags::empty(),
         // MS-RDPBCGR 2.2.1.1.1 recommends advertising the TLS substrate of
         // CredSSP as well. A TLS-only selection is still rejected below.
-        protocol: SecurityProtocol::SSL | SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX,
+        protocol: advertised,
         correlation_info: None,
     });
     let bytes = encode_vec(&request).map_err(|_| Error::InvalidFrame)?;
@@ -100,11 +141,11 @@ fn negotiate(stream: &mut (impl Read + Write)) -> Result<NlaMode, Error> {
         ConnectionConfirm::Response {
             protocol: SecurityProtocol::HYBRID,
             ..
-        } => Ok(NlaMode::Hybrid),
+        } => Ok((NlaMode::Hybrid, frame)),
         ConnectionConfirm::Response {
             protocol: SecurityProtocol::HYBRID_EX,
             ..
-        } => Ok(NlaMode::HybridEx),
+        } => Ok((NlaMode::HybridEx, frame)),
         ConnectionConfirm::Response { .. } => Err(Error::NlaRequired),
         ConnectionConfirm::Failure { code } => Err(Error::ServerRefused(u32::from(code))),
     }

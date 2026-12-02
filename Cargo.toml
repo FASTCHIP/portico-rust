@@ -1,6 +1,13 @@
 [workspace]
-members = ["crates/portico-rdp"]
+members = ["crates/portico-rdp", "crates/portico-model", "crates/portico-ssh", "crates/portico-profiles", "crates/portico-desktop", "crates/portico-terminal", "crates/portico-app"]
 resolver = "3"
+exclude = [".cargo-vendor/*"]
+
+# Keep both upstream crypto graphs intact; see tools/prepare-rdp-deps.py.
+[patch.crates-io]
+eframe = {path=".cargo-vendor/eframe-0.35.0"}
+russh = {path=".cargo-vendor/russh-0.65.4"}
+ssh-key = {path=".cargo-vendor/ssh-key-0.7.0-rc.12"}
 
 [workspace.package]
 version = "0.1.0-alpha.1"
@@ -12,6 +19,7 @@ license = "MIT"
 [workspace.dependencies]
 ironrdp-core = { version = "=0.3.1", features = ["std"] }
 ironrdp-pdu = { version = "=0.11.0", features = ["std"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

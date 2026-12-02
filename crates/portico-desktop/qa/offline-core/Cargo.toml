@@ -1,0 +1,14 @@
+# Independent, renderer-free build of the exact production state and VT modules.
+[workspace]
+[package]
+name = "portico-desktop-offline-core"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "core.rs"
+
+[dependencies]
+portico-model = { path = "../../../portico-model" }
+vt100 = "=0.18.1"

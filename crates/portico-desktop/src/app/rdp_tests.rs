@@ -1,0 +1,631 @@
+use super::{
+    tests::{click_at, fixture, frame, has_text, inspect, label, text_colors},
+    *,
+};
+use egui::{Color32, FullOutput, Modifiers, PointerButton, Pos2, Rect, accesskit};
+use portico_model::rdp::{Button as RdpButton, Input, Screen};
+
+fn fixture_rdp() -> (PorticoApp, egui::Context, Sender<Event>, Receiver<Command>) {
+    let (mut app, event, cmd) = fixture();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    let mut profile = app.ws.snapshot.profiles[0].clone();
+    profile.id = "rdp".into();
+    profile.name = "Remote fixture".into();
+    profile.protocol = Protocol::Rdp;
+    profile.port = Protocol::Rdp.default_port();
+    profile.has_password = false;
+    app.ws.snapshot.profiles.push(profile);
+    (app, ctx, event, cmd)
+}
+
+fn key(key: Key, physical_key: Key, pressed: bool, modifiers: Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(physical_key),
+        pressed,
+        modifiers,
+        repeat: false,
+    }
+}
+fn mouse(pos: Pos2, button: PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+fn node<'a>(
+    output: &'a FullOutput,
+    name: &str,
+) -> Option<(accesskit::NodeId, &'a accesskit::Node)> {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()?
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(name))
+        .map(|(id, n)| (*id, n))
+}
+fn image_rect(output: &FullOutput) -> Rect {
+    let (_, img) = node(output, "Удалённый рабочий стол").expect("first-frame Image");
+    assert_eq!(img.role(), accesskit::Role::Image);
+    let rect = img.bounds().expect("Image bounds");
+    Rect::from_min_max(
+        Pos2::new(rect.x0 as f32, rect.y0 as f32),
+        Pos2::new(rect.x1 as f32, rect.y1 as f32),
+    )
+}
+fn drain_input(cmd: &Receiver<Command>, expected: PaneId) -> Vec<Input> {
+    cmd.try_iter()
+        .flat_map(|c| match c {
+            Command::RdpInput { pane, events } => {
+                assert_eq!(pane, expected);
+                events
+            }
+            other => panic!("expected only graphical input, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn rdp_home_trust_and_one_time_password_have_separate_safe_actions() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    let home = frame(&mut app, &ctx, 0.1, vec![]);
+    click_at(
+        &mut app,
+        &ctx,
+        0.2,
+        label(&home, "▣ Remote fixture    qa@fixture.invalid:3389"),
+    );
+    let Command::ConnectChecked { pane, target, .. } = cmd.try_recv().unwrap() else {
+        panic!("expected connect")
+    };
+    assert_eq!(target.protocol, Protocol::Rdp);
+    tx.send(Event::Trust {
+        pane,
+        host: target.host,
+        port: target.port,
+        fingerprint: "00:11:22".into(),
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.3, vec![]);
+    let trust = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(has_text(&trust, "Проверка сертификата RDP"));
+    assert!(has_text(&trust, "00:11:22"));
+    assert!(!has_text(&trust, "Одноразовый запрос пароля"));
+    click_at(&mut app, &ctx, 0.5, label(&trust, "Доверять"));
+    assert!(
+        matches!(cmd.try_recv().unwrap(), Command::AnswerTrust { pane: p, fingerprint, accept: true } if p == pane && fingerprint == "00:11:22")
+    );
+    tx.send(Event::Password {
+        pane,
+        label: "QA one-time".into(),
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.6, vec![]);
+    let password = frame(&mut app, &ctx, 0.7, vec![]);
+    assert!(has_text(&password, "Одноразовый запрос пароля"));
+    assert!(!has_text(&password, "Использовать файл ключа SSH"));
+    let (id, password_node) = node(&password, "Ручной ввод пароля").expect("masked keyboard field");
+    assert_eq!(password_node.role(), accesskit::Role::PasswordInput);
+    assert!(!password_node.supports_action(accesskit::Action::SetValue));
+    assert!(password_node.value().is_none());
+    click_at(&mut app, &ctx, 0.8, label(&password, "Введите пароль"));
+    frame(
+        &mut app,
+        &ctx,
+        0.9,
+        vec![egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::SetValue,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: id,
+                data: Some(accesskit::ActionData::Value("not-accepted".into())),
+            },
+        )],
+    );
+    assert!(app.challenge_secret.empty());
+    let masked = frame(
+        &mut app,
+        &ctx,
+        1.0,
+        vec![egui::Event::Text("fixture-password".into())],
+    );
+    assert!(!has_text(&masked, "fixture-password"));
+    let (_, password_node) = node(&masked, "Ручной ввод пароля").expect("masked keyboard field");
+    assert!(password_node.value().is_none());
+    click_at(&mut app, &ctx, 1.1, label(&masked, "Отправить"));
+    let answer = cmd.try_recv().unwrap();
+    assert_eq!(format!("{answer:?}"), "AnswerPassword");
+    assert!(
+        matches!(answer, Command::AnswerPassword { pane: p, answer } if p == pane && answer.expose() == "fixture-password")
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn rdp_challenge_ignores_background_click_and_honors_escape_without_trust() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    let _ = cmd.try_recv().unwrap();
+    tx.send(Event::Trust {
+        pane,
+        host: "fixture.invalid".into(),
+        port: 3389,
+        fingerprint: "qa leaf".into(),
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    frame(&mut app, &ctx, 0.2, vec![]);
+    click_at(&mut app, &ctx, 0.3, Pos2::new(4.0, 4.0));
+    assert!(cmd.try_recv().is_err());
+    let still = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(has_text(&still, "Проверка сертификата RDP"));
+    frame(
+        &mut app,
+        &ctx,
+        0.5,
+        vec![key(Key::Escape, Key::Escape, true, Modifiers::NONE)],
+    );
+    assert!(
+        matches!(cmd.try_recv().unwrap(),Command::AnswerTrust{pane:p,accept:false,..} if p==pane)
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn rdp_texture_is_latest_and_input_uses_image_bounds_and_scancodes() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    tx.send(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    })
+    .unwrap();
+    let screen = Screen::default();
+    for value in [4, 137] {
+        assert!(screen.update(80, 60, &[value, 1, 21, 255].repeat(80 * 60)));
+    }
+    tx.send(Event::RdpScreen {
+        pane,
+        screen: screen.clone(),
+    })
+    .unwrap();
+    let rendered = frame(&mut app, &ctx, 0.1, vec![]);
+    let rect = image_rect(&rendered);
+    assert!((rect.width() / rect.height() - (80.0 / 60.0)).abs() < 0.001);
+    let texture = rendered
+        .textures_delta
+        .set
+        .iter()
+        .find_map(|(id, delta)| {
+            let egui::ImageData::Color(img) = &delta.image;
+            (img.size == [80, 60] && img.pixels.first() == Some(&Color32::from_rgb(137, 1, 21)))
+                .then_some(*id)
+        })
+        .expect("newest RGBA pixels uploaded");
+    assert!(screen.take().is_none());
+    assert!(rendered.shapes.iter().any(|clip| matches!(&clip.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture && mesh.calc_bounds() == rect)));
+    for unavailable in ["SFTP", "Макросы", "Найти", "Раскладка:", "Строка…"]
+    {
+        assert!(!has_text(&rendered, unavailable));
+    }
+    let middle = rect.center() + Vec2::new(0.1, 0.1);
+    let pos = rect.min + rect.size() * 0.251;
+    frame(
+        &mut app,
+        &ctx,
+        0.2,
+        vec![
+            key(Key::A, Key::A, true, Modifiers::NONE),
+            key(Key::A, Key::A, false, Modifiers::NONE),
+        ],
+    );
+    assert!(cmd.try_recv().is_err());
+    click_at(&mut app, &ctx, 0.3, middle);
+    let click = drain_input(&cmd, pane);
+    assert!(click.contains(&Input::Button {
+        which: RdpButton::Left,
+        down: true,
+        x: 40,
+        y: 30
+    }));
+    assert!(click.contains(&Input::Button {
+        which: RdpButton::Left,
+        down: false,
+        x: 40,
+        y: 30
+    }));
+    frame(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: Vec2::new(1.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            },
+            key(Key::Q, Key::A, true, Modifiers::CTRL | Modifiers::SHIFT),
+            egui::Event::Text("must-not-be-sent".into()),
+            egui::Event::Paste("never-use-local-clipboard".into()),
+            key(Key::Q, Key::A, false, Modifiers::CTRL | Modifiers::SHIFT),
+            key(Key::ArrowLeft, Key::ArrowLeft, true, Modifiers::NONE),
+            key(Key::ArrowLeft, Key::ArrowLeft, false, Modifiers::NONE),
+            key(Key::Tab, Key::Tab, true, Modifiers::NONE),
+            key(Key::Tab, Key::Tab, false, Modifiers::NONE),
+        ],
+    );
+    let actual = drain_input(&cmd, pane);
+    assert!(
+        actual
+            == [
+                Input::Move { x: 20, y: 15 },
+                Input::Wheel {
+                    horizontal: false,
+                    delta: -120,
+                    x: 20,
+                    y: 15
+                },
+                Input::Wheel {
+                    horizontal: true,
+                    delta: -120,
+                    x: 20,
+                    y: 15
+                },
+                Input::Key {
+                    code: 29,
+                    extended: false,
+                    down: true
+                },
+                Input::Key {
+                    code: 42,
+                    extended: false,
+                    down: true
+                },
+                Input::Key {
+                    code: 30,
+                    extended: false,
+                    down: true
+                },
+                Input::Key {
+                    code: 30,
+                    extended: false,
+                    down: false
+                },
+                Input::Key {
+                    code: 29,
+                    extended: false,
+                    down: false
+                },
+                Input::Key {
+                    code: 42,
+                    extended: false,
+                    down: false
+                },
+                Input::Key {
+                    code: 75,
+                    extended: true,
+                    down: true
+                },
+                Input::Key {
+                    code: 75,
+                    extended: true,
+                    down: false
+                },
+                Input::Key {
+                    code: 15,
+                    extended: false,
+                    down: true
+                },
+                Input::Key {
+                    code: 15,
+                    extended: false,
+                    down: false
+                },
+            ],
+        "received {} graphical events",
+        actual.len()
+    );
+    // Letterbox press is not remotely clamped; it drops focus instead.
+    let left = Pos2::new(rect.left() - 3.0, middle.y);
+    frame(
+        &mut app,
+        &ctx,
+        0.5,
+        vec![
+            mouse(left, PointerButton::Primary, true),
+            mouse(left, PointerButton::Primary, false),
+            key(Key::A, Key::A, true, Modifiers::NONE),
+        ],
+    );
+    assert!(cmd.try_recv().is_err());
+    let before_scale = frame(&mut app, &ctx, 0.6, vec![]);
+    click_at(&mut app, &ctx, 0.7, label(&before_scale, "Без увеличения"));
+    let scaled = image_rect(&frame(&mut app, &ctx, 0.8, vec![]));
+    assert_eq!(scaled.size(), Vec2::new(80.0, 60.0));
+}
+
+#[test]
+fn rdp_profile_form_selects_default_port_and_saves_book_credentials_without_connecting() {
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = Language::En;
+    app.ws.snapshot.accounts.push(portico_model::AccountMeta {
+        id: "rdp-book".into(),
+        name: "Fixture book entry".into(),
+        username: "qa-book".into(),
+    });
+    app.new_profile();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let profile = frame(&mut app, &ctx, 0.2, vec![]);
+    click_at(&mut app, &ctx, 0.3, label(&profile, "SSH"));
+    let protocols = frame(&mut app, &ctx, 0.4, vec![]);
+    click_at(&mut app, &ctx, 0.5, label(&protocols, "RDP"));
+    let rdp = frame(&mut app, &ctx, 0.6, vec![]);
+    assert!(has_text(&rdp, "NLA / NTLM"));
+    assert!(has_text(&rdp, "RSA certificate · no Kerberos"));
+    let access = &rdp.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    let set = |name, value: &str| {
+        let label = access
+            .iter()
+            .find(|(_, n)| n.role() == accesskit::Role::Label && n.value() == Some(name))
+            .unwrap()
+            .0;
+        let field = access
+            .iter()
+            .find(|(_, n)| {
+                n.role() == accesskit::Role::TextInput && n.labelled_by().contains(&label)
+            })
+            .unwrap();
+        assert!(field.1.supports_action(accesskit::Action::SetValue));
+        egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: field.0,
+            data: Some(accesskit::ActionData::Value(value.into())),
+        })
+    };
+    let edited = frame(
+        &mut app,
+        &ctx,
+        0.7,
+        vec![
+            set("Connection display name", "New RDP fixture"),
+            set("Remote host *", "fixture.invalid"),
+        ],
+    );
+    click_at(&mut app, &ctx, 0.8, label(&edited, "One-time password"));
+    let modes = frame(&mut app, &ctx, 0.9, vec![]);
+    assert!(has_text(&modes, "Enter manually"));
+    click_at(&mut app, &ctx, 1.0, label(&modes, "From account book"));
+    let account = frame(&mut app, &ctx, 1.1, vec![]);
+    click_at(&mut app, &ctx, 1.2, label(&account, "Select an account"));
+    let accounts = frame(&mut app, &ctx, 1.3, vec![]);
+    click_at(
+        &mut app,
+        &ctx,
+        1.4,
+        label(&accounts, "Fixture book entry · qa-book"),
+    );
+    let selected = frame(&mut app, &ctx, 1.5, vec![]);
+    click_at(&mut app, &ctx, 1.6, label(&selected, "Save"));
+    assert!(
+        matches!(cmd.try_recv().unwrap(), Command::SaveProfile { draft, password: portico_model::PasswordChange::FromAccount(id) }
+        if id == "rdp-book" && draft.protocol == Protocol::Rdp && draft.port == 3389
+        && draft.host == "fixture.invalid" && draft.username == "qa-book" && draft.name == "New RDP fixture")
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn rdp_release_uses_previous_owner_for_modal_tab_or_native_focus_loss_and_reconnect_ignores_stale()
+{
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let old = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    let screen = Screen::default();
+    assert!(screen.update(1, 1, &[19, 20, 1, 255]));
+    for event in [
+        Event::State {
+            pane: old,
+            stage: Stage::Connected,
+            message: String::new(),
+        },
+        Event::RdpScreen {
+            pane: old,
+            screen: screen.clone(),
+        },
+        Event::Bytes {
+            pane: old,
+            bytes: b"\x1b[5n".to_vec(),
+        },
+    ] {
+        tx.send(event).unwrap();
+    }
+    let painted = frame(&mut app, &ctx, 0.1, vec![]);
+    let middle = image_rect(&painted).center();
+    assert!(cmd.try_recv().is_err());
+    app.ws.change_layout(old, crate::state::Split::Grid, true);
+    assert_eq!(app.ws.group(old).unwrap().panes, vec![old]);
+    let press = || {
+        vec![
+            mouse(middle, PointerButton::Secondary, true),
+            key(Key::A, Key::A, true, Modifiers::NONE),
+        ]
+    };
+    let released = |cmd: &Receiver<Command>| {
+        assert!(
+            drain_input(cmd, old)
+                == [
+                    Input::Key {
+                        code: 30,
+                        extended: false,
+                        down: false
+                    },
+                    Input::Button {
+                        which: RdpButton::Right,
+                        down: false,
+                        x: 0,
+                        y: 0
+                    }
+                ]
+        );
+    };
+    frame(&mut app, &ctx, 0.2, press());
+    assert!(drain_input(&cmd, old).contains(&Input::Key {
+        code: 30,
+        extended: false,
+        down: true
+    }));
+    app.dialog = Some(Dialog::About);
+    frame(
+        &mut app,
+        &ctx,
+        0.3,
+        vec![key(Key::B, Key::B, true, Modifiers::NONE)],
+    );
+    released(&cmd);
+    app.dialog = None;
+    frame(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![
+            mouse(middle, PointerButton::Secondary, false),
+            key(Key::A, Key::A, false, Modifiers::NONE),
+        ],
+    );
+    frame(&mut app, &ctx, 0.5, press());
+    assert!(!drain_input(&cmd, old).is_empty());
+    frame(&mut app, &ctx, 0.6, vec![egui::Event::WindowFocused(false)]);
+    released(&cmd);
+    frame(
+        &mut app,
+        &ctx,
+        0.7,
+        vec![
+            egui::Event::WindowFocused(true),
+            mouse(middle, PointerButton::Secondary, false),
+            key(Key::A, Key::A, false, Modifiers::NONE),
+        ],
+    );
+    frame(&mut app, &ctx, 0.8, press());
+    assert!(!drain_input(&cmd, old).is_empty());
+    app.ws.set_active(None);
+    released(&cmd);
+    app.ws.focus(old);
+    tx.send(Event::State {
+        pane: old,
+        stage: Stage::Failed,
+        message: "fixture connection failed".into(),
+    })
+    .unwrap();
+    assert!(screen.update(1, 1, &[219, 220, 201, 255]));
+    tx.send(Event::RdpScreen {
+        pane: old,
+        screen: screen.clone(),
+    })
+    .unwrap();
+    let failed = frame(&mut app, &ctx, 0.9, vec![]);
+    assert!(has_text(&failed, "fixture connection failed"));
+    assert!(node(&failed, "Удалённый рабочий стол").is_none());
+    assert!(screen.take().is_some());
+    click_at(&mut app, &ctx, 1.0, label(&failed, "Подключиться снова"));
+    let Command::ConnectChecked { pane: fresh, .. } = cmd.try_recv().unwrap() else {
+        panic!("expected reconnect")
+    };
+    assert_ne!(fresh, old);
+    assert!(app.ws.tab(old).is_none());
+    tx.send(Event::State {
+        pane: fresh,
+        stage: Stage::Connected,
+        message: String::new(),
+    })
+    .unwrap();
+    assert!(screen.update(1, 1, &[100, 1, 1, 255]));
+    tx.send(Event::RdpScreen {
+        pane: old,
+        screen: screen.clone(),
+    })
+    .unwrap();
+    let waiting = frame(&mut app, &ctx, 1.1, vec![]);
+    assert!(node(&waiting, "Удалённый рабочий стол").is_none());
+    assert!(screen.take().is_some());
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn rdp_waiting_caption_stays_legible_and_remote_pixels_keep_their_colors() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.theme = Theme::BlackGreen;
+    app.ws.snapshot.settings.ui_scale_percent = 150;
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    tx.send(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let waiting = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&waiting, "Ожидание изображения…"));
+    assert!(
+        text_colors(&waiting)
+            .iter()
+            .any(|(text, color)| text.starts_with("Ожидание изображения")
+                && *color == Color32::WHITE),
+        "the RDP waiting caption keeps its own contrast, not the green UI text"
+    );
+    assert!(inspect(&waiting).1.contains(&rgb(0x000000)));
+
+    let screen = Screen::default();
+    assert!(screen.update(2, 1, &[10, 20, 30, 255, 40, 50, 60, 255]));
+    tx.send(Event::RdpScreen {
+        pane,
+        screen: screen.clone(),
+    })
+    .unwrap();
+    let shown = frame(&mut app, &ctx, 0.3, vec![]);
+    let texture = shown
+        .textures_delta
+        .set
+        .iter()
+        .find_map(|(id, delta)| {
+            let egui::ImageData::Color(image) = &delta.image;
+            (image.size == [2, 1]
+                && image.pixels == [Color32::from_rgb(10, 20, 30), Color32::from_rgb(40, 50, 60)])
+            .then_some(*id)
+        })
+        .expect("remote pixels are uploaded unchanged");
+    assert!(
+        shown
+            .shapes
+            .iter()
+            .any(|clip| matches!(&clip.shape, egui::Shape::Mesh(mesh)
+            if mesh.texture_id == texture
+                && mesh.vertices.iter().all(|vertex| vertex.color == Color32::WHITE))),
+        "the theme never tints the remote framebuffer"
+    );
+
+    app.ws.snapshot.settings.theme = Theme::Light;
+    let light = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(
+        inspect(&light)
+            .1
+            .contains(&rgb(Theme::Light.palette().panel))
+    );
+    assert!(screen.take().is_none());
+}

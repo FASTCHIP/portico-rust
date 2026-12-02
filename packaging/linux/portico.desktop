@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Portico
+GenericName=Remote session client
+GenericName[ru]=Клиент удалённых сеансов
+Exec=portico
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupNotify=true

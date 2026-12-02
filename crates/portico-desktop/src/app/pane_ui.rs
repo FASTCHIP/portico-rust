@@ -1,0 +1,269 @@
+use super::*;
+use crate::{state::Split, tools::Tool};
+impl PorticoApp {
+    pub(super) fn open_find(&mut self) {
+        if let Some(id) = self.ws.active
+            && let Some(term) = self.ws.tab_mut(id).and_then(Tab::term_mut)
+        {
+            let f = term.find.get_or_insert_with(Default::default);
+            f.autofocus = true;
+            self.focus_terminal = false;
+        }
+    }
+    pub(super) fn work_area(&mut self, ui: &mut Ui, active: PaneId, s: &Settings, blocked: bool) {
+        if self
+            .ws
+            .tab(active)
+            .is_some_and(|tab| tab.protocol == Some(Protocol::Rdp))
+        {
+            self.rdp_area(ui, active, s.language, blocked);
+            return;
+        }
+        let Some(g) = self.ws.group(active) else {
+            return;
+        };
+        let owner = g.id;
+        let mode = g.split;
+        let panes = g.panes.clone();
+        let lang = s.language;
+        let p = s.theme.palette();
+        let t = |a, b| lang.text(a, b);
+        let mut change = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.small(t("Раскладка:", "Layout:"));
+            for m in [Split::One, Split::Columns, Split::Rows, Split::Grid] {
+                if ui.selectable_label(m == mode, m.label(lang)).clicked() && m != mode {
+                    change = Some(m);
+                }
+            }
+            if ui
+                .button(t("Найти", "Find"))
+                .on_hover_text("Ctrl+Shift+F")
+                .clicked()
+            {
+                self.open_find();
+            }
+            let live = self
+                .ws
+                .active_tab()
+                .is_some_and(|t| t.stage == Stage::Connected);
+            if ui
+                .add_enabled(live, Button::new(t("Строка…", "Send line…")))
+                .clicked()
+            {
+                self.dialog = Some(Dialog::Tools(Tool::line(active)));
+            }
+            if self.ws.active_tab().is_some_and(Tab::connected_ssh)
+                && ui.button(t("Туннель…", "Tunnel…")).clicked()
+            {
+                self.dialog = Some(Dialog::Tools(Tool::Tunnel {
+                    pane: active,
+                    port: String::new(),
+                }));
+            }
+            if ui
+                .add_enabled(
+                    self.ws.active_tab().is_some(),
+                    Button::new(t("Диагностика", "Diagnostics")),
+                )
+                .clicked()
+            {
+                self.dialog = Some(Dialog::Tools(Tool::Diagnostics { pane: active }));
+            }
+            if ui
+                .add_enabled(
+                    self.ws.ready && !self.ws.offline,
+                    Button::new(t("Макросы", "Macros")),
+                )
+                .clicked()
+            {
+                self.dialog = Some(Dialog::Tools(Tool::book(active)));
+            }
+        });
+        if let Some(mode) = change {
+            if self.ws.needs_confirmation(owner, mode) {
+                self.dialog = Some(Dialog::Tools(Tool::Layout { owner, split: mode }));
+            } else {
+                self.ws.change_layout(owner, mode, false);
+            }
+            ui.ctx().request_repaint();
+        }
+        let obstructed = blocked || self.dialog.is_some();
+        // A search panel owns its whole input frame, including the frame that dismisses it.
+        // Otherwise Escape + queued text can reach the newly focused terminal together.
+        let searching = self.ws.tab(active).is_some_and(Tab::is_searching);
+        if !obstructed && searching {
+            self.search_bar(ui, active, lang);
+        }
+        let available = ui.available_rect_before_wrap();
+        let (nx, ny) = mode.dimensions();
+        let size = available.size() / Vec2::new(nx as f32, ny as f32);
+        let mut pick = None;
+        for (i, id) in panes.iter().copied().enumerate() {
+            let pos = available.min + Vec2::new((i % nx) as f32 * size.x, (i / nx) as f32 * size.y);
+            let rect = egui::Rect::from_min_size(pos, size).shrink(1.0);
+            if rect.width() < 12. || rect.height() < 12. {
+                continue;
+            }
+            let mut sub = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("terminal-cell", id))
+                    .max_rect(rect.shrink(2.0))
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            sub.set_clip_rect(rect.intersect(ui.clip_rect()));
+            let border = if active == id { p.accent } else { p.border };
+            ui.painter().rect_stroke(
+                rect,
+                2.,
+                Stroke::new(1.0, rgb(border)),
+                egui::StrokeKind::Inside,
+            );
+            if sub
+                .selectable_label(id == active, format!("{} {}", t("Панель", "Pane"), i + 1))
+                .clicked()
+            {
+                pick = Some(id);
+            }
+            if self.terminal(&mut sub, id, s, obstructed || searching, id == active) {
+                pick = Some(id);
+            }
+        }
+        if !obstructed && let Some(id) = pick {
+            self.ws.focus(id);
+            self.focus_terminal = true;
+            self.sync_files();
+            ui.ctx().request_repaint();
+        }
+        self.link_sizes
+            .retain(|pane, _| self.ws.tab(*pane).is_some());
+    }
+    fn rdp_area(&mut self, ui: &mut Ui, pane: PaneId, lang: Language, blocked: bool) {
+        let t = |a, b| lang.text(a, b);
+        let can_reconnect = !self.ws.offline && !blocked;
+        let Some(tab) = self.ws.tab_mut(pane) else {
+            return;
+        };
+        let crate::state::Content::Desktop(desktop) = &mut tab.content else {
+            return;
+        };
+        let connected = tab.stage == Stage::Connected;
+        let mut reconnect = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("RDP · {}", stage_name(lang, tab.stage)));
+            if connected {
+                ui.checkbox(
+                    &mut desktop.shrink_only,
+                    t("Без увеличения", "Don't upscale"),
+                );
+                ui.small(t(
+                    "Щёлкните изображение для ввода",
+                    "Click the image to send input",
+                ));
+            } else if matches!(tab.stage, Stage::Closed | Stage::Failed) {
+                reconnect = ui
+                    .add_enabled(
+                        can_reconnect,
+                        Button::new(t("Подключиться снова", "Reconnect")),
+                    )
+                    .clicked();
+            }
+        });
+        if !tab.message.is_empty() {
+            if tab.stage == Stage::Failed {
+                crate::forms::warning(ui, &tab.message);
+            } else {
+                ui.label(&tab.message);
+            }
+        }
+        if connected {
+            let events = desktop.show(ui, pane, lang, !blocked);
+            self.ws.send_rdp(pane, events);
+        } else if reconnect {
+            self.ws.reconnect_rdp(pane);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn search_bar(&mut self, ui: &mut Ui, pane: PaneId, lang: Language) {
+        let Some(term) = self.ws.tab_mut(pane).and_then(Tab::term_mut) else {
+            return;
+        };
+        let Some(mut f) = term.find.take() else {
+            return;
+        };
+        let t = |a, b| lang.text(a, b);
+        let rev = term.revision();
+        let finished = f.advance(term.screen_mut(), rev, 64);
+        let mut jump = finished;
+        let mut close = false;
+        egui::Grid::new(("find-query", pane))
+            .num_columns(2)
+            .show(ui, |ui| {
+                let field =
+                    crate::forms::field(ui, t("Текст для поиска", "Search text"), &mut f.query);
+                if f.autofocus {
+                    field.request_focus();
+                    f.autofocus = false;
+                }
+                if field.changed() {
+                    f.clear();
+                }
+            });
+        ui.horizontal_wrapped(|ui| {
+            let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            let prev = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Enter));
+            if ui
+                .add_enabled(f.permitted(), Button::new(t("Искать", "Search")))
+                .clicked()
+                || ((enter || prev) && !f.done())
+            {
+                f.start(term.screen(), rev);
+            }
+            let available = f.done() && !f.hits.is_empty();
+            if ui
+                .add_enabled(available, Button::new(t("Назад", "Previous match")))
+                .clicked()
+                || (prev && available)
+            {
+                f.step(true);
+                jump = true;
+            }
+            if ui
+                .add_enabled(available, Button::new(t("Вперёд", "Next match")))
+                .clicked()
+                || (enter && available)
+            {
+                f.step(false);
+                jump = true;
+            }
+            if f.done() {
+                let n = f.hits.len();
+                ui.label(format!(
+                    "{}: {}/{}{}",
+                    t("Совпадение", "Match"),
+                    if n == 0 { 0 } else { f.index + 1 },
+                    n,
+                    if f.capped { "+" } else { "" }
+                ));
+            } else if f.busy() {
+                ui.spinner();
+            }
+            close = ui.button(t("Закрыть поиск", "Close search")).clicked()
+                || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        });
+        if jump && let Some(h) = f.active() {
+            term.scroll_to(h.start.0);
+        }
+        if close {
+            term.scroll = 0;
+            term.apply_scroll();
+            self.focus_terminal = true;
+        } else {
+            if f.busy() {
+                ui.ctx().request_repaint();
+            }
+            term.find = Some(f);
+        }
+    }
+}

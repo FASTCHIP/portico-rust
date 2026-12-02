@@ -1,6 +1,6 @@
-"""Run the Rust bootstrap against a real, credential-free FreeRDP listener.
-Windows only. A disposable certificate is needed by the independent server;
-this test does not trust it or authenticate. Its private key is never exported.
+"""Check X.224 and TLS pinning against a credential-free FreeRDP listener.
+Windows only. Test trust is an explicit DER leaf in a disposable profile;
+private keys stay in the temporary fixture directory.
 """
 import argparse
 import hashlib
@@ -27,6 +27,32 @@ PINS = {
 def sha(path):
     with path.open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
+
+def tree_state(root):
+    return {p.relative_to(root).as_posix(): None if p.is_dir() else sha(p)
+            for p in root.rglob('*')}
+
+def peer_counts(log):
+    events = log.read_text('utf8', errors='replace').splitlines()
+    return {'connections': events.count('QA_STAGE 1'),
+            'logins': sum(line.startswith('QA_LOGIN') for line in events),
+            'ready': sum(line.startswith('QA_READY') for line in events)}
+
+def make_leaf(box, name, sdk, cfg, env, pin):
+    leaf = box / name
+    leaf.mkdir()
+    openssl = sdk / 'bin/openssl.exe'
+    subprocess.run([openssl, 'req', '-new', '-newkey', 'rsa:2048', '-x509', '-nodes', '-sha256',
+                    '-keyout', leaf/'server.key', '-out', leaf/'server.crt',
+                    '-subj', '/CN=localhost', '-days', '1', '-config', cfg], check=True,
+                   cwd=box, env=env, capture_output=True, timeout=15)
+    subprocess.run([openssl, 'x509', '-in', leaf/'server.crt', '-outform', 'DER', '-out', pin],
+                   check=True, cwd=box, env=env, capture_output=True, timeout=15)
+    return leaf
+
+def install_leaf(leaf, box):
+    for name in ('server.key', 'server.crt'):
+        (leaf / name).replace(box / name)
 
 def run(app, sdk, gcc, work, runtime):
     for rel, expected in PINS.items():
@@ -58,18 +84,47 @@ def run(app, sdk, gcc, work, runtime):
                         '-lfreerdp3', '-lwinpr3', '-lws2_32'], check=True, cwd=box, timeout=40,
                        env={**env, 'PATH': os.pathsep.join(map(str, (gcc.parent, sys32)))})
         cfg = box / 'server.cnf'
-        cfg.write_text('[req]\ndistinguished_name=dn\n[dn]\n', encoding='ascii')
+        cfg.write_text('[req]\ndistinguished_name=dn\nx509_extensions=leaf\n[dn]\n'
+                       '[leaf]\nbasicConstraints=critical,CA:false\n'
+                       'keyUsage=critical,digitalSignature,keyEncipherment\n'
+                       'extendedKeyUsage=serverAuth\n'
+                       'subjectAltName=DNS:localhost,IP:127.0.0.1\n', encoding='ascii')
         server_env = {**env, 'PATH': os.pathsep.join(map(str, (sdk/'bin', sys32))),
                       'OPENSSL_CONF': str(cfg), 'OPENSSL_MODULES': str(sdk/'lib/ossl-modules'),
                       'WINPR_NATIVE_SSPI': '0', 'WLOG_LEVEL': 'WARN'}
-        subprocess.run([sdk/'bin/openssl.exe', 'req', '-new', '-newkey', 'rsa:2048', '-x509', '-nodes',
-                        '-keyout', 'server.key', '-out', 'server.crt', '-subj', '/CN=localhost', '-days', '1',
-                        '-config', cfg], check=True, cwd=box, env=server_env, capture_output=True, timeout=15)
+        profile_a = home / 'trust-A'
+        profile_b = home / 'trust-B'
+        for profile in (profile_a, profile_b):
+            profile.mkdir()
+        pin_a = profile_a / 'server-cert.der'
+        pin_b = profile_b / 'server-cert.der'
+        leaf_a = make_leaf(box, 'leaf-A', sdk, cfg, server_env, pin_a)
+        leaf_b = make_leaf(box, 'leaf-B', sdk, cfg, server_env, pin_b)
+        if sha(pin_a) == sha(pin_b):
+            raise RuntimeError('the two QA leaf certificates must differ')
+        expected_home = tree_state(home)
+        install_leaf(leaf_a, box)
         (box / 'qa.sam').touch()  # deliberately no accounts
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         log = box / 'peer.log'
+        modes = []
+        tls = []
+        attempted = 0
+
+        def invoke(command, *args):
+            nonlocal attempted
+            attempted += 1
+            return subprocess.run([app, command, str(port), *args], cwd=box, env=env,
+                                  capture_output=True, text=True, timeout=10)
+
+        def check_step(label):
+            if tree_state(home) != expected_home:
+                raise RuntimeError(f'{label}: synthetic profile or trust changed')
+            if peer_counts(log) != {'connections': attempted, 'logins': 0, 'ready': 0}:
+                raise RuntimeError(f'{label}: peer did not corroborate one unauthenticated accept')
+
         with log.open('xb') as output:
             peer_env = {**server_env, 'PATH': os.pathsep.join(map(str, (runtime, sys32))),
                         'OPENSSL_MODULES': str(runtime/'ossl-modules')}
@@ -83,23 +138,56 @@ def run(app, sdk, gcc, work, runtime):
                     time.sleep(.05)
                 else:
                     raise RuntimeError('fixture did not bind loopback')
-                modes = []
                 for _ in range(2):
-                    r = subprocess.run([app, 'negotiate-loopback', str(port)], cwd=box, env=env,
-                                       capture_output=True, text=True, timeout=10, check=True)
+                    r = invoke('negotiate-loopback')
                     hit = re.fullmatch(rf'RDP_NEGOTIATED endpoint=127\.0\.0\.1:{port} mode=(HYBRID(?:_EX)?) authenticated=false', r.stdout.strip())
-                    if not hit:
-                        raise RuntimeError('unexpected probe result')
+                    if r.returncode != 0 or not hit:
+                        raise RuntimeError(f'unexpected X.224 result: exit={r.returncode}')
+                    check_step('X.224')
                     modes.append(hit[1])
+
+                for label, served, profile, accept in (
+                    ('initial', 'A', profile_a, True),
+                    ('repeat', 'A', profile_a, True),
+                    ('rotated', 'B', profile_a, False),
+                    ('control', 'B', profile_b, True),
+                ):
+                    if label == 'rotated':
+                        # The peer loads these files in its synchronous accept callback.
+                        # No restart, probe or trust change between the A and B connections.
+                        install_leaf(leaf_b, box)
+                    r = invoke('tls-loopback', profile)
+                    hit = re.fullmatch(rf'RDP_TLS_VERIFIED endpoint=127\.0\.0\.1:{port} '
+                                       rf'mode=(HYBRID(?:_EX)?) certificate=pinned authenticated=false',
+                                       r.stdout.removesuffix('\n'))
+                    if accept and r.returncode == 0 and hit:
+                        observation = {'exit': 0, 'certificate': 'pinned', 'mode': hit[1]}
+                    elif (not accept and r.returncode == 1 and not r.stdout
+                          and r.stderr.startswith('RDP_TLS_REJECTED')):
+                        observation = {'exit': 1, 'certificate': 'rejected', 'stdout_empty': True,
+                                       'stderr_prefix': 'RDP_TLS_REJECTED'}
+                    else:
+                        raise RuntimeError(f'unexpected TLS {label} result: exit={r.returncode}, '
+                                           f'stdout={r.stdout[:240]!r}, stderr={r.stderr[:240]!r}')
+                    check_step(f'TLS {label}')
+                    tls.append({'step': label, 'server_leaf': served,
+                                'trust_leaf': 'A' if profile == profile_a else 'B', **observation})
+                if srv.poll() is not None:
+                    raise RuntimeError(f'fixture exited unexpectedly ({srv.returncode})')
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                raise RuntimeError(f'{error}; X.224 verified={modes}; TLS verified={len(tls)}; '
+                                   f'peer={peer_counts(log)}') from None
             finally:
                 if srv.poll() is None:
                     srv.terminate()
-                srv.wait(5)
-        events = log.read_text('utf8', errors='replace').splitlines()
-        if events.count('QA_STAGE 1') != len(modes) or any(t.startswith(('QA_LOGIN', 'QA_READY')) for t in events):
-            raise RuntimeError('peer did not corroborate two unauthenticated connections')
-        return {'peer': 'FreeRDP', 'address': '127.0.0.1', 'selections': modes,
-                'connections': len(modes), 'logins': 0, 'client_sha256': sha(app)}
+                try:
+                    srv.wait(5)
+                except subprocess.TimeoutExpired:
+                    srv.kill()
+                    srv.wait(5)
+        check_step('final')
+        return {'peer': 'FreeRDP', 'address': '127.0.0.1', 'port': port, 'selections': modes,
+                'tls': tls, 'profiles_unchanged': True, **peer_counts(log), 'client_sha256': sha(app)}
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

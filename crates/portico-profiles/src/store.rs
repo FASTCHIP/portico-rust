@@ -1,0 +1,646 @@
+use portico_model::{
+    AccountMeta, PasswordChange, ProfileDraft, ProfileMeta, Protocol, SecretText, Settings,
+    Snapshot,
+};
+use std::{
+    collections::HashSet,
+    fmt,
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+use crate::{Error, Result, data::*, storage, vault::Credential};
+
+mod macros;
+mod rdp;
+mod recovery;
+
+const DB_FILE: &str = "profiles-v1.json";
+const PINS_FILE: &str = "ssh-pins-v1.json";
+
+/// Exclusive process lock for a dedicated store directory, not an OS privilege boundary.
+/// Never expose the store or its transport-only method directly to UI/IPC.
+pub struct Store {
+    root: PathBuf,
+    _lock: File,
+    db: Database,
+    shelf: macros::Shelf,
+    rdp: rdp::Trust,
+    pins: Pins,
+    raw_db: Option<Vec<u8>>,
+    raw_pins: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Store { [redacted] }")
+    }
+}
+
+impl Store {
+    /// Open a process-exclusive store in a user-private directory. Corrupt files are not repaired or replaced.
+    pub fn open(path: &Path) -> Result<Self> {
+        let (root, lock) = storage::locked_directory(path)?;
+        let raw_db = storage::read_raw(&root.join(DB_FILE))?;
+        let raw_pins = storage::read_raw(&root.join(PINS_FILE))?;
+        let db: Database = storage::decode(&raw_db)?.unwrap_or_default();
+        let pins: Pins = storage::decode(&raw_pins)?.unwrap_or_else(|| Pins {
+            version: 1,
+            entries: Vec::new(),
+        });
+        validate_database(&db).map_err(|_| Error::InvalidStore)?;
+        validate_pins(&pins).map_err(|_| Error::InvalidStore)?;
+        // A corrupt blob, edited destination or inaccessible vault must not become a fresh store.
+        for profile in &db.profiles {
+            if let Some(password) = &profile.password {
+                password.verify(
+                    &profile
+                        .fields
+                        .password_binding(&profile.id, profile.gateway.as_deref()),
+                )?;
+            }
+        }
+        for account in &db.accounts {
+            account.password.verify(&account_binding(&account.meta))?;
+        }
+        let shelf = macros::Shelf::open(&root)?;
+        let rdp = rdp::Trust::open(&root)?;
+        Ok(Self {
+            rdp,
+            shelf,
+            root,
+            _lock: lock,
+            db,
+            pins,
+            raw_db,
+            raw_pins,
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            macros: self.shelf.metadata(),
+            accounts: self
+                .db
+                .accounts
+                .iter()
+                .map(|account| account.meta.clone())
+                .collect(),
+            profiles: self.db.profiles.iter().map(Profile::meta).collect(),
+            folders: folder_set(&self.db)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            settings: self.db.settings.clone(),
+        }
+    }
+
+    pub fn create_account(
+        &mut self,
+        name: String,
+        username: String,
+        password: SecretText,
+    ) -> Result<AccountMeta> {
+        self.check_unchanged()?;
+        let meta = self.new_account_meta(&name, username)?;
+        let password = Credential::seal(password.expose(), &account_binding(&meta))?;
+        self.insert_account(meta, password)
+    }
+
+    pub fn edit_account(
+        &mut self,
+        id: &str,
+        name: String,
+        username: String,
+        password: Option<SecretText>,
+    ) -> Result<AccountMeta> {
+        self.check_unchanged()?;
+        let index = account_index(&self.db, id)?;
+        let old = &self.db.accounts[index];
+        let name = self.account_name(&name, Some(id))?;
+        check_username(&username, true)?;
+        let meta = AccountMeta {
+            id: id.into(),
+            name,
+            username,
+        };
+        let password = match password {
+            Some(secret) => Credential::seal(secret.expose(), &account_binding(&meta))?,
+            None if meta.username == old.meta.username => old.password.clone(),
+            None => return Err(Error::ConsentRequired),
+        };
+        let mut next = self.db.clone();
+        next.accounts[index] = Account {
+            meta: meta.clone(),
+            password,
+        };
+        self.commit(next)?;
+        Ok(meta)
+    }
+
+    pub fn remove_account(&mut self, id: &str) -> Result<()> {
+        let index = account_index(&self.db, id)?;
+        let mut next = self.db.clone();
+        next.accounts.remove(index);
+        self.commit(next)
+    }
+
+    pub fn promote_profile(&mut self, id: &str, name: String) -> Result<AccountMeta> {
+        self.check_unchanged()?;
+        let row = &self.db.profiles[profile_index(&self.db, id)?];
+        let password = row
+            .password
+            .as_ref()
+            .filter(|_| row.fields.supports_book())
+            .ok_or(Error::NoPassword)?;
+        let meta = self.new_account_meta(&name, row.fields.username.clone())?;
+        let copy = password.copy_for(
+            &row.fields.password_binding(id, row.gateway.as_deref()),
+            &account_binding(&meta),
+        )?;
+        self.insert_account(meta, copy)
+    }
+
+    pub fn save_profile(
+        &mut self,
+        draft: ProfileDraft,
+        password: PasswordChange,
+    ) -> Result<ProfileMeta> {
+        self.check_unchanged()?;
+        let index = draft
+            .id
+            .as_deref()
+            .map(|id| profile_index(&self.db, id))
+            .transpose()?;
+        let id = draft.id.clone().unwrap_or_else(new_id);
+        let gateway = draft.gateway.clone();
+        let fields = SessionFields::from_draft(draft)?;
+        let credential = match password {
+            PasswordChange::Clear => None,
+            PasswordChange::Keep => {
+                let mut retained = None;
+                if let Some(old) = index.map(|i| &self.db.profiles[i])
+                    && let Some(password) = &old.password
+                {
+                    if old.gateway != gateway
+                        || !fields.matches(
+                            old.fields.protocol.into(),
+                            &old.fields.host,
+                            old.fields.port,
+                            &old.fields.username,
+                        )
+                    {
+                        return Err(Error::ConsentRequired);
+                    }
+                    retained = Some(password.clone());
+                }
+                retained
+            }
+            PasswordChange::New(secret) => {
+                check_username(&fields.username, true)?;
+                Some(Credential::seal(
+                    secret.expose(),
+                    &fields.password_binding(&id, gateway.as_deref()),
+                )?)
+            }
+            PasswordChange::FromAccount(account_id) => {
+                if !fields.supports_book() {
+                    return Err(Error::InvalidInput("account protocol"));
+                }
+                let account = &self.db.accounts[account_index(&self.db, &account_id)?];
+                if account.meta.username != fields.username {
+                    return Err(Error::AccountMismatch);
+                }
+                Some(account.password.copy_for(
+                    &account_binding(&account.meta),
+                    &fields.password_binding(&id, gateway.as_deref()),
+                )?)
+            }
+        };
+        let row = Profile {
+            gateway,
+            id,
+            fields,
+            password: credential,
+        };
+        let meta = row.meta();
+        let mut next = self.db.clone();
+        if let Some(index) = index {
+            next.profiles[index] = row;
+        } else {
+            next.profiles.push(row);
+        }
+        self.commit(next)?;
+        Ok(meta)
+    }
+
+    pub fn delete_profile(&mut self, id: &str) -> Result<()> {
+        let index = profile_index(&self.db, id)?;
+        let mut next = self.db.clone();
+        next.profiles.remove(index);
+        self.commit(next)
+    }
+
+    /// Use a profile password only after the trusted transport has matched the actual endpoint
+    /// and completed the applicable SSH host-key or RDP TLS verification. The supplied tuple is
+    /// checked byte-for-byte; callbacks must not log, export or retain the borrowed password.
+    pub fn with_transport_password<R>(
+        &self,
+        id: &str,
+        protocol: Protocol,
+        host: &str,
+        port: u16,
+        username: &str,
+        callback: impl FnOnce(Option<&str>) -> R,
+    ) -> Result<R> {
+        self.check_unchanged()?;
+        let row = &self.db.profiles[profile_index(&self.db, id)?];
+        if !row.fields.matches(protocol, host, port, username) {
+            return Err(Error::DestinationMismatch);
+        }
+        row.use_password(callback)
+    }
+
+    /// Return the exact host/port's prior SSH pin. `None` is not trust.
+    pub fn ssh_pin(&self, host: &str, port: u16) -> Result<Option<&str>> {
+        check_host(host, port)?;
+        self.check_unchanged()?;
+        Ok(self.pin_for(host, port).map(|p| p.fingerprint.as_str()))
+    }
+
+    /// Persist the fingerprint only after explicit user approval of that exact live SSH handshake.
+    /// A repeat of the same pin is a no-op; a different pin is always refused.
+    pub fn pin_ssh_key(&mut self, host: &str, port: u16, fingerprint: &str) -> Result<()> {
+        check_host(host, port)?;
+        check_fingerprint(fingerprint)?;
+        self.check_unchanged()?;
+        if let Some(existing) = self.pin_for(host, port) {
+            return if existing.fingerprint == fingerprint {
+                Ok(())
+            } else {
+                Err(Error::PinConflict)
+            };
+        }
+        if self.pins.entries.len() >= MAX_ROWS {
+            return Err(Error::Limit);
+        }
+        let mut next = self.pins.clone();
+        next.entries.push(Pin {
+            host: host.into(),
+            port,
+            fingerprint: fingerprint.into(),
+        });
+        let raw = storage::replace(&self.root, PINS_FILE, &next, self.raw_pins.is_some())?;
+        self.pins = next;
+        self.raw_pins = Some(raw);
+        Ok(())
+    }
+
+    pub fn add_folder(&mut self, path: &str) -> Result<()> {
+        let path = folder_path(path)?;
+        if path.is_empty() {
+            return Err(Error::InvalidInput("folder"));
+        }
+        let mut next = self.db.clone();
+        next.folders.insert(path);
+        self.commit(next)
+    }
+
+    pub fn rename_folder(&mut self, path: &str, name: &str) -> Result<()> {
+        let from = folder_path(path)?;
+        let name = name.trim();
+        check_segment(name)?;
+        let parent = from.rsplit_once('/').map_or("", |(p, _)| p);
+        let to = join_folder(parent, name);
+        self.relocate_folder(&from, &to)
+    }
+
+    pub fn move_folder(&mut self, path: &str, parent: &str) -> Result<()> {
+        let from = folder_path(path)?;
+        let parent = folder_path(parent)?;
+        if !parent.is_empty() && !folder_set(&self.db).contains(parent.as_str()) {
+            return Err(Error::NotFound);
+        }
+        let name = from.rsplit('/').next().unwrap_or_default();
+        let to = join_folder(&parent, name);
+        self.relocate_folder(&from, &to)
+    }
+
+    /// Move one saved connection to another existing folder (empty = root) in
+    /// one transaction. Identity, saved password and host pins are untouched;
+    /// only `folder` changes. A name already used in the target folder is
+    /// refused so the tree never shows two indistinguishable rows.
+    pub fn move_profile(&mut self, id: &str, folder: &str) -> Result<()> {
+        self.check_unchanged()?;
+        let folder = folder_path(folder)?;
+        if !folder.is_empty() && !folder_set(&self.db).contains(folder.as_str()) {
+            return Err(Error::NotFound);
+        }
+        let index = profile_index(&self.db, id)?;
+        if self.db.profiles[index].fields.folder == folder {
+            return Ok(());
+        }
+        let name = &self.db.profiles[index].fields.name;
+        if self
+            .db
+            .profiles
+            .iter()
+            .enumerate()
+            .any(|(i, row)| i != index && row.fields.folder == folder && &row.fields.name == name)
+        {
+            return Err(Error::DuplicateName);
+        }
+        let mut next = self.db.clone();
+        next.profiles[index].fields.folder = folder;
+        self.commit(next)
+    }
+
+    /// Copy one saved connection under a new identity in the same folder. The name is
+    /// made unique inside that folder and the saved password is re-bound to the copy
+    /// inside the store, so no secret material reaches the caller. Host pins stay
+    /// attached to the original endpoint and are not duplicated.
+    pub fn duplicate_profile(&mut self, id: &str) -> Result<ProfileMeta> {
+        self.check_unchanged()?;
+        let source = &self.db.profiles[profile_index(&self.db, id)?];
+        let folder = source.fields.folder.clone();
+        let mut used: HashSet<String> = self
+            .db
+            .profiles
+            .iter()
+            .filter(|row| row.fields.folder == folder)
+            .map(|row| row.fields.name.clone())
+            .collect();
+        let row = copy_row(source, &folder, &mut used)?;
+        let meta = row.meta();
+        if self.db.profiles.len() >= MAX_ROWS {
+            return Err(Error::Limit);
+        }
+        let mut next = self.db.clone();
+        next.profiles.push(row);
+        self.commit(next)?;
+        Ok(meta)
+    }
+
+    /// Copy a folder with its subfolders and connections beside the original, in one
+    /// transaction. Every copied connection gets its own identity and a password
+    /// re-bound to it; the source folder and its rows are left untouched.
+    pub fn duplicate_folder(&mut self, path: &str) -> Result<String> {
+        self.check_unchanged()?;
+        let path = folder_path(path)?;
+        let known = folder_set(&self.db);
+        if path.is_empty() || !known.contains(path.as_str()) {
+            return Err(Error::NotFound);
+        }
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+        let base = path.rsplit('/').next().unwrap_or_default();
+        let target = free_folder_name(&known, parent, base)?;
+        let mut next = self.db.clone();
+        for folder in &known {
+            if within(folder, &path) {
+                next.folders.insert(replace_prefix(folder, &path, &target));
+            }
+        }
+        let mut used: std::collections::HashMap<String, HashSet<String>> = next
+            .profiles
+            .iter()
+            .fold(std::collections::HashMap::new(), |mut map, row| {
+                map.entry(row.fields.folder.clone())
+                    .or_default()
+                    .insert(row.fields.name.clone());
+                map
+            });
+        let mut added = 0usize;
+        for row in &self.db.profiles {
+            if !within(&row.fields.folder, &path) {
+                continue;
+            }
+            let folder = replace_prefix(&row.fields.folder, &path, &target);
+            let slot = used.entry(folder.clone()).or_default();
+            let copy = copy_row(row, &folder, slot)?;
+            next.profiles.push(copy);
+            added += 1;
+        }
+        if self.db.profiles.len() + added > MAX_ROWS || folder_set(&next).len() > MAX_ROWS {
+            return Err(Error::Limit);
+        }
+        self.commit(next)?;
+        Ok(target)
+    }
+
+    /// Remove the folder, all child folders and their profiles in one transaction.
+    pub fn delete_folder(&mut self, path: &str) -> Result<()> {
+        let path = folder_path(path)?;
+        if path.is_empty() || !folder_set(&self.db).contains(path.as_str()) {
+            return Err(Error::NotFound);
+        }
+        let mut next = self.db.clone();
+        next.folders.retain(|p| !within(p, &path));
+        next.profiles.retain(|p| !within(&p.fields.folder, &path));
+        self.commit(next)
+    }
+
+    pub fn save_settings(&mut self, settings: Settings) -> Result<()> {
+        if !settings.valid() {
+            return Err(Error::InvalidInput("settings"));
+        }
+        let mut next = self.db.clone();
+        next.settings = settings;
+        self.commit(next)
+    }
+
+    pub fn export_metadata(&self) -> Result<MetadataExport> {
+        if self.db.profiles.iter().any(|p| p.gateway.is_some()) {
+            return Err(Error::InvalidInput(
+                "this export format cannot represent an SSH gateway",
+            ));
+        }
+        Ok(MetadataExport {
+            format: EXPORT_FORMAT.into(),
+            folders: self.db.folders.clone(),
+            sessions: self
+                .db
+                .profiles
+                .iter()
+                .map(|row| row.fields.clone())
+                .collect(),
+        })
+    }
+
+    /// Import metadata only. Existing rows are not changed and pins are not considered or written.
+    pub fn import_metadata(&mut self, data: MetadataExport) -> Result<usize> {
+        if data.format != EXPORT_FORMAT {
+            return Err(Error::InvalidInput("import format"));
+        }
+        if data.sessions.len() > MAX_ROWS || data.folders.len() > MAX_ROWS {
+            return Err(Error::Limit);
+        }
+        let mut next = self.db.clone();
+        let mut known: HashSet<_> = next.profiles.iter().map(|p| p.fields.clone()).collect();
+        let mut count = 0;
+        for fields in data.sessions {
+            fields.validate()?;
+            if known.insert(fields.clone()) {
+                next.profiles.push(Profile {
+                    gateway: None,
+                    id: new_id(),
+                    fields,
+                    password: None,
+                });
+                count += 1;
+            }
+        }
+        next.folders.extend(data.folders);
+        if count == 0 && next.folders == self.db.folders {
+            return self.check_unchanged().map(|()| 0);
+        }
+        self.commit(next)?;
+        Ok(count)
+    }
+
+    fn pin_for(&self, host: &str, port: u16) -> Option<&Pin> {
+        self.pins
+            .entries
+            .iter()
+            .find(|p| p.host == host && p.port == port)
+    }
+
+    fn account_name(&self, name: &str, excluding: Option<&str>) -> Result<String> {
+        let name = name.trim();
+        check_name(name, 160)?;
+        let lower = name.to_lowercase();
+        if self
+            .db
+            .accounts
+            .iter()
+            .any(|a| Some(a.meta.id.as_str()) != excluding && a.meta.name.to_lowercase() == lower)
+        {
+            return Err(Error::DuplicateName);
+        }
+        Ok(name.into())
+    }
+
+    fn new_account_meta(&self, name: &str, username: String) -> Result<AccountMeta> {
+        check_username(&username, true)?;
+        Ok(AccountMeta {
+            id: new_id(),
+            name: self.account_name(name, None)?,
+            username,
+        })
+    }
+
+    fn insert_account(&mut self, meta: AccountMeta, password: Credential) -> Result<AccountMeta> {
+        let mut next = self.db.clone();
+        next.accounts.push(Account {
+            meta: meta.clone(),
+            password,
+        });
+        self.commit(next)?;
+        Ok(meta)
+    }
+
+    fn relocate_folder(&mut self, from: &str, to: &str) -> Result<()> {
+        let known = folder_set(&self.db);
+        if from.is_empty() || !known.contains(from) {
+            return Err(Error::NotFound);
+        }
+        if from == to {
+            return self.check_unchanged();
+        }
+        if within(to, from) {
+            return Err(Error::InvalidInput("folder destination"));
+        }
+        if known.contains(to) {
+            return Err(Error::DuplicateName);
+        }
+        let remap = |path: &str| {
+            if within(path, from) {
+                format!("{to}{}", &path[from.len()..])
+            } else {
+                path.to_owned()
+            }
+        };
+        let mut next = self.db.clone();
+        next.folders = self.db.folders.iter().map(|p| remap(p)).collect();
+        for row in &mut next.profiles {
+            row.fields.folder = remap(&row.fields.folder);
+        }
+        self.commit(next)
+    }
+
+    fn check_unchanged(&self) -> Result<()> {
+        if storage::read_raw(&self.root.join(DB_FILE))? != self.raw_db
+            || storage::read_raw(&self.root.join(PINS_FILE))? != self.raw_pins
+            || !self.rdp.unchanged(&self.root)?
+        {
+            return Err(Error::ChangedOnDisk);
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, next: Database) -> Result<()> {
+        self.check_unchanged()?;
+        validate_database(&next)?;
+        let raw = storage::replace(&self.root, DB_FILE, &next, self.raw_db.is_some())?;
+        self.db = next;
+        self.raw_db = Some(raw);
+        Ok(())
+    }
+}
+
+/// "name (copy)", then "name (copy 2)"…, never colliding with a row of the same folder.
+fn copy_name(base: &str, used: &HashSet<String>) -> Result<String> {
+    let mut candidate = format!("{base} (copy)");
+    let mut index = 2;
+    while used.contains(&candidate) {
+        candidate = format!("{base} (copy {index})");
+        index += 1;
+    }
+    check_name(&candidate, 1024)?;
+    Ok(candidate)
+}
+
+/// Copy one row as a new connection in `folder`, leaving `used` with the new name
+/// claimed so a batch copy never creates two rows with the same folder and name.
+fn copy_row(source: &Profile, folder: &str, used: &mut HashSet<String>) -> Result<Profile> {
+    let id = new_id();
+    let mut fields = source.fields.clone();
+    fields.folder = folder.to_owned();
+    fields.name = copy_name(&fields.name, used)?;
+    used.insert(fields.name.clone());
+    let password = match &source.password {
+        Some(credential) => Some(
+            credential.copy_for(
+                &source
+                    .fields
+                    .password_binding(&source.id, source.gateway.as_deref()),
+                &fields.password_binding(&id, source.gateway.as_deref()),
+            )?,
+        ),
+        None => None,
+    };
+    Ok(Profile {
+        gateway: source.gateway.clone(),
+        id,
+        fields,
+        password,
+    })
+}
+
+fn free_folder_name(
+    known: &std::collections::BTreeSet<&str>,
+    parent: &str,
+    base: &str,
+) -> Result<String> {
+    let mut candidate = format!("{base} (copy)");
+    let mut index = 2;
+    while known.contains(join_folder(parent, &candidate).as_str()) {
+        candidate = format!("{base} (copy {index})");
+        index += 1;
+    }
+    check_name(&candidate, 1024)?;
+    Ok(join_folder(parent, &candidate))
+}
+
+fn replace_prefix(path: &str, from: &str, to: &str) -> String {
+    format!("{to}{}", &path[from.len()..])
+}

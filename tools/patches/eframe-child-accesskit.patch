@@ -1,0 +1,57 @@
+--- a/src/native/glow_integration.rs
++++ b/src/native/glow_integration.rs
+@@ -89,6 +89,8 @@
+ /// The setup is divided between the `new` fn and `on_resume` fn. we can just assume that `on_resume` is a continuation of
+ /// `new` fn on all platforms. only on android, do we get multiple resumed events because app can be suspended.
+ struct GlutinWindowContext {
++    #[cfg(feature = "accesskit")]
++    child_accesskit_proxy: Option<EventLoopProxy<UserEvent>>,
+     egui_ctx: egui::Context,
+ 
+     swap_interval: glutin::surface::SwapInterval,
+@@ -275,6 +277,7 @@
+         #[cfg(feature = "accesskit")]
+         {
+             let event_loop_proxy = self.repaint_proxy.lock().clone();
++            glutin.child_accesskit_proxy=Some(event_loop_proxy.clone());
+             let viewport = glutin.viewports.get_mut(&ViewportId::ROOT).unwrap(); // we always have a root
+             if let Viewport {
+                 window: Some(window),
+@@ -1133,6 +1136,8 @@
+         // https://github.com/emilk/egui/pull/2541#issuecomment-1370767582
+ 
+         let mut slf = Self {
++            #[cfg(feature = "accesskit")]
++            child_accesskit_proxy: None,
+             egui_ctx: egui_ctx.clone(),
+             swap_interval,
+             gl_config,
+@@ -1187,6 +1192,8 @@
+                 &self.egui_ctx,
+                 viewport.builder.clone(),
+             );
++            #[cfg(feature="accesskit")]
++            let window_attributes=if viewport_id!=ViewportId::ROOT && self.child_accesskit_proxy.is_some(){window_attributes.with_visible(false)}else{window_attributes};
+             if window_attributes.transparent()
+                 && self.gl_config.supports_transparency() == Some(false)
+             {
+@@ -1206,14 +1213,17 @@
+ 
+         viewport.egui_winit.get_or_insert_with(|| {
+             log::debug!("Initializing egui_winit for viewport {viewport_id:?}");
+-            egui_winit::State::new(
++            let state=egui_winit::State::new(
+                 self.egui_ctx.clone(),
+                 viewport_id,
+                 event_loop,
+                 Some(window.scale_factor() as f32),
+                 event_loop.system_theme(),
+                 self.max_texture_side,
+-            )
++            );
++            #[cfg(feature="accesskit")]
++            let state={let mut state=state;if viewport_id!=ViewportId::ROOT && let Some(proxy)=&self.child_accesskit_proxy {state.init_accesskit(event_loop,window,proxy.clone());window.set_visible(viewport.builder.visible.unwrap_or(true));}state};
++            state
+         });
+ 
+         if viewport.gl_surface.is_none() {
