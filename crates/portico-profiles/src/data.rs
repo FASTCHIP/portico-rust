@@ -83,6 +83,18 @@ pub struct MetadataExport {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<portico_model::SessionIcon>,
+    #[serde(
+        default,
+        skip_serializing_if = "portico_model::rdp::Resolution::is_default"
+    )]
+    pub resolution: portico_model::rdp::Resolution,
+    #[serde(
+        default,
+        skip_serializing_if = "portico_model::rdp::Options::is_default"
+    )]
+    pub rdp_options: portico_model::rdp::Options,
     pub name: String,
     pub folder: String,
     pub protocol: ProtocolKey,
@@ -120,10 +132,21 @@ impl From<ProtocolKey> for Protocol {
 }
 
 impl SessionFields {
+    pub fn import_identity(&self) -> Self {
+        Self {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
+            ..self.clone()
+        }
+    }
     pub fn from_draft(draft: ProfileDraft) -> Result<Self> {
         let fields = Self {
             name: draft.name.trim().into(),
             folder: folder_path(&draft.folder)?,
+            icon: draft.icon,
+            resolution: draft.resolution,
+            rdp_options: draft.rdp_options,
             protocol: draft.protocol.into(),
             host: draft.host.trim().into(),
             port: draft.port,
@@ -187,6 +210,9 @@ impl Profile {
     pub fn meta(&self) -> ProfileMeta {
         let f = &self.fields;
         ProfileMeta {
+            icon: f.icon,
+            resolution: f.resolution,
+            rdp_options: f.rdp_options,
             gateway: self.gateway.clone(),
             id: self.id.clone(),
             name: f.name.clone(),

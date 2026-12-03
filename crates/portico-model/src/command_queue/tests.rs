@@ -134,6 +134,9 @@ fn interactive_open_and_replies_are_isolated_bounded_and_redacted() {
         cols: 80,
         rows: 24,
         target: ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: "local".into(),
             name: "Fixture".into(),

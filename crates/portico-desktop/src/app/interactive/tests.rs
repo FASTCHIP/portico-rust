@@ -144,7 +144,7 @@ fn accesskit_round_keys_mask_and_route_ordered_manual_answers() {
     ));
     app.ws.snapshot.settings.language = Language::En;
     let tree = frame(&mut app, &ctx, 0.1, vec![]);
-    click_at(&mut app, &ctx, 0.2, label(&tree, "▣ QA target"));
+    click_at(&mut app, &ctx, 0.2, label(&tree, "QA target"));
     assert!(cmd.try_recv().is_err()); // Single click only selects.
     let toolbar = frame(&mut app, &ctx, 0.3, vec![]);
     let login = button(&toolbar, "SSH: interactive login");
@@ -223,7 +223,16 @@ fn accesskit_round_keys_mask_and_route_ordered_manual_answers() {
         1.2,
         vec![egui::Event::Text("b-only".into())],
     );
-    click_at(&mut app, &ctx, 1.3, label(&b_prompt, "QA target"));
+    // The tree and the workspace tab now share a plain accessible label.
+    let tab = crate::app::tests::inspect(&b_prompt)
+        .0
+        .into_iter()
+        .find(|(s, pos)| {
+            s == "QA target" && pos.x > f32::from(app.ws.snapshot.settings.sidebar_width)
+        })
+        .unwrap()
+        .1;
+    click_at(&mut app, &ctx, 1.3, tab);
     let a_again = frame(&mut app, &ctx, 1.4, vec![]);
     assert_eq!(fields(&a_again), f);
     frame(

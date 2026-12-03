@@ -1,5 +1,88 @@
 //! Graphical sessions have a separate input type and a one-slot, non-serializable screen.
 use std::sync::{Arc, Mutex};
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub strict_name: bool,
+    pub wallpaper: bool,
+    pub dragging: bool,
+    pub animations: bool,
+    pub styles: bool,
+    pub smoothing: bool,
+    pub composition: bool,
+    pub depth: Depth,
+}
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum Depth {
+    #[default]
+    Auto,
+    Bpp16,
+    Bpp24,
+    Bpp32,
+}
+impl Options {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            strict_name: false,
+            wallpaper: true,
+            dragging: false,
+            animations: false,
+            styles: true,
+            smoothing: true,
+            composition: false,
+            depth: Depth::Auto,
+        }
+    }
+}
+
+#[derive(
+    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum Resolution {
+    #[default]
+    #[serde(rename = "1024x768")]
+    Standard,
+    #[serde(rename = "1280x720")]
+    Hd,
+    #[serde(rename = "1280x1024")]
+    Sxga,
+    #[serde(rename = "1600x900")]
+    HdPlus,
+    #[serde(rename = "1920x1080")]
+    FullHd,
+}
+impl Resolution {
+    pub const ALL: [Self; 5] = [
+        Self::Standard,
+        Self::Hd,
+        Self::Sxga,
+        Self::HdPlus,
+        Self::FullHd,
+    ];
+    pub fn size(self) -> (u16, u16) {
+        match self {
+            Self::Standard => (1024, 768),
+            Self::Hd => (1280, 720),
+            Self::Sxga => (1280, 1024),
+            Self::HdPlus => (1600, 900),
+            Self::FullHd => (1920, 1080),
+        }
+    }
+    pub fn label(self) -> String {
+        let (w, h) = self.size();
+        format!("{w} × {h}")
+    }
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Button {

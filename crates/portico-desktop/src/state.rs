@@ -82,6 +82,7 @@ pub(crate) enum Challenge {
         fingerprint: Option<String>,
     },
     Trust {
+        name_mismatch: bool,
         pane: PaneId,
         host: String,
         port: u16,
@@ -659,6 +660,7 @@ impl Workspace {
                 }
             }
             Event::Trust {
+                name_mismatch,
                 pane,
                 host,
                 port,
@@ -671,6 +673,7 @@ impl Workspace {
                         .any(|c| matches!(c, Challenge::Trust { pane: p, .. } if *p == pane))
                 {
                     self.challenges.push_back(Challenge::Trust {
+                        name_mismatch,
                         pane,
                         host,
                         port,
@@ -833,6 +836,9 @@ mod tests {
         let (_event_tx, event_rx) = channel();
         let mut ws = Workspace::new(command_tx, event_rx);
         ws.open(Some(ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: "test".into(),
             name: "Fixture".into(),
@@ -914,6 +920,9 @@ mod tests {
         event_tx
             .send(Event::Snapshot(Snapshot {
                 profiles: vec![ProfileMeta {
+                    icon: None,
+                    resolution: Default::default(),
+                    rdp_options: Default::default(),
                     gateway: None,
                     id: "test".into(),
                     name: "Fixture".into(),

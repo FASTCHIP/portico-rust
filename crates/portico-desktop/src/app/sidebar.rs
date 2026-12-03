@@ -1,4 +1,5 @@
 use super::*;
+mod drag;
 use eframe::egui::{Align, Align2, FontId, Pos2, Rect, StrokeKind};
 
 /// Drag payload for moving a saved connection or a whole folder in the tree.
@@ -59,7 +60,7 @@ impl PorticoApp {
     fn tree(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
         let t = |a, b| lang.text(a, b);
         ui.add_space(4.0);
-        ui.strong(t("Сессии пользователя", "User sessions"));
+        let heading = ui.strong(t("Сессии пользователя", "User sessions")).rect;
         let (paths, roots) = folder_paths(&self.ws.snapshot.folders, &self.ws.snapshot.profiles);
         ui.horizontal(|ui| {
             ui.add(
@@ -108,40 +109,34 @@ impl PorticoApp {
             }
         }
         let mut nav: TreeNav = Vec::new();
-        let (_, dropped) = ui.dnd_drop_zone::<DragNode, _>(Frame::new(), |ui| {
-            ScrollArea::vertical()
-                .id_salt("session-tree")
-                .max_height((ui.available_height() - 72.0).max(22.0))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let rows = TreeRows {
-                        query: &query,
-                        profiles: &list,
-                        children: &children,
-                        lang,
-                    };
-                    for f in roots {
-                        self.folder_row(ui, &f, 0, &rows, &mut nav);
-                    }
-                    for profile in &root_profiles {
-                        self.profile_row(ui, profile, 0, lang, &mut nav);
-                    }
-                    if root_profiles.is_empty() && list.values().all(Vec::is_empty) {
-                        ui.label(
-                            RichText::new(t("Нет подходящих сессий", "No matching sessions"))
-                                .color(rgb(p.muted)),
-                        );
-                    }
-                    // Rows are all laid out now: arrow keys can walk this exact list.
-                    self.tree_keys(ui, &nav);
-                });
-        });
-        // Releasing a dragged node on empty tree space moves it to the root.
-        match dropped.as_deref() {
-            Some(DragNode::Profile(id)) => self.drop_profile(id, "", lang),
-            Some(DragNode::Folder(path)) => self.drop_folder(path, "", lang),
-            None => {}
-        }
+        let scroll = ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("session-tree")
+            .max_height((ui.available_height() - 72.0).max(22.0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let rows = TreeRows {
+                    query: &query,
+                    profiles: &list,
+                    children: &children,
+                    lang,
+                };
+                for f in roots {
+                    self.folder_row(ui, &f, 0, &rows, &mut nav);
+                }
+                for profile in &root_profiles {
+                    self.profile_row(ui, profile, 0, lang, &mut nav);
+                }
+                if root_profiles.is_empty() && list.values().all(Vec::is_empty) {
+                    ui.label(
+                        RichText::new(t("Нет подходящих сессий", "No matching sessions"))
+                            .color(rgb(p.muted)),
+                    );
+                }
+                // Rows are all laid out now: arrow keys can walk this exact list.
+                self.tree_keys(ui, &nav);
+            });
+        self.tree_drag(ui, lang, p, &nav, heading, scroll);
         self.tree_keys(ui, &nav);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -255,6 +250,7 @@ impl PorticoApp {
             folder: folder.into(),
         }) {
             self.ws.selected = Some(id.into());
+            self.folded.remove(folder);
             self.folder = folder.into();
         }
     }
@@ -418,7 +414,10 @@ impl PorticoApp {
         let expanded = !query.is_empty() || !self.folded.contains(path);
         ui.push_id(path, |ui| {
             ui.horizontal(|ui| {
-                indent(ui, depth);
+                ui.spacing_mut().item_spacing.x = 3.;
+                if depth != 0 {
+                    indent(ui, depth);
+                }
                 if square(
                     ui,
                     if expanded { "−" } else { "+" },
@@ -442,22 +441,6 @@ impl PorticoApp {
                 let response = tree_button(ui, format!("▱ {name}"), selected);
                 response.dnd_set_drag_payload(DragNode::Folder(path.into()));
                 nav.push((response.id, response.rect, TreeItem::Folder(path.into())));
-                // A node dragged over this folder shows where it would land and,
-                // on release, moves under exactly this path.
-                if response.dnd_hover_payload::<DragNode>().is_some() {
-                    ui.painter().rect_stroke(
-                        response.rect,
-                        2.0,
-                        Stroke::new(1.5, ui.visuals().selection.bg_fill),
-                        StrokeKind::Inside,
-                    );
-                }
-                if let Some(drag) = response.dnd_release_payload::<DragNode>() {
-                    match drag.as_ref() {
-                        DragNode::Profile(id) => self.drop_profile(id, path, lang),
-                        DragNode::Folder(from) => self.drop_folder(from, path, lang),
-                    }
-                }
                 let editable = self.ws.ready && !self.ws.offline;
                 response.context_menu(|ui| {
                     if ui
@@ -558,8 +541,9 @@ impl PorticoApp {
             // to move the connection; a plain click still selects it.
 
             ui.horizontal(|ui| {
-                indent(ui, depth);
-                ui.add_space(20.0);
+                ui.spacing_mut().item_spacing.x=3.;
+                if depth!=0 {indent(ui,depth);}
+                ui.add_space(18.0);
                 let target = format!(
                     "{} · {}@{}:{}",
                     protocol_name(p.protocol),
@@ -567,7 +551,7 @@ impl PorticoApp {
                     p.host,
                     p.port
                 );
-                let response=ui.add_sized([ui.available_width().max(18.),24.],Button::new(format!("▣ {}",p.name)).selected(self.ws.selected.as_ref()==Some(&p.id)).frame(false).truncate().sense(Sense::click_and_drag())).on_hover_text(target);
+                let response=ui.add(crate::session_icons::row(ui,p.icon,p.protocol,&p.name).selected(self.ws.selected.as_ref()==Some(&p.id)).frame_when_inactive(self.ws.selected.as_ref()==Some(&p.id)).sense(Sense::click_and_drag())).on_hover_text(target);
                 response.dnd_set_drag_payload(DragNode::Profile(p.id.clone()));
                 nav.push((
                     response.id,
@@ -719,7 +703,7 @@ impl PorticoApp {
         let mut list = Listing::default();
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(enable_transfer, Button::new(t("↑ Загрузить", "↑ Upload")))
+                .add_enabled(enable_transfer, raised(t("↑ Загрузить", "↑ Upload")))
                 .clicked()
             {
                 let dir = remote
@@ -731,7 +715,7 @@ impl PorticoApp {
             if ui
                 .add_enabled(
                     enable_transfer && remote.selection.as_ref().is_some_and(|(_, n)| n.is_some()),
-                    Button::new(t("↓ Скачать", "↓ Download")),
+                    raised(t("↓ Скачать", "↓ Download")),
                 )
                 .clicked()
             {
@@ -740,7 +724,7 @@ impl PorticoApp {
             if ui
                 .add_enabled(
                     enable_transfer && remote.selection.as_ref().is_some_and(|(_, n)| n.is_some()),
-                    Button::new(t("Редактировать", "Edit text")),
+                    raised(t("Редактировать", "Edit text")),
                 )
                 .clicked()
                 && let Some((dir, Some(name))) = &remote.selection
@@ -1091,7 +1075,7 @@ fn row_key(ui: &mut Ui, r: &egui::Response, key: Key) -> bool {
 fn tree_button(ui: &mut Ui, label: String, selected: bool) -> egui::Response {
     ui.add_sized(
         [ui.available_width().max(18.0), 24.0],
-        Button::new(label)
+        Button::new((label, egui::Atom::grow()))
             .selected(selected)
             .frame(false)
             .truncate()

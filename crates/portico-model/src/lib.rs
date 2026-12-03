@@ -1,5 +1,7 @@
 //! Shared display projections and user-initiated commands. No credential reading, sockets or UI here.
 use serde::{Deserialize, Serialize};
+mod session_icon;
+pub use session_icon::SessionIcon;
 use std::fmt;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
@@ -133,6 +135,12 @@ impl GatewayRef {
 #[serde(deny_unknown_fields)]
 pub struct ProfileDraft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<SessionIcon>,
+    #[serde(default, skip_serializing_if = "rdp::Resolution::is_default")]
+    pub resolution: rdp::Resolution,
+    #[serde(default, skip_serializing_if = "rdp::Options::is_default")]
+    pub rdp_options: rdp::Options,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Box<GatewayRef>>,
 
     pub id: Option<String>,
@@ -146,6 +154,12 @@ pub struct ProfileDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<SessionIcon>,
+    #[serde(default, skip_serializing_if = "rdp::Resolution::is_default")]
+    pub resolution: rdp::Resolution,
+    #[serde(default, skip_serializing_if = "rdp::Options::is_default")]
+    pub rdp_options: rdp::Options,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Box<GatewayRef>>,
 
@@ -505,6 +519,7 @@ pub enum Event {
         message: String,
     },
     Trust {
+        name_mismatch: bool,
         pane: PaneId,
         host: String,
         port: u16,

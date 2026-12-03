@@ -8,6 +8,9 @@ pub(super) fn fixture() -> (PorticoApp, Sender<Event>, Receiver<Command>) {
     let (tx, command_rx) = channel();
     let (event_tx, rx) = channel();
     let ssh = ProfileMeta {
+        icon: None,
+        resolution: Default::default(),
+        rdp_options: Default::default(),
         gateway: None,
         id: "ssh-1".into(),
         name: "QA target".into(),
@@ -103,6 +106,9 @@ fn bounded_ui_key_release_cancels_only_its_rdp_pane_and_window_drop_shuts_down()
     );
     ws.event(Event::Snapshot(Snapshot {
         profiles: vec![ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: "rdp".into(),
             name: "Fixture".into(),
@@ -503,7 +509,7 @@ fn frames_render_both_palettes_languages_and_click_tree_once() {
     );
     let english = frame(&mut app, &ctx, 0.5, vec![]);
     assert!(has_text(&english, "User sessions"));
-    let row = label(&english, "▣ QA target");
+    let row = label(&english, "QA target");
     click_at(&mut app, &ctx, 1.2, row);
     assert_eq!(app.ws.selected.as_deref(), Some("ssh-1"));
     assert!(commands.try_recv().is_err());
@@ -525,6 +531,7 @@ fn challenge_default_cancel_and_failed_connection_remain_separate() {
     };
     events
         .send(Event::Trust {
+            name_mismatch: false,
             pane,
             host: "fixture.invalid".into(),
             port: 22,
@@ -654,7 +661,7 @@ fn password_is_masked_in_render_and_never_appears_in_command_debug() {
     frame(&mut app, &ctx, 0.1, vec![]);
     let prompt = frame(&mut app, &ctx, 0.2, vec![]);
     assert!(has_text(&prompt, "Одноразовый запрос пароля"));
-    click_at(&mut app, &ctx, 0.3, label(&prompt, "Введите пароль"));
+    // The prompt must accept typing without a preparatory click.
     let masked = frame(
         &mut app,
         &ctx,
@@ -671,6 +678,114 @@ fn password_is_masked_in_render_and_never_appears_in_command_debug() {
     );
     assert_ne!(app.ws.tab(pane).unwrap().stage, Stage::Connected);
     assert!(app.challenge_secret.empty());
+}
+
+#[test]
+fn password_focus_paints_caret_and_full_border_and_does_not_trap_tab() {
+    for theme in [Theme::Light, Theme::Dark, Theme::BlackGreen] {
+        let (mut app, events, commands) = fixture();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        frame(&mut app, &ctx, 0., vec![]);
+        app.ws.snapshot.settings.theme = theme;
+        app.pick_profile("ssh-1", true);
+        let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        events
+            .send(Event::Password {
+                pane,
+                label: "fixture".into(),
+            })
+            .unwrap();
+        frame(&mut app, &ctx, 0.1, vec![]);
+        frame(&mut app, &ctx, 0.2, vec![]);
+        let shown = frame(&mut app, &ctx, 0.29, vec![]);
+        let u = shown.platform_output.accesskit_update.as_ref().unwrap();
+        let (id, n) = u
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::PasswordInput)
+            .unwrap();
+        assert_eq!(u.focus, *id);
+        assert!(n.value().is_none());
+        let edge = shown
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.rect.size() == Vec2::new(222., 24.)
+                        && r.stroke.width == 2.
+                        && r.stroke.color == rgb(theme.palette().accent) =>
+                {
+                    assert!(s.clip_rect.contains_rect(r.rect));
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("whole focused field border");
+        let caret = |out: &FullOutput| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::LineSegment { points, stroke }
+                    if points[0].x == points[1].x
+                        && edge.contains(points[0])
+                        && edge.contains(points[1])
+                        && stroke.width == 2. =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+        };
+        let x = caret(&shown).expect("empty field caret");
+        let typed = frame(&mut app, &ctx, 0.3, vec![egui::Event::Text("xyz".into())]);
+        assert!(caret(&typed).unwrap() > x + 10.);
+        assert!(!has_text(&typed, "xyz"));
+        frame(&mut app, &ctx, 0.4, plain_key(Key::Tab));
+        let blurred = frame(
+            &mut app,
+            &ctx,
+            0.5,
+            vec![egui::Event::Text("ignore".into())],
+        );
+        assert!(caret(&blurred).is_none());
+        assert_eq!(app.challenge_secret.take().expose(), "xyz");
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn session_form_focus_starts_at_name_then_moves_to_manual_password() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    let p = app.ws.snapshot.profiles[0].clone();
+    app.dialog = Some(Dialog::Profile(ProfileForm::new(Some(p), String::new())));
+    frame(&mut app, &ctx, 0.1, vec![]);
+    frame(&mut app, &ctx, 0.2, vec![]);
+    let initial = frame(
+        &mut app,
+        &ctx,
+        0.3,
+        vec![egui::Event::Text("-edited".into())],
+    );
+    click_at(&mut app, &ctx, 0.4, label(&initial, "Не менять"));
+    frame(&mut app, &ctx, 0.5, vec![]);
+    let menu = frame(&mut app, &ctx, 0.6, vec![]);
+    click_at(&mut app, &ctx, 0.7, label(&menu, "Ввести вручную"));
+    frame(&mut app, &ctx, 0.8, vec![]);
+    let typed = frame(
+        &mut app,
+        &ctx,
+        0.9,
+        vec![egui::Event::Text("qa-mask".into())],
+    );
+    assert!(has_text(&typed, "•"));
+    assert!(!has_text(&typed, "qa-mask"));
+    click_at(&mut app, &ctx, 1.0, label(&typed, "Сохранить"));
+    assert!(
+        matches!(commands.try_recv(),Ok(Command::SaveProfile{draft,password:portico_model::PasswordChange::New(s)}) if draft.name.contains("-edited") && s.expose()=="qa-mask")
+    );
 }
 
 #[test]
@@ -1741,7 +1856,7 @@ fn tree_context_menu_duplicates_one_folder_and_one_connection() {
     let after = frame(&mut app, &ctx, 0.7, vec![]);
     assert!(!has_text(&after, "Unix (copy)"));
 
-    let row = label(&after, "▣ QA target");
+    let row = label(&after, "QA target");
     secondary_click_at(&mut app, &ctx, 0.8, row);
     let mut menu = None;
     for step in 0..6 {
@@ -1979,6 +2094,9 @@ fn folder_helpers_count_the_subtree_and_move_the_selection() {
     );
     assert_eq!(super::sidebar::folder_after_delete("Other", "Ops"), "Other");
     let profile = |id: &str, folder: &str| ProfileMeta {
+        icon: None,
+        resolution: Default::default(),
+        rdp_options: Default::default(),
         gateway: None,
         id: id.into(),
         name: id.into(),
@@ -2202,6 +2320,9 @@ fn diagnostics_reports_rdp_numbers_as_unavailable_not_zero() {
     frame(&mut app, &ctx, 0.0, vec![]);
     app.ws.event(Event::Snapshot(Snapshot {
         profiles: vec![ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: "rdp-1".into(),
             name: "QA desktop".into(),
@@ -2261,7 +2382,7 @@ fn tree_arrows_walk_the_visible_rows_and_never_connect() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
     let first = frame(&mut app, &ctx, 0.0, vec![]);
-    click_at(&mut app, &ctx, 0.1, label(&first, "▣ QA target"));
+    click_at(&mut app, &ctx, 0.1, label(&first, "QA target"));
     assert_eq!(app.ws.selected.as_deref(), Some("ssh-1"));
     while commands.try_recv().is_ok() {}
 
@@ -2302,19 +2423,19 @@ fn tree_arrows_collapse_and_expand_the_folder_under_the_cursor() {
     frame(&mut app, &ctx, 0.2, plain_key(Key::ArrowLeft));
     let collapsed = frame(&mut app, &ctx, 0.3, vec![]);
     assert!(app.folded.contains("Ops"));
-    assert!(!exact(&collapsed, "▣ QA target"), "children are hidden");
+    assert!(!exact(&collapsed, "QA target"), "children are hidden");
     assert!(!has_text(&collapsed, "▱ Unix"));
 
     frame(&mut app, &ctx, 0.4, plain_key(Key::ArrowRight));
     let expanded = frame(&mut app, &ctx, 0.5, vec![]);
     assert!(!app.folded.contains("Ops"));
-    assert!(exact(&expanded, "▣ QA target"));
+    assert!(exact(&expanded, "QA target"));
 
     // Enter on a folder toggles it in place, exactly like the square +/−.
     frame(&mut app, &ctx, 0.6, plain_key(Key::Enter));
     let toggled = frame(&mut app, &ctx, 0.7, vec![]);
     assert!(app.folded.contains("Ops"));
-    assert!(!exact(&toggled, "▣ QA target"));
+    assert!(!exact(&toggled, "QA target"));
 }
 
 #[test]
@@ -2322,7 +2443,7 @@ fn profile_rows_keep_enter_f2_and_delete_on_the_keyboard_cursor() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
     let first = frame(&mut app, &ctx, 0.0, vec![]);
-    click_at(&mut app, &ctx, 0.1, label(&first, "▣ QA target"));
+    click_at(&mut app, &ctx, 0.1, label(&first, "QA target"));
     assert_eq!(app.ws.selected.as_deref(), Some("ssh-1"));
     // A click only selects the row; Enter is what opens the connection.
     assert!(
@@ -2347,7 +2468,7 @@ fn f2_edits_the_focused_connection_without_saving_it() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
     let first = frame(&mut app, &ctx, 0.0, vec![]);
-    click_at(&mut app, &ctx, 0.1, label(&first, "▣ QA target"));
+    click_at(&mut app, &ctx, 0.1, label(&first, "QA target"));
     while commands.try_recv().is_ok() {}
     frame(&mut app, &ctx, 0.2, plain_key(Key::F2));
     assert!(
@@ -2368,7 +2489,7 @@ fn delete_asks_before_removing_the_focused_connection() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
     let first = frame(&mut app, &ctx, 0.0, vec![]);
-    click_at(&mut app, &ctx, 0.1, label(&first, "▣ QA target"));
+    click_at(&mut app, &ctx, 0.1, label(&first, "QA target"));
     while commands.try_recv().is_ok() {}
     // Move to the folder row and back, so the cursor really is keyboard-driven.
     frame(&mut app, &ctx, 0.2, plain_key(Key::ArrowUp));

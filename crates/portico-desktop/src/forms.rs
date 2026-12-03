@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 pub(crate) struct Secret {
     value: Zeroizing<String>,
     show: bool,
+    focus_pending: bool,
 }
 impl Secret {
     #[cfg(test)]
@@ -50,21 +51,32 @@ impl Secret {
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, lang: Language, reveal: bool) {
-        self.entry(ui, lang, reveal, None);
+        self.entry(ui, lang, reveal, false, false, false);
+    }
+    pub fn focus_ui(&mut self, ui: &mut egui::Ui, lang: Language, reveal: bool, first: bool) {
+        self.entry(ui, lang, reveal, first, first, false);
     }
     pub fn interactive_ui(&mut self, ui: &mut egui::Ui, lang: Language, first: bool, index: usize) {
-        self.entry(ui, lang, false, Some((first, index)));
+        self.entry(ui, lang, false, first && index == 0, first, true);
     }
     fn entry(
         &mut self,
         ui: &mut egui::Ui,
         lang: Language,
         reveal: bool,
-        interactive: Option<(bool, usize)>,
+        autofocus: bool,
+        opening: bool,
+        interactive: bool,
     ) {
         ui.horizontal(|ui| {
             let (r, response) = ui.allocate_exact_size(Vec2::new(222.0, 24.0), Sense::click());
-            if response.clicked() {
+            self.focus_pending |= autofocus;
+            if response.enabled()
+                && ui.is_visible()
+                && (std::mem::take(&mut self.focus_pending)
+                    || response.clicked()
+                    || (response.hovered() && ui.input(|i| i.pointer.primary_pressed())))
+            {
                 response.request_focus();
             }
             let focus = response.has_focus();
@@ -80,40 +92,31 @@ impl Secret {
                 }
                 true
             };
-            if focus && let Some((false, _)) = interactive {
-                // Only one focused interactive field may consume these events this frame.
+            if focus && !opening {
+                // Consume each event once, only in the focused field. Opening a dialog is not consent to reuse queued text.
                 ui.input_mut(|input| input.events.retain(|ev| !handle(ev)));
-            } else if focus && interactive.is_none() {
-                ui.input(|input| {
-                    input.events.iter().for_each(|ev| {
-                        handle(ev);
-                    });
-                });
-            }
-            if interactive == Some((true, 0)) {
-                response.request_focus();
             }
             let v = ui.visuals();
-            let p = ui.painter().with_clip_rect(r.shrink(2.0));
-            p.rect(
+            ui.painter().rect(
                 r,
-                2.0,
+                3.0,
                 v.extreme_bg_color,
                 if focus {
-                    v.selection.stroke
+                    Stroke::new(2., v.selection.stroke.color)
                 } else {
-                    Stroke::new(1.0, v.widgets.inactive.bg_stroke.color)
+                    Stroke::new(1., v.weak_text_color())
                 },
                 StrokeKind::Inside,
             );
+            let p = ui.painter().with_clip_rect(r.shrink(3.0));
             let font = FontId::monospace(13.0);
             let w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0);
             let count = self.value.chars().count();
             if count == 0 {
                 p.text(
-                    r.left_center() + Vec2::new(5.0, 0.0),
+                    r.left_center() + Vec2::new(if focus { 9.0 } else { 5.0 }, 0.0),
                     Align2::LEFT_CENTER,
-                    if interactive.is_some() {
+                    if interactive {
                         lang.text("Введите ответ", "Enter answer")
                     } else {
                         lang.text("Введите пароль", "Enter password")
@@ -130,6 +133,14 @@ impl Secret {
                     if reveal && self.show { c } else { '•' },
                     font.clone(),
                     v.text_color(),
+                );
+            }
+            if focus {
+                let x = r.left() + 5.0 + (count - skip) as f32 * w;
+                p.vline(
+                    x,
+                    r.top() + 5.0..=r.bottom() - 5.0,
+                    Stroke::new(2., v.text_color()),
                 );
             }
             if reveal {
@@ -154,10 +165,12 @@ impl Secret {
                     node.set_disabled();
                 }
             });
-            response.on_hover_text(lang.text(
-                "Ручной ввод; Backspace удаляет последний символ",
-                "Manual input; Backspace deletes the last character",
-            ));
+            response
+                .on_hover_cursor(egui::CursorIcon::Text)
+                .on_hover_text(lang.text(
+                    "Ручной ввод; Backspace удаляет последний символ",
+                    "Manual input; Backspace deletes the last character",
+                ));
         });
     }
 }
@@ -169,7 +182,19 @@ enum PasswordMode {
     Book,
     Clear,
 }
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RdpPage {
+    General,
+    Display,
+    Experience,
+    Export,
+    Security,
+}
 pub(crate) struct ProfileForm {
+    rdp_page: RdpPage,
+    export: Box<crate::rdp_file::Export>,
+    had_password: bool,
+    focus_name: bool,
     draft: ProfileDraft,
     port: String,
     original: Option<(String, u16, String, Protocol)>,
@@ -180,11 +205,15 @@ pub(crate) struct ProfileForm {
 }
 impl ProfileForm {
     pub fn new(meta: Option<ProfileMeta>, folder: String) -> Self {
+        let had_password = meta.as_ref().is_some_and(|p| p.has_password);
         let (draft, original) = match meta {
             Some(p) => {
                 let binding = Some((p.host.clone(), p.port, p.username.clone(), p.protocol));
                 (
                     ProfileDraft {
+                        icon: p.icon,
+                        resolution: p.resolution,
+                        rdp_options: p.rdp_options,
                         gateway: p.gateway.clone(),
                         id: Some(p.id),
                         name: p.name,
@@ -199,6 +228,9 @@ impl ProfileForm {
             }
             None => (
                 ProfileDraft {
+                    icon: None,
+                    resolution: Default::default(),
+                    rdp_options: Default::default(),
                     gateway: None,
                     id: None,
                     name: String::new(),
@@ -212,6 +244,10 @@ impl ProfileForm {
             ),
         };
         Self {
+            focus_name: true,
+            had_password,
+            rdp_page: RdpPage::General,
+            export: Default::default(),
             original_gateway: draft.gateway.clone(),
             port: draft.port.to_string(),
             draft,
@@ -229,157 +265,301 @@ impl ProfileForm {
         profiles: &[ProfileMeta],
     ) -> Option<Command> {
         let t = |a, b| lang.text(a, b);
-        egui::Grid::new("session-fields")
-            .num_columns(2)
-            .spacing([14.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(t("Протокол", "Protocol"));
-                let prior = self.draft.protocol;
-                ComboBox::from_id_salt("session-protocol")
-                    .selected_text(protocol_name(prior))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.draft.protocol, Protocol::Ssh, "SSH");
-                        ui.selectable_value(&mut self.draft.protocol, Protocol::Telnet, "Telnet");
-                        ui.selectable_value(&mut self.draft.protocol, Protocol::Rdp, "RDP");
-                    });
-                if prior != self.draft.protocol {
-                    self.port = self.draft.protocol.default_port().to_string();
-                    self.draft.gateway = None;
-                    self.draft.username.clear();
-                    self.mode = PasswordMode::Clear;
-                    self.password = Secret::default();
-                    self.account = None;
-                }
-                ui.end_row();
-                field(
-                    ui,
-                    t("Имя в списке подключений", "Connection display name"),
-                    &mut self.draft.name,
-                );
-                field(ui, t("Папка", "Folder"), &mut self.draft.folder);
-                field(
-                    ui,
-                    t("Удалённый хост *", "Remote host *"),
-                    &mut self.draft.host,
-                );
-                field(ui, t("Порт *", "Port *"), &mut self.port);
-                if self.draft.protocol == Protocol::Telnet {
-                    return;
-                }
-                field(
-                    ui,
-                    t("Пользователь *", "Username *"),
-                    &mut self.draft.username,
-                );
-                if self.draft.protocol == Protocol::Ssh {
-                    ui.label(t("SSH-шлюз", "SSH gateway"));
-                    let direct = t("Напрямую", "Direct");
-                    let label = |p: &ProfileMeta| {
-                        format!("{} · {}@{}:{}", p.name, p.username, p.host, p.port)
-                    };
-                    let current = self
-                        .draft
-                        .gateway
-                        .as_ref()
-                        .map(|g| {
-                            profiles
-                                .iter()
-                                .find(|p| p.id == g.id)
-                                .map(label)
-                                .unwrap_or_else(|| format!("{}@{}:{}", g.username, g.host, g.port))
-                        })
-                        .unwrap_or_else(|| direct.into());
-                    ComboBox::from_id_salt("ssh-gateway")
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.draft.gateway, None, direct);
-                            for p in profiles.iter().filter(|p| {
-                                p.protocol == Protocol::Ssh
-                                    && p.has_password
-                                    && p.gateway.is_none()
-                                    && Some(&p.id) != self.draft.id.as_ref()
-                            }) {
-                                ui.selectable_value(
-                                    &mut self.draft.gateway,
-                                    Some(portico_model::GatewayRef::from_profile(p)),
-                                    label(p),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("");
-                    ui.small(t(
-                        "Для шлюза нужен профиль с сохранённым паролем.",
-                        "The gateway needs a profile with a saved password.",
-                    ));
-                    ui.end_row();
-                }
-                ui.label(t("Пароль", "Password"));
-                let prior = self.mode;
-                ComboBox::from_id_salt("password-mode")
-                    .selected_text(password_mode_name(self.mode, lang, self.draft.protocol))
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            PasswordMode::Keep,
-                            PasswordMode::Type,
-                            PasswordMode::Book,
-                            PasswordMode::Clear,
-                        ] {
-                            ui.selectable_value(
-                                &mut self.mode,
-                                mode,
-                                password_mode_name(mode, lang, self.draft.protocol),
-                            );
-                        }
-                    });
-                if prior != self.mode {
-                    self.password = Secret::default();
-                    self.account = None;
-                }
-                ui.end_row();
-                match self.mode {
-                    PasswordMode::Type => {
-                        ui.label(t("Новый пароль", "New password"));
-                        self.password.ui(ui, lang, true);
-                        ui.end_row();
+        let rdp = self.draft.protocol == Protocol::Rdp;
+        if rdp {
+            ui.set_width((ui.ctx().content_rect().width() - 32.).clamp(180., 608.));
+            ui.horizontal_wrapped(|ui| {
+                for (page, name, width) in [
+                    (RdpPage::General, t("Общие", "General"), 78.),
+                    (RdpPage::Display, t("Экран", "Display"), 76.),
+                    (RdpPage::Experience, t("Взаимодействие", "Experience"), 132.),
+                    (
+                        RdpPage::Export,
+                        t("Ресурсы (.rdp)", "Resources (.rdp)"),
+                        132.,
+                    ),
+                    (RdpPage::Security, t("Безопасность", "Security"), 120.),
+                ] {
+                    if ui
+                        .add_sized(
+                            [width, 26.],
+                            Button::new(name).selected(self.rdp_page == page),
+                        )
+                        .clicked()
+                    {
+                        self.rdp_page = page;
                     }
-                    PasswordMode::Book => {
-                        ui.label(t("Учётная запись", "Account"));
-                        let mut picked = self.account.clone();
-                        ComboBox::from_id_salt("account-source")
-                            .selected_text(
-                                accounts
-                                    .iter()
-                                    .find(|a| Some(&a.id) == picked.as_ref())
-                                    .map(|a| a.name.as_str())
-                                    .unwrap_or(t("Выберите запись", "Select an account")),
-                            )
+                }
+            });
+            ui.separator();
+        }
+        let page_id = self.rdp_page as u8;
+        let mut body = |ui: &mut egui::Ui| {
+            if !rdp || self.rdp_page == RdpPage::General {
+                egui::Grid::new("session-fields")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(t("Протокол", "Protocol"));
+                        let prior = self.draft.protocol;
+                        ComboBox::from_id_salt("session-protocol")
+                            .selected_text(protocol_name(prior))
                             .show_ui(ui, |ui| {
-                                for a in accounts {
+                                ui.selectable_value(&mut self.draft.protocol, Protocol::Ssh, "SSH");
+                                ui.selectable_value(
+                                    &mut self.draft.protocol,
+                                    Protocol::Telnet,
+                                    "Telnet",
+                                );
+                                ui.selectable_value(&mut self.draft.protocol, Protocol::Rdp, "RDP");
+                            });
+                        if prior != self.draft.protocol {
+                            self.port = self.draft.protocol.default_port().to_string();
+                            self.draft.gateway = None;
+                            self.draft.resolution = Default::default();
+                            self.draft.rdp_options = Default::default();
+                            self.rdp_page = RdpPage::General;
+                            self.draft.username.clear();
+                            self.mode = PasswordMode::Clear;
+                            self.password = Secret::default();
+                            self.account = None;
+                        }
+                        ui.end_row();
+                        let name = field(
+                            ui,
+                            t("Имя в списке подключений", "Connection display name"),
+                            &mut self.draft.name,
+                        );
+                        if ui.is_visible() && name.enabled() && std::mem::take(&mut self.focus_name)
+                        {
+                            name.request_focus();
+                        }
+                        ui.label(t("Пиктограмма", "Session icon"));
+                        crate::session_icons::picker(
+                            ui,
+                            lang,
+                            self.draft.protocol,
+                            &mut self.draft.icon,
+                        );
+                        ui.end_row();
+                        field(ui, t("Папка", "Folder"), &mut self.draft.folder);
+                        field(
+                            ui,
+                            t("Удалённый хост *", "Remote host *"),
+                            &mut self.draft.host,
+                        );
+                        field(ui, t("Порт *", "Port *"), &mut self.port);
+                        if self.draft.protocol == Protocol::Telnet {
+                            return;
+                        }
+                        field(
+                            ui,
+                            t("Пользователь *", "Username *"),
+                            &mut self.draft.username,
+                        );
+                        if self.draft.protocol == Protocol::Ssh {
+                            ui.label(t("SSH-шлюз", "SSH gateway"));
+                            let direct = t("Напрямую", "Direct");
+                            let label = |p: &ProfileMeta| {
+                                format!("{} · {}@{}:{}", p.name, p.username, p.host, p.port)
+                            };
+                            let current = self
+                                .draft
+                                .gateway
+                                .as_ref()
+                                .map(|g| {
+                                    profiles
+                                        .iter()
+                                        .find(|p| p.id == g.id)
+                                        .map(label)
+                                        .unwrap_or_else(|| {
+                                            format!("{}@{}:{}", g.username, g.host, g.port)
+                                        })
+                                })
+                                .unwrap_or_else(|| direct.into());
+                            ComboBox::from_id_salt("ssh-gateway")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.draft.gateway, None, direct);
+                                    for p in profiles.iter().filter(|p| {
+                                        p.protocol == Protocol::Ssh
+                                            && p.has_password
+                                            && p.gateway.is_none()
+                                            && Some(&p.id) != self.draft.id.as_ref()
+                                    }) {
+                                        ui.selectable_value(
+                                            &mut self.draft.gateway,
+                                            Some(portico_model::GatewayRef::from_profile(p)),
+                                            label(p),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("");
+                            ui.small(t(
+                                "Для шлюза нужен профиль с сохранённым паролем.",
+                                "The gateway needs a profile with a saved password.",
+                            ));
+                            ui.end_row();
+                        }
+                        ui.label(t("Пароль", "Password"));
+                        let prior = self.mode;
+                        ComboBox::from_id_salt("password-mode")
+                            .selected_text(password_mode_name(self.mode, lang, self.draft.protocol))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    PasswordMode::Keep,
+                                    PasswordMode::Type,
+                                    PasswordMode::Book,
+                                    PasswordMode::Clear,
+                                ] {
                                     ui.selectable_value(
-                                        &mut picked,
-                                        Some(a.id.clone()),
-                                        format!("{} · {}", a.name, a.username),
+                                        &mut self.mode,
+                                        mode,
+                                        password_mode_name(mode, lang, self.draft.protocol),
                                     );
                                 }
                             });
-                        if picked != self.account
-                            && let Some(account) =
-                                accounts.iter().find(|a| Some(&a.id) == picked.as_ref())
-                        {
-                            self.draft.username.clone_from(&account.username);
+                        if prior != self.mode {
+                            self.password = Secret::default();
+                            self.account = None;
                         }
-                        self.account = picked;
                         ui.end_row();
-                    }
-                    _ => {}
+                        match self.mode {
+                            PasswordMode::Type => {
+                                ui.label(t("Новый пароль", "New password"));
+                                self.password.focus_ui(ui, lang, true, prior != self.mode);
+                                ui.end_row();
+                            }
+                            PasswordMode::Book => {
+                                ui.label(t("Учётная запись", "Account"));
+                                let mut picked = self.account.clone();
+                                ComboBox::from_id_salt("account-source")
+                                    .selected_text(
+                                        accounts
+                                            .iter()
+                                            .find(|a| Some(&a.id) == picked.as_ref())
+                                            .map(|a| a.name.as_str())
+                                            .unwrap_or(t("Выберите запись", "Select an account")),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for a in accounts {
+                                            ui.selectable_value(
+                                                &mut picked,
+                                                Some(a.id.clone()),
+                                                format!("{} · {}", a.name, a.username),
+                                            );
+                                        }
+                                    });
+                                if picked != self.account
+                                    && let Some(account) =
+                                        accounts.iter().find(|a| Some(&a.id) == picked.as_ref())
+                                {
+                                    self.draft.username.clone_from(&account.username);
+                                }
+                                self.account = picked;
+                                ui.end_row();
+                            }
+                            _ => {}
+                        }
+                    });
+                if self.draft.protocol == Protocol::Rdp {
+                    ui.small(match self.mode {
+              PasswordMode::Keep if self.had_password => t("В профиле есть пароль. Если адрес и пользователь не изменятся, он будет использован после проверки сертификата.","A password is saved. It will be used after certificate verification if the endpoint and user stay unchanged."),
+              PasswordMode::Keep|PasswordMode::Clear => t("Для подключения будет запрошен разовый пароль после проверки сертификата.","A one-time password will be requested after certificate verification."),
+              PasswordMode::Type|PasswordMode::Book =>t("После сохранения этот пароль будет использован при следующем подключении, только после проверки сертификата.","After saving, this password will be used on the next connection, only after certificate verification.")});
                 }
-            });
-        if self.draft.protocol == Protocol::Rdp {
-            ui.small(t(
-                "NLA / NTLM · сертификат RSA · без Kerberos. Разовый пароль запрашивается после проверки сертификата.",
-                "NLA / NTLM · RSA certificate · no Kerberos. A one-time password is requested after certificate verification.",
-            ));
+            } else if self.rdp_page == RdpPage::Display {
+                ui.strong(t(
+                    "Разрешение удалённого рабочего стола",
+                    "Remote desktop resolution",
+                ));
+                egui::ComboBox::from_id_salt("rdp-resolution")
+                    .selected_text(self.draft.resolution.label())
+                    .show_ui(ui, |ui| {
+                        for r in portico_model::rdp::Resolution::ALL {
+                            ui.selectable_value(&mut self.draft.resolution, r, r.label());
+                        }
+                    });
+                use portico_model::rdp::Depth::*;
+                ui.label(t("Глубина цвета", "Color depth"));
+                ui.horizontal(|ui| {
+                    for (d, label) in [
+                        (Auto, t("Авто", "Auto")),
+                        (Bpp16, "16 bpp"),
+                        (Bpp24, "24 bpp"),
+                        (Bpp32, "32 bpp"),
+                    ] {
+                        ui.selectable_value(&mut self.draft.rdp_options.depth, d, label);
+                    }
+                });
+                ui.small(t("Запрашивается у сервера при следующем входе. Масштаб открытой вкладки не меняется.","Requested from the server at the next login. Does not change the zoom of the open tab."));
+            } else if self.rdp_page == RdpPage::Experience {
+                let o = &mut self.draft.rdp_options;
+                ui.strong(t("Запрашивать при подключении", "Request on connection"));
+                for (flag, ru, en) in [
+                    (&mut o.wallpaper, "Фон рабочего стола", "Desktop background"),
+                    (
+                        &mut o.dragging,
+                        "Содержимое окна при перетаскивании",
+                        "Window contents while dragging",
+                    ),
+                    (&mut o.animations, "Анимация меню", "Menu animations"),
+                    (&mut o.styles, "Визуальные стили", "Visual styles"),
+                    (&mut o.smoothing, "Сглаживание шрифтов", "Font smoothing"),
+                    (
+                        &mut o.composition,
+                        "Композиция рабочего стола",
+                        "Desktop composition",
+                    ),
+                ] {
+                    ui.checkbox(flag, t(ru, en));
+                }
+                ui.small(t(
+                    "Сервер может ограничить эффекты своей политикой.",
+                    "Server policy may restrict effects.",
+                ));
+            } else if self.rdp_page == RdpPage::Export {
+                self.export.ui(
+                    ui,
+                    lang,
+                    &self.draft.host,
+                    &self.port,
+                    &self.draft.username,
+                    (self.draft.resolution, self.draft.rdp_options),
+                );
+            } else {
+                ui.strong(t("Проверка сервера", "Server verification"));
+                ui.radio_value(
+                    &mut self.draft.rdp_options.strict_name,
+                    false,
+                    t(
+                        "Предупреждать при несовпадении IP и разрешать доверие по отпечатку",
+                        "Warn on IP mismatch and allow fingerprint approval",
+                    ),
+                );
+                ui.radio_value(
+                    &mut self.draft.rdp_options.strict_name,
+                    true,
+                    t(
+                        "Требовать совпадения имени или IP",
+                        "Require a matching name or IP",
+                    ),
+                );
+                ui.label(t("При первом входе сверьте SHA-256 сертификата. Изменившийся сертификат блокирует подключение до отправки пароля.","Verify the certificate SHA-256 on first use. A changed certificate blocks the connection before credentials are sent."));
+                ui.small(t("Встроенный клиент: NLA / NTLM, сертификат RSA. Kerberos и перенаправление локальных устройств не поддерживаются.","Built-in client: NLA / NTLM and RSA certificate. Kerberos and local device redirection are not supported."));
+            }
+        };
+        if rdp {
+            let height = (ui.ctx().content_rect().height() - 190.).clamp(72., 350.);
+            egui::ScrollArea::vertical()
+                .id_salt(("rdp-page", page_id))
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| body(ui));
+        } else {
+            body(ui);
         }
         let port = self.port.trim().parse::<u16>().ok().filter(|p| *p != 0);
         let binding_changed = self
@@ -612,6 +792,14 @@ pub(crate) fn field(ui: &mut egui::Ui, label: &str, value: &mut String) -> egui:
     let mut r = ui
         .add(TextEdit::singleline(value).desired_width(255.0))
         .labelled_by(id);
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            r.rect,
+            3.0,
+            Stroke::new(2., ui.visuals().selection.stroke.color),
+            StrokeKind::Inside,
+        );
+    }
     if r.enabled() && ui.is_visible() && ui.clip_rect().intersects(r.rect) {
         use egui::accesskit::{Action, ActionData};
         let mut changed = false;

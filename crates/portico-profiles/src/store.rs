@@ -475,11 +475,15 @@ impl Store {
             return Err(Error::Limit);
         }
         let mut next = self.db.clone();
-        let mut known: HashSet<_> = next.profiles.iter().map(|p| p.fields.clone()).collect();
+        let mut known: HashSet<_> = next
+            .profiles
+            .iter()
+            .map(|p| p.fields.import_identity())
+            .collect();
         let mut count = 0;
         for fields in data.sessions {
             fields.validate()?;
-            if known.insert(fields.clone()) {
+            if known.insert(fields.import_identity()) {
                 next.profiles.push(Profile {
                     gateway: None,
                     id: new_id(),

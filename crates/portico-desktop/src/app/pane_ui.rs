@@ -37,7 +37,7 @@ impl PorticoApp {
                 }
             }
             if ui
-                .button(t("Найти", "Find"))
+                .add(raised(t("Найти", "Find")))
                 .on_hover_text("Ctrl+Shift+F")
                 .clicked()
             {
@@ -48,13 +48,13 @@ impl PorticoApp {
                 .active_tab()
                 .is_some_and(|t| t.stage == Stage::Connected);
             if ui
-                .add_enabled(live, Button::new(t("Строка…", "Send line…")))
+                .add_enabled(live, raised(t("Строка…", "Send line…")))
                 .clicked()
             {
                 self.dialog = Some(Dialog::Tools(Tool::line(active)));
             }
             if self.ws.active_tab().is_some_and(Tab::connected_ssh)
-                && ui.button(t("Туннель…", "Tunnel…")).clicked()
+                && ui.add(raised(t("Туннель…", "Tunnel…"))).clicked()
             {
                 self.dialog = Some(Dialog::Tools(Tool::Tunnel {
                     pane: active,
@@ -64,7 +64,7 @@ impl PorticoApp {
             if ui
                 .add_enabled(
                     self.ws.active_tab().is_some(),
-                    Button::new(t("Диагностика", "Diagnostics")),
+                    raised(t("Диагностика", "Diagnostics")),
                 )
                 .clicked()
             {
@@ -73,7 +73,7 @@ impl PorticoApp {
             if ui
                 .add_enabled(
                     self.ws.ready && !self.ws.offline,
-                    Button::new(t("Макросы", "Macros")),
+                    raised(t("Макросы", "Macros")),
                 )
                 .clicked()
             {

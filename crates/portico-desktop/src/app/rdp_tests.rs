@@ -79,15 +79,16 @@ fn rdp_home_trust_and_one_time_password_have_separate_safe_actions() {
         &mut app,
         &ctx,
         0.2,
-        label(&home, "▣ Remote fixture    qa@fixture.invalid:3389"),
+        label(&home, "Remote fixture    qa@fixture.invalid:3389"),
     );
     let Command::ConnectChecked { pane, target, .. } = cmd.try_recv().unwrap() else {
         panic!("expected connect")
     };
     assert_eq!(target.protocol, Protocol::Rdp);
     tx.send(Event::Trust {
+        name_mismatch: true,
         pane,
-        host: target.host,
+        host: "127.0.0.1".into(),
         port: target.port,
         fingerprint: "00:11:22".into(),
     })
@@ -96,6 +97,7 @@ fn rdp_home_trust_and_one_time_password_have_separate_safe_actions() {
     let trust = frame(&mut app, &ctx, 0.4, vec![]);
     assert!(has_text(&trust, "Проверка сертификата RDP"));
     assert!(has_text(&trust, "00:11:22"));
+    assert!(has_text(&trust, "IP не указан в сертификате"));
     assert!(!has_text(&trust, "Одноразовый запрос пароля"));
     click_at(&mut app, &ctx, 0.5, label(&trust, "Доверять"));
     assert!(
@@ -154,6 +156,7 @@ fn rdp_challenge_ignores_background_click_and_honors_escape_without_trust() {
     let pane = app.ws.active.unwrap();
     let _ = cmd.try_recv().unwrap();
     tx.send(Event::Trust {
+        name_mismatch: false,
         pane,
         host: "fixture.invalid".into(),
         port: 3389,
@@ -357,6 +360,58 @@ fn rdp_texture_is_latest_and_input_uses_image_bounds_and_scancodes() {
 }
 
 #[test]
+fn rdp_dialog_anchors_do_not_move_on_hover_or_page_change() {
+    use super::tests::{click_at_size, frame_at};
+    for size in [egui::vec2(1280., 720.), egui::vec2(650., 420.)] {
+        let (mut app, ctx, _tx, cmd) = fixture_rdp();
+        let p = app.ws.snapshot.profiles.last().unwrap().clone();
+        app.dialog = Some(Dialog::Profile(ProfileForm::new(Some(p), String::new())));
+        let mut time = 0.1;
+        let mut shot = frame_at(&mut app, &ctx, time, vec![], size);
+        for _ in 0..8 {
+            time += 0.1;
+            shot = frame_at(&mut app, &ctx, time, vec![], size);
+        }
+        let anchors = |pic: &FullOutput| {
+            [
+                label(pic, "Параметры сессии"),
+                label(pic, "Взаимодействие"),
+                label(pic, "Ресурсы (.rdp)"),
+                label(pic, "Отмена"),
+            ]
+        };
+        let base = anchors(&shot);
+        assert!(
+            base.iter()
+                .all(|p| Rect::from_min_size(Pos2::ZERO, size).contains(*p))
+        );
+        for name in [
+            "Ресурсы (.rdp)",
+            "Взаимодействие",
+            "Безопасность",
+            "Экран",
+            "Общие",
+        ] {
+            time += 0.1;
+            click_at_size(&mut app, &ctx, time, label(&shot, name), size);
+            for i in 0..18 {
+                time += 0.04;
+                let p = base[1].lerp(base[2], i as f32 / 17.);
+                shot = frame_at(
+                    &mut app,
+                    &ctx,
+                    time,
+                    vec![egui::Event::PointerMoved(p)],
+                    size,
+                );
+                assert_eq!(anchors(&shot), base, "unstable {name}, frame {i}");
+            }
+        }
+        assert!(cmd.try_recv().is_err());
+    }
+}
+
+#[test]
 fn rdp_profile_form_selects_default_port_and_saves_book_credentials_without_connecting() {
     let (mut app, ctx, _tx, cmd) = fixture_rdp();
     app.ws.snapshot.settings.language = Language::En;
@@ -372,8 +427,7 @@ fn rdp_profile_form_selects_default_port_and_saves_book_credentials_without_conn
     let protocols = frame(&mut app, &ctx, 0.4, vec![]);
     click_at(&mut app, &ctx, 0.5, label(&protocols, "RDP"));
     let rdp = frame(&mut app, &ctx, 0.6, vec![]);
-    assert!(has_text(&rdp, "NLA / NTLM"));
-    assert!(has_text(&rdp, "RSA certificate · no Kerberos"));
+    assert!(has_text(&rdp, "A one-time password will be requested"));
     let access = &rdp.platform_output.accesskit_update.as_ref().unwrap().nodes;
     let set = |name, value: &str| {
         let label = access
@@ -418,10 +472,20 @@ fn rdp_profile_form_selects_default_port_and_saves_book_credentials_without_conn
         label(&accounts, "Fixture book entry · qa-book"),
     );
     let selected = frame(&mut app, &ctx, 1.5, vec![]);
-    click_at(&mut app, &ctx, 1.6, label(&selected, "Save"));
+    click_at(&mut app, &ctx, 1.6, label(&selected, "Security"));
+    let sec = frame(&mut app, &ctx, 1.7, vec![]);
+    assert!(has_text(&sec, "NLA / NTLM"));
+    assert!(has_text(&sec, "RSA certificate"));
+    click_at(&mut app, &ctx, 1.8, label(&sec, "Display"));
+    let disp = frame(&mut app, &ctx, 1.9, vec![]);
+    click_at(&mut app, &ctx, 2.0, label(&disp, "1024 × 768"));
+    let menu = frame(&mut app, &ctx, 2.1, vec![]);
+    click_at(&mut app, &ctx, 2.2, label(&menu, "1920 × 1080"));
+    let out = frame(&mut app, &ctx, 2.3, vec![]);
+    click_at(&mut app, &ctx, 2.4, label(&out, "Save"));
     assert!(
         matches!(cmd.try_recv().unwrap(), Command::SaveProfile { draft, password: portico_model::PasswordChange::FromAccount(id) }
-        if id == "rdp-book" && draft.protocol == Protocol::Rdp && draft.port == 3389
+        if draft.resolution.size()==(1920,1080) && id == "rdp-book" && draft.protocol == Protocol::Rdp && draft.port == 3389
         && draft.host == "fixture.invalid" && draft.username == "qa-book" && draft.name == "New RDP fixture")
     );
     assert!(cmd.try_recv().is_err());

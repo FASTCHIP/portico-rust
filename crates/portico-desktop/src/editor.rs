@@ -246,6 +246,7 @@ impl Editor {
             let id = egui::ViewportId::from_hash_of(("native-sftp-editor", self.pane, self.doc));
             let title = format!("{} — {}", t("Редактор SFTP", "SFTP editor"), self.path);
             let builder = egui::ViewportBuilder::default()
+                .with_icon(crate::app_icon())
                 .with_title(title)
                 .with_inner_size([840., 700.])
                 .with_min_inner_size([490., 400.])

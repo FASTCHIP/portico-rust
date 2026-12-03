@@ -121,6 +121,9 @@ fn profile_move_keeps_identity_and_refuses_an_unknown_folder() {
     app.snapshot();
     app.send(Command::SaveProfile {
         draft: ProfileDraft {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: None,
             name: "Узел".into(),
@@ -164,6 +167,9 @@ fn duplicate_commands_reach_the_store_and_leave_the_source_row_alone() {
     let _ = app.snapshot();
     app.send(Command::SaveProfile {
         draft: ProfileDraft {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: None,
             name: "Узел".into(),
@@ -299,6 +305,9 @@ fn priority_shutdown_joins_controller_without_a_window_or_network() {
 
 fn draft(proto: Protocol, port: u16) -> ProfileDraft {
     ProfileDraft {
+        icon: None,
+        resolution: Default::default(),
+        rdp_options: Default::default(),
         gateway: None,
         id: None,
         name: "Проверка – QA".into(),

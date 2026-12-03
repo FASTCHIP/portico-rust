@@ -466,10 +466,11 @@ impl PorticoApp {
                     ui.label(format!("{}: {gateway}",t("Шлюз","Gateway")));ui.label(format!("{}: {target}",t("Назначение","Target")));
                     if let Some(fp)=fingerprint {ui.label(RichText::new(fp).monospace());ui.label(t("Сверьте отпечаток с администратором.","Verify the fingerprint with your administrator."));} else {ui.label(t("Соединение с конечным сервером ещё не открыто.","No connection to the target has been opened yet."));} true
                 }
-                Challenge::Trust { host, port, fingerprint, .. } => {
+                Challenge::Trust { host, port, fingerprint,name_mismatch, .. } => {
                     ui.heading(if rdp { t("Проверка сертификата RDP", "Verify RDP certificate") }
                         else { t("Проверка ключа сервера", "Verify server host key") });
                     ui.label(format!("{host}:{port}"));
+                    if *name_mismatch {ui.strong(t("IP не указан в сертификате. Если это не тот сервер, он может получить ваши учётные данные. Отмените вход, если отпечаток не подтверждён.","The IP is not in this certificate. A different server could receive your credentials. Cancel unless you have verified the fingerprint."));}
                     ui.label(RichText::new(fingerprint).monospace());
                     ui.label(if rdp { t(
                         "Сверьте SHA-256 отпечаток сертификата с администратором. Доверие закрепляет этот сертификат за адресом и портом; вход выполняется отдельно.",
@@ -482,7 +483,8 @@ impl PorticoApp {
                     ui.label(label);
                     ui.label(t("Данные применяются только для этой попытки и не сохраняются.", "These credentials are used only for this attempt and are not saved."));
                     let mut key = !rdp && self.challenge_key.is_some();
-                    if !rdp && ui.checkbox(&mut key, t("Использовать файл ключа SSH", "Use an SSH key file")).changed() {
+                    let changed=!rdp && ui.checkbox(&mut key, t("Использовать файл ключа SSH", "Use an SSH key file")).changed();
+                    if changed {
                         self.challenge_secret = Secret::default();
                         self.challenge_key = key.then(crate::picker::Selection::default);
                     }
@@ -490,13 +492,13 @@ impl PorticoApp {
                         key.ui(ui, lang, None, true);
                         ui.label(t("Парольная фраза (необязательно)", "Passphrase (optional)"));
                     }
-                    ui.push_id(key, |ui| self.challenge_secret.ui(ui, lang, false));
+                    ui.push_id(key, |ui| self.challenge_secret.focus_ui(ui, lang, false, !key && (first || changed)));
                     false
                 }
             };
             ui.horizontal(|ui| {
                 let cancel = ui.button(t("Отмена", "Cancel"));
-                if first { cancel.request_focus(); }
+                if first && trust { cancel.request_focus(); }
                 let key = self.challenge_key.as_ref().filter(|_| !rdp).and_then(|key| key.path()).filter(|p| p.is_file());
                 let valid = trust || if !rdp && self.challenge_key.is_some() { key.is_some() } else { !self.challenge_secret.empty() };
                 let accept = ui.add_enabled(valid, Button::new(if matches!(challenge, Challenge::Jump{step:portico_model::JumpStep::Continue,..}) {t("Продолжить к серверу","Continue to target")} else if trust { t("Доверять", "Trust") } else { t("Отправить", "Send") }));

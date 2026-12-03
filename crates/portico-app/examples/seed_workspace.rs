@@ -27,6 +27,9 @@ fn main() -> Result<()> {
     )?;
     store.save_profile(
         ProfileDraft {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: None,
             name: "QA Loopback".into(),

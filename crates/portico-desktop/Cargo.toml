@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 portico-model = { path = "../portico-model" }
 eframe = { version = "=0.35.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 vt100 = "=0.18.1"
 arboard = { version = "=3.7.0", default-features = false }
 zeroize = "1"

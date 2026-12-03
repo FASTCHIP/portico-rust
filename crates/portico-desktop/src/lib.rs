@@ -1,12 +1,24 @@
 //! Native Portico workspace. The host owns transport, persistence and secrets at rest.
 mod app;
+fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
+    static ICON: std::sync::OnceLock<std::sync::Arc<eframe::egui::IconData>> =
+        std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/portico.png"))
+            .expect("embedded Portico icon")
+            .into()
+    })
+    .clone()
+}
 mod editor;
 mod exchange;
 mod find;
 mod forms;
 mod metrics_view;
 mod picker;
+mod rdp_file;
 mod rdp_view;
+mod session_icons;
 mod state;
 mod terminal;
 mod tools;

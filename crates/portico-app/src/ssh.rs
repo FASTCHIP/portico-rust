@@ -350,6 +350,7 @@ async fn authenticate_leg(
                 (
                     Expected::Trust(fp.clone()),
                     Event::Trust {
+                        name_mismatch: false,
                         pane: lane.id,
                         host: p.host.clone(),
                         port: p.port,

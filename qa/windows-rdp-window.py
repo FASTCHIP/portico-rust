@@ -33,7 +33,7 @@ TRUST = 'Verify RDP certificate'
 PROMPT = 'One-time password prompt'
 DESKTOP = 'RDP desktop'
 BAD_PASSWORD = 'NLA login failed. Check the credentials and whether NTLM is allowed.'
-BAD_CERT = 'RDP certificate changed or is invalid. No password was requested.'
+BAD_CERT = 'The RDP certificate differs from the pinned certificate. Verify the change with the administrator. No password was sent.'
 GATES = frozenset('first_trust_cancel exact_leaf nla_login rendered_changed_pixels keyboard_peer pointer_peer '
                   'wheel_peer focus_isolation close_reconnect wrong_password same_key_renewal_refused one_time_login_unsaved '
                   'native_focus_release scaled_canvas_after_resize'.split())

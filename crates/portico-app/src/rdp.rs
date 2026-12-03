@@ -157,24 +157,25 @@ pub(crate) async fn run(
     let socket = StopSocket(stream.try_clone()?);
     let host = p.host.clone();
     let known = prior.clone();
+    let warn_ip = !p.rdp_options.strict_name;
     let candidate = bounded(
         lane,
         &socket,
-        task::spawn_blocking(move || peer::inspect(stream, host, known)),
+        task::spawn_blocking(move || peer::inspect_with_ip_warning(stream, host, known,warn_ip)),
         Duration::from_secs(18),
     )
     .await?
     .map_err(|e| {
         use portico_rdp::Error::*;
         anyhow!(match e {
-            CertificateRejected(_) if prior.is_some() => lane.text(
-                "Сертификат RDP изменился или недействителен. Пароль не запрашивался.",
-                "RDP certificate changed or is invalid. No password was requested."
-            ),
-            CertificateRejected(_) | InvalidPin => lane.text(
-                "Сертификат RDP недействителен для этого адреса. Пароль не запрашивался.",
-                "RDP certificate is invalid for this address. No password was requested."
-            ),
+            CertificateRejected(ref e) => match peer::CertIssue::classify(e) {
+                peer::CertIssue::Name =>lane.text("Адрес подключения не указан в сертификате RDP (SAN). Укажите проверенное DNS-имя в поле «Удалённый хост» либо используйте сертификат с нужным IP. Пароль не отправлялся.","The RDP certificate does not cover the connection address (SAN). Set the verified DNS name in Remote host or use a certificate covering the IP. No password was sent."),
+                peer::CertIssue::Expired =>lane.text("Срок действия сертификата RDP истёк. Проверьте часы и сертификат сервера. Пароль не отправлялся.","The RDP certificate has expired. Check the clock and server certificate. No password was sent."),
+                peer::CertIssue::NotYetValid=>lane.text("Сертификат RDP ещё не вступил в силу. Проверьте часы и дату начала действия. Пароль не отправлялся.","The RDP certificate is not yet valid. Check the clock and validity dates. No password was sent."),
+                peer::CertIssue::Changed=>lane.text("Сертификат RDP отличается от ранее закреплённого. Сверьте замену с администратором. Пароль не отправлялся.","The RDP certificate differs from the pinned certificate. Verify the change with the administrator. No password was sent."),
+                peer::CertIssue::Other=>lane.text("Сертификат RDP не прошёл проверку подлинности. Проверьте цепочку, подпись и назначение сертификата. Пароль не отправлялся.","RDP certificate validation failed. Check the chain, signature and certificate usage. No password was sent."),
+            },
+            InvalidPin=>lane.text("Некорректное имя сервера или формат сертификата RDP. Пароль не отправлялся.","Invalid server name or RDP certificate encoding. No password was sent."),
             UnsupportedKey => lane.text(
                 "Эта версия поддерживает сертификаты RDP с ключом RSA.",
                 "This preview supports RSA RDP certificates."
@@ -199,6 +200,7 @@ pub(crate) async fn run(
                 .ask(
                     Expected::Trust(fp.clone()),
                     Event::Trust {
+                        name_mismatch: candidate.name_mismatch(),
                         pane: lane.id,
                         host: p.host.clone(),
                         port: p.port,
@@ -233,7 +235,7 @@ pub(crate) async fn run(
         if *cancel.borrow() {
             return Err(Failure::Transport);
         }
-        Desktop::login(verified, &user, secret)
+        Desktop::login_with_options(verified, &user, secret, p.resolution, p.rdp_options)
     });
     let mut desktop = bounded(lane, &socket, login, Duration::from_secs(25))
         .await?

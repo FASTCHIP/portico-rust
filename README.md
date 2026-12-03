@@ -14,12 +14,17 @@ Portico предназначен для работы человека через
 python tools/prepare-rdp-deps.py --download
 python tools/prepare-rdp-deps.py --check
 cargo build --locked --release -p portico-app --bin portico
-.\target
-elease\portico.exe
+.\target\release\portico.exe
 # Отдельный профиль, без изменений старого Electron-клиента:
-.\target
-elease\portico.exe --profile-dir "$env:LOCALAPPDATA\Portico-Rust-Test\profile"
+.\target\release\portico.exe --profile-dir "$env:LOCALAPPDATA\Portico-Rust-Test\profile"
 ```
+
+## Desktop preview 2
+
+- Дерево сессий: подпись следует за мышью при переносе, папка назначения подсвечивается, у краёв списка работает автопрокрутка. Имена папок выровнены влево. Для сессий доступны 24 пиктограммы.
+- Ширину SFTP можно менять мышью. Поле пароля получает фокус и показывает каретку; у Windows-приложения есть собственная иконка.
+- RDP по IP без внутреннего DNS: можно подтвердить несовпадение имени по отпечатку. Замена закреплённого сертификата блокирует вход. Доступен и строгий режим.
+- Во встроенном RDP настраиваются разрешение, глубина цвета и эффекты. Параметры устройств и RD Gateway экспортируются в `.rdp` для отдельного клиента Windows, а не перенаправляются во встроенную вкладку.
 
 ## В этом снимке
 

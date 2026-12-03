@@ -32,6 +32,12 @@ pub enum ExportFormat {
 /// These fields are display data, not commands or shell arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<portico_model::SessionIcon>,
+    #[serde(skip_serializing_if = "portico_model::rdp::Resolution::is_default")]
+    pub resolution: portico_model::rdp::Resolution,
+    #[serde(skip_serializing_if = "portico_model::rdp::Options::is_default")]
+    pub rdp_options: portico_model::rdp::Options,
     pub name: String,
     pub folder: String,
     pub protocol: Protocol,
@@ -43,6 +49,9 @@ pub struct ImportRow {
 impl From<SessionFields> for ImportRow {
     fn from(f: SessionFields) -> Self {
         Self {
+            icon: f.icon,
+            resolution: f.resolution,
+            rdp_options: f.rdp_options,
             name: f.name,
             folder: f.folder,
             protocol: f.protocol.into(),
@@ -56,6 +65,9 @@ impl From<SessionFields> for ImportRow {
 impl ImportRow {
     fn fields(&self) -> Result<SessionFields> {
         SessionFields::from_draft(ProfileDraft {
+            icon: self.icon,
+            resolution: self.resolution,
+            rdp_options: self.rdp_options,
             gateway: None,
             id: None,
             name: self.name.clone(),
@@ -332,6 +344,9 @@ fn portico(bytes: &[u8]) -> Result<ImportPreview> {
             Port::Text(text) => decimal_port(&text).ok_or(Error::InvalidInput("port"))?,
         };
         out.push(SessionFields {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             name: row.name.trim().into(),
             folder: folder_path(row.folder.as_deref().unwrap_or(""))?,
             protocol: row.protocol,
@@ -462,6 +477,9 @@ fn moba(text: &str) -> Result<ImportPreview> {
             Some(s) => decimal_port(s).unwrap_or_default(),
         };
         let row = SessionFields {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             name: name.trim().into(),
             folder: String::new(),
             protocol,
@@ -497,6 +515,9 @@ struct PuttySession<'a> {
 impl PuttySession<'_> {
     fn append(self, out: &mut ImportPreview) -> Result<()> {
         let row = SessionFields {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             name: percent_decode(self.name).unwrap_or_default(),
             folder: String::new(),
             protocol: ProtocolKey::Ssh,

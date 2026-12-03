@@ -14,6 +14,9 @@ const KEY_2: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBE";
 
 fn draft() -> ProfileDraft {
     ProfileDraft {
+        icon: None,
+        resolution: Default::default(),
+        rdp_options: Default::default(),
         gateway: None,
         id: None,
         name: "Профиль".into(),
@@ -27,6 +30,9 @@ fn draft() -> ProfileDraft {
 
 fn edit(profile: &ProfileMeta) -> ProfileDraft {
     ProfileDraft {
+        icon: profile.icon,
+        resolution: profile.resolution,
+        rdp_options: profile.rdp_options,
         gateway: profile.gateway.clone(),
         id: Some(profile.id.clone()),
         name: profile.name.clone(),
@@ -36,6 +42,37 @@ fn edit(profile: &ProfileMeta) -> ProfileDraft {
         port: profile.port,
         username: profile.username.clone(),
     }
+}
+
+#[test]
+fn icon_roundtrip_copy_import_reset_and_old_profiles() {
+    use portico_model::SessionIcon::*;
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let original = store.save_profile(draft(), PasswordChange::Clear).unwrap();
+    let legacy = fs::read_to_string(dir.path().join(DB)).unwrap();
+    assert!(!legacy.contains("\"icon\""));
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.snapshot().profiles[0].icon, None);
+    let mut d = edit(&original);
+    d.icon = Some(Database);
+    let custom = store.save_profile(d, PasswordChange::Keep).unwrap();
+    assert!(custom.same_destination(&original));
+    let exported = store.export_metadata().unwrap();
+    let copy = store.duplicate_profile(&custom.id).unwrap();
+    assert_eq!(copy.icon, Some(Database));
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    assert!(store.snapshot().profiles.contains(&custom));
+    let mut d = edit(&custom);
+    d.icon = None;
+    store.save_profile(d, PasswordChange::Keep).unwrap();
+    assert_eq!(store.import_metadata(exported.clone()).unwrap(), 0);
+    let other = fixture();
+    let mut other = Store::open(other.path()).unwrap();
+    assert_eq!(other.import_metadata(exported).unwrap(), 1);
+    assert_eq!(other.snapshot().profiles[0].icon, Some(Database));
 }
 
 fn fixture() -> tempfile::TempDir {

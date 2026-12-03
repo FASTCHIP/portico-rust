@@ -11,6 +11,9 @@ fn fixture() -> (Workspace, Receiver<Command>) {
 fn workspace(tx: impl Into<CommandSink>, events: Receiver<Event>) -> Workspace {
     let mut ws = Workspace::new(tx, events);
     ws.snapshot.profiles.push(ProfileMeta {
+        icon: None,
+        resolution: Default::default(),
+        rdp_options: Default::default(),
         gateway: None,
         id: "test".into(),
         name: "Fixture".into(),
@@ -53,6 +56,7 @@ fn rejects_old_wrong_pane_wrong_mode_and_unusable_rounds() {
         if pane == a && target.username == "local-metadata" && target.has_password)
     );
     ws.event(Event::Trust {
+        name_mismatch: false,
         pane: a,
         host: "127.0.0.1".into(),
         port: 2222,

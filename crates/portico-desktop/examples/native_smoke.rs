@@ -17,6 +17,9 @@ fn main() -> eframe::Result<()> {
             settings: Settings::default(),
             profiles: vec![
                 ProfileMeta {
+                    icon: None,
+                    resolution: Default::default(),
+                    rdp_options: Default::default(),
                     gateway: None,
                     id: "qa-ssh".into(),
                     name: "Smoke SSH target".into(),
@@ -28,6 +31,9 @@ fn main() -> eframe::Result<()> {
                     has_password: false,
                 },
                 ProfileMeta {
+                    icon: None,
+                    resolution: Default::default(),
+                    rdp_options: Default::default(),
                     gateway: None,
                     id: "qa-telnet".into(),
                     name: "Smoke Telnet target".into(),

@@ -1,2 +1,4 @@
 *.patch -text
 *.otf binary
+*.png binary
+*.ico binary

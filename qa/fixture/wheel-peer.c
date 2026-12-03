@@ -29,6 +29,8 @@ static BOOL draw(rdpContext *ctx) {
 }
 static BOOL activate(freerdp_peer *p) {
     Grid *g=(Grid*)p->context;g->row=13;g->col=8;g->px=-1;g->py=-1;
+    rdpSettings *s=p->context->settings;
+    fprintf(stderr,"QA_OPTS %u %u %u %u\n",freerdp_settings_get_uint32(s,FreeRDP_DesktopWidth),freerdp_settings_get_uint32(s,FreeRDP_DesktopHeight),freerdp_settings_get_uint32(s,FreeRDP_ColorDepth),freerdp_settings_get_uint32(s,FreeRDP_PerformanceFlags));
     fprintf(stderr,"QA_READY\n"); return draw(p->context);
 }
 static BOOL mouse(rdpInput *in,UINT16 flags,UINT16 x,UINT16 y) {

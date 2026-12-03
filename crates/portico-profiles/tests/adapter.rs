@@ -28,6 +28,63 @@ fn write(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 #[test]
+fn imported_rdp_domain_user_can_save_a_manual_password_and_resolution_then_reopen() {
+    use portico_model::{SecretText, rdp::Resolution};
+    let tmp = fixture();
+    let root = tmp.path();
+    let path = write(
+        root,
+        "bookmarks.ini",
+        b"[Bookmarks]\nQA=#42#4%127.0.0.1%3389%LAB\\tester\n",
+    );
+    let preview = preview_import_file(&path, ImportFormat::MobaBookmarks).unwrap();
+    let mut store = Store::open(&root.join("store")).unwrap();
+    assert_eq!(
+        store.apply_import_preview(&preview, &[0], false).unwrap(),
+        1
+    );
+    let p = store.snapshot().profiles.remove(0);
+    assert!(!p.has_password);
+    assert_eq!(p.username, r"LAB\tester");
+    let id = p.id.clone();
+    let draft = ProfileDraft {
+        id: Some(p.id),
+        name: p.name,
+        folder: p.folder,
+        protocol: p.protocol,
+        gateway: None,
+        icon: None,
+        resolution: Resolution::FullHd,
+        rdp_options: portico_model::rdp::Options {
+            strict_name: true,
+            depth: portico_model::rdp::Depth::Bpp16,
+            ..Default::default()
+        },
+        host: p.host,
+        port: p.port,
+        username: p.username,
+    };
+    store
+        .save_profile(
+            draft,
+            PasswordChange::New(SecretText::new("temporary-fixture".into())),
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&root.join("store")).unwrap();
+    let p = store.snapshot().profiles.remove(0);
+    assert!(p.has_password);
+    assert_eq!(p.resolution, Resolution::FullHd);
+    assert!(p.rdp_options.strict_name);
+    assert_eq!(p.rdp_options.depth, portico_model::rdp::Depth::Bpp16);
+    assert!(
+        store
+            .with_transport_password(&id, Protocol::Rdp, &p.host, p.port, &p.username, |v| v
+                == Some("temporary-fixture"))
+            .unwrap()
+    );
+}
+#[test]
 fn legacy_whitelist_is_independent_of_secret_options_and_selection_is_atomic() {
     let tmp = fixture();
     let root = tmp.path();
@@ -254,6 +311,9 @@ fn legacy_export_shape_matches_source_contract_and_native_shape_is_unchanged() {
     let row = store
         .save_profile(
             ProfileDraft {
+                icon: None,
+                resolution: Default::default(),
+                rdp_options: Default::default(),
                 gateway: None,
                 id: None,
                 name: "Display".into(),

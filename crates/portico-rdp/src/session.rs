@@ -61,7 +61,24 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn login(tls: Trusted, username: &str, secret: SecretText) -> Result<Self, Failure> {
-        let (wire, ready) = auth::connect(tls, username, secret)?;
+        Self::login_with_resolution(tls, username, secret, Default::default())
+    }
+    pub fn login_with_resolution(
+        tls: Trusted,
+        username: &str,
+        secret: SecretText,
+        resolution: portico_model::rdp::Resolution,
+    ) -> Result<Self, Failure> {
+        Self::login_with_options(tls, username, secret, resolution, Default::default())
+    }
+    pub fn login_with_options(
+        tls: Trusted,
+        username: &str,
+        secret: SecretText,
+        resolution: portico_model::rdp::Resolution,
+        options: portico_model::rdp::Options,
+    ) -> Result<Self, Failure> {
+        let (wire, ready) = auth::connect(tls, username, secret, resolution, options)?;
         let (width, height) = (ready.desktop_size.width, ready.desktop_size.height);
         if !Frame::valid_size(width, height) {
             return Err(Failure::Graphics);

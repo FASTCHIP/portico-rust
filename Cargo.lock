@@ -4072,6 +4072,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "arboard",
  "eframe",
+ "image",
  "portico-model",
  "tempfile",
  "vt100",

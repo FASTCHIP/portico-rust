@@ -1,7 +1,12 @@
 mod dialogs;
 mod interactive;
 mod pane_ui;
+mod relief;
 mod sidebar;
+mod splitter;
+#[cfg(test)]
+mod tree_drag_tests;
+use relief::raised;
 
 use crate::{
     forms::{Dialog, ProfileForm, Secret},
@@ -55,6 +60,7 @@ pub fn run(command_tx: impl Into<CommandSink>, event_rx: Receiver<Event>) -> efr
         "Portico",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
+                .with_icon(crate::app_icon())
                 .with_inner_size([1120.0, 720.0])
                 .with_min_inner_size([650.0, 420.0]),
             renderer: eframe::Renderer::Glow,
@@ -68,6 +74,7 @@ pub fn run(command_tx: impl Into<CommandSink>, event_rx: Receiver<Event>) -> efr
 pub struct PorticoApp {
     ws: Workspace,
     sidebar: bool,
+    sidebar_drag: Option<splitter::Drag>,
     files: bool,
     observed_ssh: Option<PaneId>,
     watching: Option<PaneId>,
@@ -87,6 +94,7 @@ impl PorticoApp {
         Self {
             ws: Workspace::new(command_tx, event_rx),
             sidebar: true,
+            sidebar_drag: None,
             files: false,
             observed_ssh: None,
             watching: None,
@@ -174,12 +182,8 @@ impl PorticoApp {
             ui.painter().rect_filled(body, 0.0, rgb(p.panel));
             let mut work = body;
             if self.sidebar {
-                let mut left = body;
-                left.max.x = left.min.x
-                    + f32::from(settings.sidebar_width).min((body.width() - 255.0).max(0.0));
-                work.min.x = left.max.x + 1.0;
-                ui.painter()
-                    .vline(left.max.x, left.y_range(), Stroke::new(1.0, rgb(p.border)));
+                let (left, right) = self.split_sidebar(ui, body, &settings);
+                work = right;
                 let mut left_ui = ui.new_child(
                     UiBuilder::new()
                         .id_salt("sidebar")
@@ -188,6 +192,8 @@ impl PorticoApp {
                 );
                 left_ui.set_clip_rect(left.intersect(ui.clip_rect()));
                 self.sidebar_ui(&mut left_ui, lang, p);
+            } else {
+                self.sidebar_drag = None;
             }
             let mut content = ui.new_child(
                 UiBuilder::new()
@@ -414,53 +420,53 @@ impl PorticoApp {
         let can_edit = self.ws.ready && !self.ws.offline;
         panel(ui, p.toolbar_bg, p.border, 4, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(t("Сессии", "Sessions")).clicked() {
+                if ui.add(raised(t("Сессии", "Sessions"))).clicked() {
                     self.sidebar = true;
                     self.files = false;
                 }
                 if ui
-                    .add_enabled(can_edit, Button::new(t("Новая сессия", "New session")))
+                    .add_enabled(can_edit, raised(t("Новая сессия", "New session")))
                     .clicked()
                 {
                     self.new_profile();
                 }
                 if ui
-                    .add_enabled(can_edit, Button::new(t("Импорт", "Import")))
+                    .add_enabled(can_edit, raised(t("Импорт", "Import")))
                     .clicked()
                 {
                     self.ws.exchange.open(crate::exchange::Direction::Import);
                 }
                 if ui
-                    .add_enabled(can_edit, Button::new(t("Экспорт", "Export")))
+                    .add_enabled(can_edit, raised(t("Экспорт", "Export")))
                     .clicked()
                 {
                     self.ws.exchange.open(crate::exchange::Direction::Export);
                 }
-                if ui.button(t("Боковая панель", "View sidebar")).clicked() {
+                if ui
+                    .add(raised(t("Боковая панель", "View sidebar")))
+                    .clicked()
+                {
                     self.sidebar = !self.sidebar;
                 }
                 if ui
-                    .add_enabled(can_edit, Button::new(t("Учётные записи", "Accounts")))
+                    .add_enabled(can_edit, raised(t("Учётные записи", "Accounts")))
                     .clicked()
                 {
                     self.dialog = Some(Dialog::Accounts);
                 }
                 if ui
-                    .add_enabled(
-                        can_edit,
-                        Button::new(t("Язык: Русский", "Language: English")),
-                    )
+                    .add_enabled(can_edit, raised(t("Язык: Русский", "Language: English")))
                     .clicked()
                 {
                     self.set_language();
                 }
-                if ui.button(t("О приложении", "About")).clicked() {
+                if ui.add(raised(t("О приложении", "About"))).clicked() {
                     self.dialog = Some(Dialog::About);
                 }
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!self.ws.offline, Button::new(t("▣ Терминал", "▣ Terminal")))
+                    .add_enabled(!self.ws.offline, raised(t("▣ Терминал", "▣ Terminal")))
                     .on_hover_text("Ctrl+Shift+T")
                     .clicked()
                 {
@@ -470,7 +476,7 @@ impl PorticoApp {
                 if ui
                     .add_enabled(
                         !self.ws.offline && self.ws.profile().is_some(),
-                        Button::new(t("▷ Подключить", "▷ Connect")),
+                        raised(t("▷ Подключить", "▷ Connect")),
                     )
                     .on_disabled_hover_text(t(
                         "Выберите сохранённую сессию SSH, Telnet или RDP.",
@@ -487,7 +493,7 @@ impl PorticoApp {
                                 .ws
                                 .profile()
                                 .is_some_and(|p| p.protocol == Protocol::Ssh),
-                        Button::new(t("SSH: интерактивный вход", "SSH: interactive login")),
+                        raised(t("SSH: интерактивный вход", "SSH: interactive login")),
                     )
                     .clicked()
                 {
@@ -495,13 +501,13 @@ impl PorticoApp {
                     self.focus_terminal = true;
                 }
                 if ui
-                    .add_enabled(can_edit, Button::new(t("Настройки", "Settings")))
+                    .add_enabled(can_edit, raised(t("Настройки", "Settings")))
                     .clicked()
                 {
                     self.dialog = Some(Dialog::Settings(self.ws.snapshot.settings.clone()));
                 }
                 if self.ws.active_tab().is_some_and(Tab::connected_ssh)
-                    && ui.button("SFTP").clicked()
+                    && ui.add(raised("SFTP")).clicked()
                 {
                     self.sidebar = true;
                     self.files = !self.files;
@@ -732,10 +738,12 @@ impl PorticoApp {
         if ui
             .add_enabled(
                 !self.ws.offline,
-                Button::new(format!(
-                    "▣ {}    {}@{}:{}",
-                    p.name, p.username, p.host, p.port
-                ))
+                crate::session_icons::row(
+                    ui,
+                    p.icon,
+                    p.protocol,
+                    &format!("{}    {}@{}:{}", p.name, p.username, p.host, p.port),
+                )
                 .frame(false),
             )
             .on_disabled_hover_text(lang.text("Служба отключена", "Backend disconnected"))
@@ -808,7 +816,7 @@ impl PorticoApp {
                     if ui
                         .add_enabled(
                             self.ws.ready && !self.ws.offline,
-                            Button::new(t("Тема", "Theme")),
+                            raised(t("Тема", "Theme")),
                         )
                         .clicked()
                     {
@@ -855,6 +863,7 @@ fn tab_button(ui: &mut Ui, label: &str, active: bool, theme: Theme) -> egui::Res
         button = button.stroke(Stroke::new(1.0, rgb(p.border)));
     }
     let response = ui.add(button);
+    relief::bevel(ui, &response);
     if theme == Theme::BlackGreen && active {
         let rect = response.rect.shrink(3.0);
         ui.painter().line_segment(
@@ -903,7 +912,14 @@ fn visual(theme: Theme, p: Palette) -> egui::Style {
     v.selection.stroke = Stroke::new(1.0, rgb(p.accent));
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, rgb(p.border));
     for (widget, color) in [
-        (&mut v.widgets.inactive, p.toolbar_bg),
+        (
+            &mut v.widgets.inactive,
+            match theme {
+                Theme::Light => 0xe9edf1,
+                Theme::Dark => 0x393b3e,
+                Theme::BlackGreen => 0x0c190f,
+            },
+        ),
         (&mut v.widgets.hovered, p.hover),
         (&mut v.widgets.active, p.tab_active),
         (&mut v.widgets.open, p.tab_active),
@@ -932,6 +948,10 @@ fn visual(theme: Theme, p: Palette) -> egui::Style {
 #[cfg(test)]
 mod contrast_tests;
 #[cfg(test)]
+mod icon_tests;
+#[cfg(test)]
 mod rdp_tests;
+#[cfg(test)]
+mod splitter_tests;
 #[cfg(test)]
 mod tests;

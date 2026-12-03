@@ -178,6 +178,9 @@ mod tests {
         let (_e, rx) = channel();
         let mut w = Workspace::new(t, rx);
         let p = ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
             gateway: None,
             id: "q".into(),
             name: "demo".into(),
