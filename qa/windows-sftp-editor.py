@@ -29,7 +29,7 @@ def run(a,r):
                     w.choose(lambda n:n=='SFTP: /'+name)
                 double_open('edit.conf');checks['open_by_double_click']=True;w.choose(lambda n:n=='Check source');orig=h/'untouched.txt';save(orig);w.choose(lambda n:n=='Local copy saved: '+str(orig));assert orig.read_bytes()=='\ufeffимя=A\r\n'.encode();checks['open_and_copy_original_bom_crlf']=True
                 w.click('Check source');w.choose(lambda n:n=='Source unchanged at time of check.');w.set_field('File text','правка=1\nновая строка\n');time.sleep(.12);w.click('Close editor');w.choose(lambda n:n=='There are unsaved edits.');w.click('Keep editing');checks['dirty_close_requires_confirmation']=True
-                tell('edit-content');w.click('Check source');w.choose(lambda n:n.startswith('Conflict:'));w.capture(a.evidence/'conflict.png');checks['conflict_after_external_same_length_edit']=True
+                peer.mutate('edit-content');w.click('Check source');w.choose(lambda n:n.startswith('Conflict:'));w.capture(a.evidence/'conflict.png');checks['conflict_after_external_same_length_edit']=True
                 save(orig);w.choose(lambda n:n=='File already exists. Choose a new name.');assert orig.read_bytes()=='\ufeffимя=A\r\n'.encode();checks['existing_local_not_overwritten']=True
                 dest=h/'draft.txt';save(dest);w.choose(lambda n:n=='Local copy saved: '+str(dest));assert dest.read_bytes()=='\ufeffправка=1\r\nновая строка\r\n'.encode();checks['edited_copy_retains_bom_crlf_and_bytes']=True;w.click('Close editor')
                 open_doc('bad.txt');w.choose(lambda n:n=='File is not UTF-8 text.');w.click('Close editor');checks['binary_not_edited']=True

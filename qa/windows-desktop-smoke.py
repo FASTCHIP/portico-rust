@@ -113,7 +113,12 @@ class Window:
 
 class Peer:
     def __init__(self,node,env,home,*fixture_args):
-        self.proc=subprocess.Popen([str(node),str(HERE.parent/'crates/portico-ssh/tests/fixture.cjs'),*fixture_args],env=env,cwd=home,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        # Only the test peer gets the locked Node modules, not Portico or its shell.
+        peer_env=dict(env)
+        for key, module in [('PORTICO_QA_SSH2','ssh2'),('PORTICO_QA_NODE_PTY','node-pty')]:
+            path=HERE/'ssh-peer/node_modules'/module
+            if path.is_dir():peer_env.setdefault(key,str(path))
+        self.proc=subprocess.Popen([str(node),str(HERE.parent/'crates/portico-ssh/tests/fixture.cjs'),*fixture_args],env=peer_env,cwd=home,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         self.q=queue.Queue();out=self.proc.stdout
         def lines():
             for line in out:self.q.put(line)
@@ -127,13 +132,21 @@ class Peer:
         try:self.port=int(self.line());self.fp=self.line();self.line() # synthetic private key; deliberately discarded and never recorded
         except BaseException:self.__exit__();raise
         return self
-    def status(self):self.proc.stdin.write(b'status\n');self.proc.stdin.flush();return json.loads(self.line())
+    def query(self, command):
+        self.proc.stdin.write(command.encode('ascii')+b'\n');self.proc.stdin.flush()
+        return self.line()
+    def mutate(self, command):
+        # A flush to stdin is not an acknowledgment of a change to the SFTP peer.
+        self.proc.stdin.write(command.encode('ascii')+b'\n')
+        if self.query('sync') != 'synced':raise RuntimeError('QA SSH control stream out of sync')
+    def status(self):return json.loads(self.query('status'))
     def __exit__(self,*_):
         if self.proc.poll() is None:
             with contextlib.suppress(OSError):self.proc.stdin.write(b'quit\n');self.proc.stdin.flush()
         try:self.proc.wait(3)
         except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait(3)
-        self.proc.stdin.close();self.proc.stdout.close()
+        with contextlib.suppress(OSError):self.proc.stdin.close()
+        self.proc.stdout.close()
 
 def exercise_interchange(win,home,db,peer,gate):
     # The source contains synthetic forbidden fields: neither UI, store nor export may retain them.

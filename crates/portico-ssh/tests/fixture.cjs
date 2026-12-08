@@ -477,6 +477,8 @@ process.stdin.on('data', chunk => {
     const line = input.slice(0, pos).trim(); input = input.slice(pos + 1);
     if(metricsFixture && ['metric-missing','metric-live','metric-delay'].includes(line)){metricMissing=line==='metric-missing';metricDelay=line==='metric-delay';process.stdout.write('ok\n');}
     else if(line==='metric-stats')process.stdout.write(JSON.stringify({opens:metricOpens,unexpected:metricUnexpected,vfs:vfsRequests})+'\n');
+    // IPC barrier: all preceding control lines have run before the client starts its next SFTP request.
+    else if (line === 'sync') process.stdout.write('synced\n');
     else if (line === 'status') process.stdout.write(`${JSON.stringify({ connections, auth, events, files: [...files.keys()], directories:[...dirs], writePending: !!delayedWrite, removeRequests, deletes })}\n`);
     else if(deleteFixture && line.startsWith('delete-mutate '))mutateRemovalAt=Number(line.slice(14));
     else if(deleteFixture && line==='delete-stats')process.stdout.write(`${removeRequests} ${deletes} ${removalStats}\n`);
