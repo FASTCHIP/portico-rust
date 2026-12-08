@@ -47,6 +47,8 @@ jobs:
         run: |
           npm ci --prefix qa/ssh-peer --no-audit --no-fund
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm test --prefix qa/ssh-peer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "PORTICO_QA_NODE=$((Get-Command node.exe).Source)" >> $env:GITHUB_ENV
           "PORTICO_QA_SSH2=$((Resolve-Path qa/ssh-peer/node_modules/ssh2).Path)" >> $env:GITHUB_ENV
           "PORTICO_QA_NODE_PTY=$((Resolve-Path qa/ssh-peer/node_modules/node-pty).Path)" >> $env:GITHUB_ENV

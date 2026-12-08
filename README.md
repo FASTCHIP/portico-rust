@@ -37,7 +37,7 @@ cargo build --locked --release -p portico-app --bin portico
 
 `Native packages` запускается для PR в `main`, при push в `main` и вручную (**Actions → Native packages → Run workflow**). В успешном запуске раздел **Artifacts** содержит `portico-windows-x86_64` (нативный `portico.exe`, лицензии и SHA-256) и `portico-fedora44-x86_64` (RPM и SHA-256). Хранятся 7 дней. В Git попадают только исходники и рецепт; workflow не создаёт Release. Это проверочные сборки, не замена отдельной оконной/аппаратной приёмки.
 
-Windows: MSVC, закреплённый Rust, `cargo build --locked --release --target x86_64-pc-windows-msvc -p portico-app --bin portico` со статическим CRT. Два тестовых npm-модуля устанавливаются по `qa/ssh-peer/package-lock.json` и в EXE не входят. Fedora: исходники текущего коммита, проверенные path-патчи и `cargo vendor --locked`; spec запускает `cargo build --frozen`, затем CI устанавливает именно созданный RPM в **новый** контейнер Fedora 44 и запускает установленную `/usr/bin/portico`.
+Windows: MSVC, закреплённый Rust, `cargo build --locked --release --target x86_64-pc-windows-msvc -p portico-app --bin portico` со статическим CRT. npm-модули тестового SSH-сервера устанавливаются по `qa/ssh-peer/package-lock.json` и в EXE не входят. Fedora: исходники текущего коммита, проверенные path-патчи и `cargo vendor --locked`; spec запускает `cargo build --frozen`, затем CI устанавливает именно созданный RPM в **новый** контейнер Fedora 44 и запускает установленную `/usr/bin/portico`.
 
 ## Проверка на Windows
 
@@ -47,6 +47,7 @@ Windows: MSVC, закреплённый Rust, `cargo build --locked --release --
 python tools/prepare-rdp-deps.py --download
 python tools/prepare-rdp-deps.py --check
 npm ci --prefix qa/ssh-peer --no-audit --no-fund
+npm test --prefix qa/ssh-peer
 $env:PORTICO_QA_NODE = (Get-Command node.exe).Source
 $env:PORTICO_QA_SSH2 = (Resolve-Path qa/ssh-peer/node_modules/ssh2).Path
 $env:PORTICO_QA_NODE_PTY = (Resolve-Path qa/ssh-peer/node_modules/node-pty).Path

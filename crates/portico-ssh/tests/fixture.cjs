@@ -32,11 +32,12 @@ if (process.argv[2] === '--synthetic-terminal') {
 }
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
+const { fixtureKeyPair } = require('../../../qa/ssh-peer/ed25519.cjs');
 const { Server, utils } = require(process.env.PORTICO_QA_SSH2 || 'ssh2');
 const nativePty = require(process.env.PORTICO_QA_NODE_PTY || 'node-pty');
 const { OPEN_MODE: O, STATUS_CODE: S } = utils.sftp;
-const host = utils.generateKeyPairSync('ed25519');
-const user = utils.generateKeyPairSync('ed25519');
+const host = fixtureKeyPair();
+const user = fixtureKeyPair();
 const parsedUser = utils.parseKey(user.public);
 const dirs = new Set(['/', '/nested', '/faults', '/cancel']);
 const files = new Map([['/nested/seed.bin', Buffer.from([0, 0xff, 1])], ['/faults/read.bin', Buffer.alloc(65536, 0xa5)], ['/faults/big.bin', Buffer.alloc(150001)]]);
