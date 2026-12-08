@@ -1,4 +1,7 @@
 *.patch -text
+*.sh text eol=lf
+*.spec text eol=lf
+*.desktop text eol=lf
 *.otf binary
 *.png binary
 *.ico binary

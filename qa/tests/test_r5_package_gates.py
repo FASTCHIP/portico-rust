@@ -28,6 +28,7 @@ PACK = load('portico_packager_preview', QA / 'package-windows-preview.py')
 ALL_GATES = object()
 
 
+@unittest.skipUnless((APPEARANCE/'results.json').is_file(), 'requires archived native r5 window evidence')
 class AppearanceCases(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -167,6 +168,7 @@ class AppearanceCases(unittest.TestCase):
         self.rejected()
 
 
+@unittest.skipUnless(INTERACTIVE.is_file(), 'requires archived native SSH window evidence')
 class InteractiveCases(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -346,6 +348,7 @@ class R4BackwardCompatibility(unittest.TestCase):
 
     R4 = ROOT / 'artifacts/full-port/rdp-r4/reviewed-31d6790fa1-unpacked-targeted'
 
+    @unittest.skipUnless((R4/'term/results.json').is_file(), 'requires archived native r4 window evidence')
     def test_real_r4_evidence_still_passes(self):
         report = json.loads((self.R4 / 'term/results.json').read_text('utf-8'))
         args = type('Args', (), {'terminal_ui': self.R4 / 'term/results.json',

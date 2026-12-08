@@ -7,14 +7,16 @@ ExclusiveArch:  x86_64
 Source0:        portico-src.tar.gz
 # Generated with cargo vendor --locked --versioned-dirs vendor on the build host.
 Source1:        portico-vendor.tar.gz
-# A distribution-reviewed Linux bundled license inventory and full license texts.
+# Locked target dependency inventory and original notices from tools/ci-notices.py.
 Source2:        portico-notices.tar.gz
 BuildRequires:  cargo >= 1.94
 BuildRequires:  rust >= 1.94
 BuildRequires:  gcc, gcc-c++, pkgconfig, cmake, make, clang
-BuildRequires:  pkgconfig(xkbcommon), pkgconfig(wayland-client), pkgconfig(x11)
+BuildRequires:  pkgconfig(xkbcommon), pkgconfig(wayland-client), pkgconfig(x11), pkgconfig(zlib)
 BuildRequires:  desktop-file-utils
-Requires:       libxkbcommon, libX11, libXcursor, libXi, libXrandr, libGL
+Requires:       libxkbcommon.so.0()(64bit), libX11.so.6()(64bit), libXcursor.so.1()(64bit)
+Requires:       libXi.so.6()(64bit), libXrandr.so.2()(64bit), libGL.so.1()(64bit)
+Requires:       libwayland-client.so.0()(64bit), libEGL.so.1()(64bit), libxkbcommon-x11.so.0()(64bit)
 
 %description
 Native SSH/SFTP, terminal and RDP preview. Linux secure credential storage

@@ -2378,6 +2378,65 @@ fn plain_key(key: Key) -> Vec<egui::Event> {
 }
 
 #[test]
+fn filter_shows_matching_empty_folders_and_only_their_ancestors() {
+    let (mut app, _events, _commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.ws.snapshot.folders = vec!["Office/Архив".into(), "Off/Other".into()];
+    app.query = "АРХИВ".into();
+    let out = frame(&mut app, &ctx, 0.1, vec![]);
+    let labels = inspect(&out).0;
+    for (name, visible) in [
+        ("▱ Office", true),
+        ("▱ Архив", true),
+        ("▱ Off", false),
+        ("▱ Ops", false),
+    ] {
+        assert_eq!(labels.iter().any(|(s, _)| s == name), visible, "{name}");
+    }
+}
+
+#[test]
+fn left_on_an_already_collapsed_folder_selects_its_parent() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    let first = frame(&mut app, &ctx, 0.0, vec![]);
+    click_at(&mut app, &ctx, 0.1, label(&first, "▱ Unix"));
+    frame(&mut app, &ctx, 0.2, plain_key(Key::ArrowLeft));
+    assert!(app.folded.contains("Ops/Unix"));
+    frame(&mut app, &ctx, 0.3, plain_key(Key::ArrowLeft));
+    assert_eq!(app.folder, "Ops");
+    assert!(
+        !commands
+            .try_iter()
+            .any(|c| matches!(c, Command::ConnectChecked { .. }))
+    );
+}
+
+/// Opt-in timing of real headless egui frames, not a timing-sensitive CI assertion.
+#[test]
+#[ignore = "manual release benchmark: filter 2000 folders with no matching profile"]
+fn bench_sparse_folder_filter() {
+    let (mut app, _events, _commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.ws.snapshot.folders = (0..2000).map(|i| format!("group-{i:04}")).collect();
+    app.query = "no-match".into();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let mut samples = Vec::new();
+    for i in 1..=15 {
+        let t = std::time::Instant::now();
+        std::hint::black_box(frame(&mut app, &ctx, f64::from(i), vec![]));
+        samples.push(t.elapsed().as_micros());
+    }
+    samples.sort_unstable();
+    println!(
+        "sparse_filter_2000 median_us={} samples={samples:?}",
+        samples[7]
+    );
+}
+
+#[test]
 fn tree_arrows_walk_the_visible_rows_and_never_connect() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
