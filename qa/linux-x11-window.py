@@ -57,8 +57,7 @@ def shell_on_pty(pid):
                         size = termios.tcgetwinsize(fd)
                     finally:
                         os.close(fd)
-                    if min(size) > 0 and size != (24, 80):
-                        return int(item), size
+                    return int(item), size
         except (FileNotFoundError, ProcessLookupError):
             continue
     return None
@@ -101,6 +100,7 @@ def check(d, child, home, out):
 
     first = until(child, rendered, 'nonblank home screen')
     first.save(out/'home.png')
+    until(child, (home/'profile/profiles.lock').is_file, 'private profile opened by app')
     require(count_marker(first) < 64, 'marker already present before input')
     win.set_input_focus(X.RevertToParent, X.CurrentTime)
     d.sync()
@@ -110,7 +110,14 @@ def check(d, child, home, out):
         sp.run(['xdotool', *args], check=True, timeout=8)
 
     keys('key', 'ctrl+shift+t')
-    shell, size = until(child, lambda: shell_on_pty(child.pid), 'interactive child shell on a resized PTY')
+    shell, initial = until(child, lambda: shell_on_pty(child.pid), 'shortcut starting the PTY child')
+    print(f'Portico opened its private profile and started a shell on a PTY of size {initial}', flush=True)
+    def resized():
+        current = shell_on_pty(child.pid)
+        if current and current[0] == shell and min(current[1]) > 0 and current[1] != (24, 80):
+            return current[1]
+        return None
+    size = until(child, resized, 'terminal resize after focus')
     proof = home/'terminal-proof'
     require(not proof.exists(), 'pre-existing shell proof')
     # A printed command or a painted caret cannot generate the file or this color block.

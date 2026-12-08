@@ -946,6 +946,42 @@ fn ssh_automatically_lists_once_and_failed_list_can_be_retried() {
 }
 
 #[test]
+fn local_shortcut_uses_keydown_modifiers_once() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    let chord = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+    let key = |pressed, modifiers| egui::Event::Key {
+        key: Key::T,
+        physical_key: Some(Key::T),
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    // The modifier release may already have arrived by the time the frame is rendered.
+    // frame() leaves RawInput.modifiers empty; the key event still knows its chord.
+    frame(
+        &mut app,
+        &ctx,
+        0.1,
+        vec![key(true, chord), key(false, egui::Modifiers::NONE)],
+    );
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenLocal { .. })));
+    frame(&mut app, &ctx, 0.2, vec![key(true, chord)]);
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenLocal { .. })));
+    frame(&mut app, &ctx, 0.3, vec![key(true, chord)]); // held, not a third press
+    assert!(commands.try_recv().is_err());
+    frame(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![key(false, chord), key(true, chord | egui::Modifiers::ALT)],
+    );
+    assert!(commands.try_recv().is_err());
+    assert_eq!(app.ws.tabs.len(), 2);
+}
+
+#[test]
 fn ssh_key_option_only_during_password_event_and_is_bound_to_its_pane() {
     let (mut app, events, commands) = fixture();
     let ctx = egui::Context::default();

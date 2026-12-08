@@ -133,6 +133,32 @@ fn round(tx: &Sender<Event>, pane: PaneId, round: u64, labels: &[&str]) {
 }
 
 #[test]
+fn workspace_shortcuts_do_not_switch_away_from_an_authentication_round() {
+    let (mut app, tx, cmd) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.ws.pick("ssh-1");
+    app.ws.connect_interactive();
+    let Command::ConnectInteractive { pane, .. } = cmd.try_recv().unwrap() else {
+        panic!("expected the authentication pane");
+    };
+    round(&tx, pane, 1, &["Code"]);
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    };
+    frame(&mut app, &ctx, 0.2, vec![key(Key::T), key(Key::F)]);
+    assert_eq!(app.ws.active, Some(pane));
+    assert!(app.ws.active_interactive().is_some());
+    assert_eq!(app.ws.tabs.len(), 1);
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
 fn accesskit_round_keys_mask_and_route_ordered_manual_answers() {
     use accesskit::Action::{Click, Focus, SetValue};
     let (mut app, tx, cmd) = fixture();

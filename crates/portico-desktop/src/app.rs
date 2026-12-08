@@ -89,6 +89,29 @@ pub struct PorticoApp {
     focus_terminal: bool,
     link_sizes: BTreeMap<PaneId, (u16, u16)>,
 }
+
+/// A shortcut belongs to the key-down event, not to the modifier snapshot at repaint time.
+fn take_workspace_shortcut(ui: &Ui, key: Key) -> bool {
+    ui.input_mut(|input| {
+        let mut initial_press = false;
+        input.events.retain(|event| match event {
+            egui::Event::Key {
+                key: k,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if *k == key
+                && modifiers.matches_exact(egui::Modifiers::CTRL | egui::Modifiers::SHIFT) =>
+            {
+                initial_press |= !repeat;
+                false
+            }
+            _ => true,
+        });
+        initial_press
+    })
+}
 impl PorticoApp {
     pub fn new(command_tx: impl Into<CommandSink>, event_rx: Receiver<Event>) -> Self {
         Self {
@@ -149,21 +172,13 @@ impl PorticoApp {
             .ws
             .active_tab()
             .is_some_and(|tab| tab.protocol == Some(Protocol::Rdp));
-        if !blocked
-            && !graphical
-            && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::T))
-        {
-            self.ws.local();
-        }
-        if !blocked
-            && interactive.is_none()
-            && last_interactive.is_none()
-            && !graphical
-            && ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F)
-            })
-        {
-            self.open_find();
+        if !blocked && !graphical && interactive.is_none() && last_interactive.is_none() {
+            if take_workspace_shortcut(ui, Key::T) {
+                self.ws.local();
+            }
+            if take_workspace_shortcut(ui, Key::F) {
+                self.open_find();
+            }
         }
         ui.scope(|ui| {
             if blocked {
