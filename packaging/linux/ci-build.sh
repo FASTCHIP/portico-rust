@@ -19,7 +19,9 @@ python3 tools/ci-notices.py x86_64-unknown-linux-gnu "$work/inputs/notices"
 # Vendor is just a transport between connected preparation and the frozen rpmbuild.
 tar -C "$work/inputs" -cf - vendor | gzip -1 > "$work/rpm/SOURCES/portico-vendor.tar.gz"
 tar -C "$work/inputs" -czf "$work/rpm/SOURCES/portico-notices.tar.gz" notices
-rpmbuild -bb --define "_topdir $work/rpm" packaging/linux/portico.spec
+# The CI artifact contains the installable application, not debuginfo/debugsource.
+# Leave the spec's distribution defaults intact for packagers building those RPMs.
+rpmbuild -bb --define "_topdir $work/rpm" --define 'debug_package %{nil}' packaging/linux/portico.spec
 shopt -s nullglob
 packages=("$work/rpm/RPMS/x86_64"/portico-[0-9]*.x86_64.rpm)
 [[ ${#packages[@]} == 1 ]]

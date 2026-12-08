@@ -56,7 +56,19 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Workspace tests
-        run: cargo test --locked --workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Keep the compiler homes stable; give test children a disposable user profile.
+          $env:RUSTUP_HOME = (rustup show home).Trim()
+          if (!$env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE '.cargo' }
+          $profileDir = Join-Path $env:RUNNER_TEMP 'portico-test-home'
+          $env:HOME = $env:USERPROFILE = $profileDir
+          $env:APPDATA = Join-Path $profileDir 'AppData/Roaming'
+          $env:LOCALAPPDATA = Join-Path $profileDir 'AppData/Local'
+          $env:TMPDIR = $env:TMP = $env:TEMP = Join-Path $profileDir 'tmp'
+          New-Item -ItemType Directory -Force $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP | Out-Null
+          cargo test --locked --workspace
       - name: Source and packaging tests
         run: python -m unittest discover -s qa/tests
       - name: Build native GUI with static CRT
