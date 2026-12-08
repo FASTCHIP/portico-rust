@@ -49,7 +49,7 @@ def run(args,report):
             subprocess.run([args.seed.resolve(),h,str(peer.port)],cwd=h,env=env,check=True,timeout=10,capture_output=True)
             with sm.Window(args.exe.resolve(),h,env) as w:
                 image=owned_image_path(w,args.exe);assert image['sha256']==report['exe_sha256'];report.setdefault('running_images',[]).append(image)
-                w.choose(lambda n:n=='Учётные записи');w.click('Язык: Русский');row=w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n);w.click(row['name']);w.click(w.choose(lambda n:n.startswith('▷') and 'Connect' in n)['name']);w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:'nested' in n);w.click('▤');w.choose(lambda n:n==EN[6]);before=peer.status();assert len(before['auth'])==1
+                w.choose(lambda n:n=='Учётные записи');w.click('Язык: Русский');w.select_profile('QA Loopback');w.click(w.choose(lambda n:n.startswith('▷') and 'Connect' in n)['name']);w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:'nested' in n);w.click('▤');w.choose(lambda n:n==EN[6]);before=peer.status();assert len(before['auth'])==1
                 def apply(items):
                     w.click(lang[0]);w.choose(lambda n:n==lang[5]);
                     for l,v in items:pick(w,l,v)

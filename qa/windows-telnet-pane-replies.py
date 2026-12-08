@@ -42,7 +42,7 @@ def exercise(exe,work,gate):
         file.write_text(json.dumps({'format':'portico-rust-sessions-v1','folders':[],'sessions':[{'name':title,'folder':'','protocol':'telnet','host':'127.0.0.1','port':server.getsockname()[1],'username':''}]}),encoding='utf-8')
         with qa.Window(exe,home,env) as w:
             w.click('Язык: Русский');formats.preview(w,'Portico Rust JSON',file,title);formats.apply(w,title,1);quiet(server)
-            row=w.choose(lambda n:n.startswith('▣') and title in n);w.click(row['name']);w.click('▷ Connect');w.choose(lambda n:n=='Connect without encryption');quiet(server);w.click('Cancel');quiet(server)
+            w.select_profile(title);w.click('▷ Connect');w.choose(lambda n:n=='Connect without encryption');quiet(server);w.click('Cancel');quiet(server)
             w.click('▷ Connect');w.click('Connect without encryption');one=accept(server,stack);w.choose(lambda n:n=='Connected');one.sendall(b'login: Password: ');quiet(one,server);gate('manual_telnet_cancel_and_prompt_send_no_login')
             w.click('Two columns');w.choose(lambda n:n=='Telnet sends all data in clear text.');quiet(server);w.click('Cancel');quiet(server);w.click('Two columns');w.click('Apply layout');two=accept(server,stack);term.positions(w,2);w.click('Pane 2');w.choose(lambda n:n=='Connected');quiet(one,two,server);gate('second_plaintext_connection_needs_its_own_confirmation')
             term.send_line(w,2,'qa-interactive-only');exact(two,b'qa-interactive-only\r\n');quiet(one,two,server)

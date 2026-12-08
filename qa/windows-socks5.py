@@ -66,7 +66,7 @@ def run(a, r):
                 r['image'] = ui.owned_image_path(w, a.exe)
                 assert r['image']['sha256'] == r['exe_sha256']
                 w.click('Язык: Русский')
-                w.click(w.choose(lambda n: n.startswith('▣') and 'QA Loopback' in n)['name'])
+                w.select_profile('QA Loopback')
                 w.click('▷ Connect'); w.choose(lambda n: n == peer.fp); w.click('Trust')
                 w.choose(lambda n: re.fullmatch(r'Output: [1-9]\d* B · Input: \d+ B', n))
                 checks['pane_connected_before_proxy'] = True

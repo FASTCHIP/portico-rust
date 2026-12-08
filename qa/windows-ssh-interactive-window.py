@@ -313,9 +313,8 @@ def exercise(a, h, report, save):
                 db, pins, baseline = seed_profile(a.seed, home, env, peer.port)
                 with h.qa.Window(a.exe, home, env) as w:
                     report['phase'] = 'select'
-                    row = h.wait(lambda: next((r for r in w.command('list') if r['enabled'] and
-                                 r['name'].startswith('▣') and PROFILE in r['name']), None), 'missing profile row')
-                    require(w.click(row['name']), 'profile selection not delivered')  # one targeted click
+                    _, delivery = w.select_profile(PROFILE)
+                    require(delivery, 'profile selection not delivered')  # one targeted click
                     h.wait(lambda: matching(w, LOGIN, 'ControlType.Button', True), 'profile selection did not enable interactive login')
                     time.sleep(.25)
                     require(peer.status() == {'connections': 0, 'events': []}, 'selecting the profile made a connection')

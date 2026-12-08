@@ -9,7 +9,7 @@ def run(a,r):
     with tempfile.TemporaryDirectory(dir=a.work,prefix='jump-window-') as name:
         h=Path(name);env=sm.child_env(h);(h/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n');db=h/'profile/profiles-v1.json';pinpath=h/'profile/ssh-pins-v1.json'
         def start(w):
-            row=w.choose(lambda n:n.startswith('▣') and 'QA Target' in n);w.click(row['name']);w.click(w.choose(lambda n:n.startswith('▷') and 'Connect' in n)['name'])
+            w.select_profile('QA Target');w.click(w.choose(lambda n:n.startswith('▷') and 'Connect' in n)['name'])
         def see(w,s):return w.choose(lambda n:n==s)
         def img(w):
             image=ui.owned_image_path(w,a.exe);assert image['sha256']==r['exe_sha256'];r.setdefault('images',[]).append(image)

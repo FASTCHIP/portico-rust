@@ -31,7 +31,7 @@ def run(a,r):
         with sm.Peer(a.node,env,h,'--text-editor','--native-editor','--multi-editor') as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:
-                ui.owned_image_path(w,a.exe);w.click('Язык: Русский');w.click(w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n)['name']);w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust')
+                ui.owned_image_path(w,a.exe);w.click('Язык: Русский');w.select_profile('QA Loopback');w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust')
                 from contextlib import ExitStack
                 with ExitStack() as stack:
                     docs={}

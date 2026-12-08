@@ -5,6 +5,7 @@ const { createHash, randomInt } = require('node:crypto');
 const net = require('node:net');
 const path = require('node:path');
 const readline = require('node:readline');
+const { fixtureKeyPair } = require('../ssh-peer/ed25519.cjs');
 const { Server, Client, utils } = require(path.resolve(process.argv[2]));
 const { STATUS_CODE: S } = utils.sftp;
 const username = 'interactive-fixture';
@@ -23,7 +24,7 @@ const marker = 'QA-INTERACTIVE-SHELL-READY';
 const filename = 'qa-interactive-proof.txt';
 
 function start(scenario = 'legacy') {
-  const host = utils.generateKeyPairSync('ed25519');
+  const host = fixtureKeyPair();
   const fp = 'SHA256:' + createHash('sha256')
     .update(utils.parseKey(host.public).getPublicSSH()).digest('base64').replace(/=+$/, '');
   const events = [];

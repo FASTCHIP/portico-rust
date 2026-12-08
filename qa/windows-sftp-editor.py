@@ -12,7 +12,7 @@ def run(a,r):
         with sm.Peer(a.node,env,h,'--text-editor') as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:
-                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.click(w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n)['name']);w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n.startswith('edit.conf'))
+                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.select_profile('QA Loopback');w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n.startswith('edit.conf'))
                 def tell(s):peer.proc.stdin.write(s.encode()+b'\n');peer.proc.stdin.flush()
                 def open_doc(filename):w.click(w.choose(lambda n:n.startswith(filename+'  ·'))['name']);w.click('Edit text');w.choose(lambda n:n=='SFTP: /'+filename)
                 def save(path):w.set_field('Absolute local path',str(path));w.click('Save local copy')
@@ -29,7 +29,7 @@ def run(a,r):
                     w.choose(lambda n:n=='SFTP: /'+name)
                 double_open('edit.conf');checks['open_by_double_click']=True;w.choose(lambda n:n=='Check source');orig=h/'untouched.txt';save(orig);w.choose(lambda n:n=='Local copy saved: '+str(orig));assert orig.read_bytes()=='\ufeffимя=A\r\n'.encode();checks['open_and_copy_original_bom_crlf']=True
                 w.click('Check source');w.choose(lambda n:n=='Source unchanged at time of check.');w.set_field('File text','правка=1\nновая строка\n');time.sleep(.12);w.click('Close editor');w.choose(lambda n:n=='There are unsaved edits.');w.click('Keep editing');checks['dirty_close_requires_confirmation']=True
-                tell('edit-content');w.click('Check source');w.choose(lambda n:n.startswith('Conflict:'));w.capture(a.evidence/'conflict.png');checks['conflict_after_external_same_length_edit']=True
+                peer.mutate('edit-content');w.click('Check source');w.choose(lambda n:n.startswith('Conflict:'));w.capture(a.evidence/'conflict.png');checks['conflict_after_external_same_length_edit']=True
                 save(orig);w.choose(lambda n:n=='File already exists. Choose a new name.');assert orig.read_bytes()=='\ufeffимя=A\r\n'.encode();checks['existing_local_not_overwritten']=True
                 dest=h/'draft.txt';save(dest);w.choose(lambda n:n=='Local copy saved: '+str(dest));assert dest.read_bytes()=='\ufeffправка=1\r\nновая строка\r\n'.encode();checks['edited_copy_retains_bom_crlf_and_bytes']=True;w.click('Close editor')
                 open_doc('bad.txt');w.choose(lambda n:n=='File is not UTF-8 text.');w.click('Close editor');checks['binary_not_edited']=True

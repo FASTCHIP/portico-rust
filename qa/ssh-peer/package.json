@@ -1,0 +1,14 @@
+{
+  "name": "portico-loopback-test-peer",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Independent SSH/PTY peer for workspace tests; not part of Portico",
+  "scripts": {
+    "test": "node --test ed25519.test.cjs"
+  },
+  "dependencies": {
+    "node-pty": "1.1.0",
+    "ssh2": "1.17.0",
+    "sshpk": "1.18.0"
+  }
+}

@@ -6,7 +6,6 @@ import argparse,base64,contextlib,ctypes,hashlib,json,os,queue,subprocess,sys,te
 from datetime import datetime,timezone
 from pathlib import Path
 from ctypes import wintypes
-from PIL import ImageGrab
 
 HERE=Path(__file__).resolve().parent
 
@@ -81,6 +80,20 @@ class Window:
             nonlocal latest;latest=self.command('list');return next((r for r in latest if r['enabled'] and test(r['name'])),None)
         try:return until(search,seconds)
         except TimeoutError as e:raise RuntimeError('Expected control not found; test-window names: '+repr([r['name'] for r in latest if r['name']][:70])) from e
+    def find_profile_row(self, title):
+        # The current tree draws its icon separately. The older preview used a
+        # text glyph. Neither label includes the address shown on Home shortcuts.
+        labels = (title, '▣ ' + title)
+        roles = ('ControlType.Button', 'ControlType.ListItem', 'ControlType.CheckBox')
+        hits = [row for row in self.command('list') if row['enabled'] and
+                row['type'] in roles and row['name'] in labels]
+        if len(hits) > 1:
+            raise RuntimeError('ambiguous saved session row: ' + title)
+        return hits[0] if hits else None
+    def select_profile(self, title):
+        try: target = until(lambda: self.find_profile_row(title), 10)
+        except TimeoutError as e: raise RuntimeError('Missing saved session row: ' + title) from e
+        return target, self._click_row(target)
     def click(self,name):
         def candidates():
             return [r for r in self.command('list') if r['enabled'] and r['name']==name and r['type'] in ('ControlType.Button','ControlType.ListItem','ControlType.CheckBox','ControlType.MenuItem')]
@@ -88,14 +101,25 @@ class Window:
         except TimeoutError as e:raise RuntimeError('No matching interactive control: '+name) from e
         # Exact PID, name, role and captured bounds are verified again in the helper. Give
         # this delivered UIA action one render before a caller selects the next field.
-        target=min(rows,key=lambda r:(r['y'],r['x']));result=self.command('click',name,target);time.sleep(.065);return result
+        return self._click_row(min(rows,key=lambda r:(r['y'],r['x'])))
+    def _click_row(self,target):
+        result=self.command('click',target['name'],target);time.sleep(.065);return result
     def set_field(self,label,value):
         # Only nonsecret temporary paths / a synthetic account display name. No password input or focus stealing.
         rows=self.command('list');anchor=next(r for r in rows if r['enabled'] and r['name']==label)
         hits=[r for r in rows if r['enabled'] and r['type']=='ControlType.Edit' and (r['name']==label or (abs((r['y']+r['h']/2)-(anchor['y']+anchor['h']/2))<max(r['h'],anchor['h'])/2 and r['x']>=anchor['x']))]
         if len(hits)!=1:raise RuntimeError('No unambiguous enabled field labelled '+label+': '+str(len(hits)))
         target=dict(hits[0],qa_value=value);return self.command('set_text',target['name'],target)
+    def wait_field_value(self, label, expected):
+        # SetValue may queue an accessibility event. Wait for the next rendered
+        # value, not just the provider acknowledging the call. Ordinary edits only.
+        def matches():
+            hits = [r for r in self.command('list') if r['enabled'] and r['type']=='ControlType.Edit' and r['name']==label]
+            if len(hits)>1:raise RuntimeError('ambiguous text field: '+label)
+            return bool(hits) and self.command('text_equals', label, dict(hits[0], qa_value=expected)).get('matches') is True
+        return until(matches, 6)
     def capture(self,dest):
+        from PIL import ImageGrab
         if not self.owned():raise RuntimeError('stale capture')
         im=ImageGrab.grab(window=self.hw).convert('RGB');colors=im.resize((240,160)).getcolors(38400) or [];assert max(im.size)>=650 and len(colors)>8,'no rendered content';im.save(dest);return {'size_px':im.size,'palette_samples':len(colors),'file':dest.name,'sha256':sha(dest)}
     def close(self):
@@ -113,7 +137,12 @@ class Window:
 
 class Peer:
     def __init__(self,node,env,home,*fixture_args):
-        self.proc=subprocess.Popen([str(node),str(HERE.parent/'crates/portico-ssh/tests/fixture.cjs'),*fixture_args],env=env,cwd=home,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        # Only the test peer gets the locked Node modules, not Portico or its shell.
+        peer_env=dict(env)
+        for key, module in [('PORTICO_QA_SSH2','ssh2'),('PORTICO_QA_NODE_PTY','node-pty')]:
+            path=HERE/'ssh-peer/node_modules'/module
+            if path.is_dir():peer_env.setdefault(key,str(path))
+        self.proc=subprocess.Popen([str(node),str(HERE.parent/'crates/portico-ssh/tests/fixture.cjs'),*fixture_args],env=peer_env,cwd=home,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         self.q=queue.Queue();out=self.proc.stdout
         def lines():
             for line in out:self.q.put(line)
@@ -127,13 +156,21 @@ class Peer:
         try:self.port=int(self.line());self.fp=self.line();self.line() # synthetic private key; deliberately discarded and never recorded
         except BaseException:self.__exit__();raise
         return self
-    def status(self):self.proc.stdin.write(b'status\n');self.proc.stdin.flush();return json.loads(self.line())
+    def query(self, command):
+        self.proc.stdin.write(command.encode('ascii')+b'\n');self.proc.stdin.flush()
+        return self.line()
+    def mutate(self, command):
+        # A flush to stdin is not an acknowledgment of a change to the SFTP peer.
+        self.proc.stdin.write(command.encode('ascii')+b'\n')
+        if self.query('sync') != 'synced':raise RuntimeError('QA SSH control stream out of sync')
+    def status(self):return json.loads(self.query('status'))
     def __exit__(self,*_):
         if self.proc.poll() is None:
             with contextlib.suppress(OSError):self.proc.stdin.write(b'quit\n');self.proc.stdin.flush()
         try:self.proc.wait(3)
         except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait(3)
-        self.proc.stdin.close();self.proc.stdout.close()
+        with contextlib.suppress(OSError):self.proc.stdin.close()
+        self.proc.stdout.close()
 
 def exercise_interchange(win,home,db,peer,gate):
     # The source contains synthetic forbidden fields: neither UI, store nor export may retain them.
@@ -169,7 +206,7 @@ def verify(args,report):
                 w.click('About');w.choose(lambda n:n==label);w.choose(lambda n:'MIT' in n and 'fastchip' in n);w.click('Close');gate('package_version_matches_native_about',{'label':label,'revision':revision})
                 w.click('Accounts');w.choose(lambda n:n=='QA Book');gate('named_book_visible');w.click('Edit');w.set_field('Account display name *','QA Book Edited');w.click('Save');w.choose(lambda n:n=='QA Book Edited');until(lambda:json.loads(db.read_text('utf-8'))['accounts'][0]['meta']['name']=='QA Book Edited');gate('account_edited_from_window');w.click('Cancel');
                 exercise_interchange(w,home,db,peer,gate)
-                row=w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n);method=w.click(row['name']);s=peer.status();assert s['connections']==0,'single click connected';gate('single_click_select_only',{'action':method,'role':row['type'],'server_connections':s['connections']});
+                row,method=w.select_profile('QA Loopback');s=peer.status();assert s['connections']==0,'single click connected';gate('single_click_select_only',{'action':method,'role':row['type'],'server_connections':s['connections']});
                 connect=w.choose(lambda n:'Connect' in n and n.startswith('▷'));w.click(connect['name']);w.choose(lambda n:n==peer.fp);s=peer.status();assert not s['auth'],'auth before trust';gate('visible_pin_before_login');w.click('Trust');
                 def connected():
                     s=peer.status();return s if len(s['auth'])==1 and {'shell','sftp'}<={v['kind'] for v in s['events']} else None

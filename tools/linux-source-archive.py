@@ -8,8 +8,17 @@ def files():
     root=ROOT; selected={root/k for k in ('Cargo.toml','Cargo.lock','LICENSE','PREVIEW_BUILD','packaging/linux/portico.desktop')}
     for member in tomllib.loads((root/'Cargo.toml').read_text())['workspace']['members']:
         crate=root/member;selected.add(crate/'Cargo.toml');selected.update((crate/'src').rglob('*.rs'))
-    selected.update((root/'crates/portico-desktop/assets/fonts').glob('*'))
-    selected.add(root/'.cargo-vendor/eframe-0.35.0/data/icon.png')
+    # The desktop compiles both PNGs with include_bytes! on *every* target.
+    # Keep the optional Windows resource inputs together with their build script.
+    selected.update(root/path for path in (
+        'crates/portico-app/build.rs', 'crates/portico-app/portico.rc',
+        'crates/portico-desktop/assets/portico.ico', 'crates/portico-desktop/assets/portico.png',
+        'crates/portico-desktop/assets/session-icons.png',
+        'crates/portico-desktop/assets/fonts/Cantarell-VF.otf',
+        'crates/portico-desktop/assets/fonts/LICENSE-OFL-1.1.txt',
+        'crates/portico-desktop/assets/fonts/SOURCE.md',
+        '.cargo-vendor/eframe-0.35.0/data/icon.png', '.cargo-vendor/eframe-0.35.0/PORTICO-PATCH.md',
+    ))
     for name in ('eframe-0.35.0','pkcs1-0.8.0','rsa-0.10.0','russh-0.65.4','ssh-key-0.7.0-rc.12'):
         crate=root/'.cargo-vendor'/name
         assert (crate/'src/lib.rs').is_file()

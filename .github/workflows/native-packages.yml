@@ -1,0 +1,125 @@
+name: Native packages
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  RUST_TEST_THREADS: '2'
+
+jobs:
+  windows:
+    name: Windows x64 EXE
+    runs-on: windows-2025
+    timeout-minutes: 70
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare compiler, SDK and locked dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy,rust-docs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/rc.exe" | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$rc) { throw 'Windows SDK resource compiler not found' }
+          "RC=$($rc.FullName)" >> $env:GITHUB_ENV
+          python tools/prepare-rdp-deps.py --download
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/prepare-rdp-deps.py --check
+      - name: Install independent loopback test peer
+        shell: pwsh
+        run: |
+          npm ci --prefix qa/ssh-peer --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm test --prefix qa/ssh-peer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "PORTICO_QA_NODE=$((Get-Command node.exe).Source)" >> $env:GITHUB_ENV
+          "PORTICO_QA_SSH2=$((Resolve-Path qa/ssh-peer/node_modules/ssh2).Path)" >> $env:GITHUB_ENV
+          "PORTICO_QA_NODE_PTY=$((Resolve-Path qa/ssh-peer/node_modules/node-pty).Path)" >> $env:GITHUB_ENV
+      - name: Format and check all workspace targets
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Keep the compiler homes stable; give test children a disposable user profile.
+          $env:RUSTUP_HOME = (rustup show home).Trim()
+          if (!$env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE '.cargo' }
+          $profileDir = Join-Path $env:RUNNER_TEMP 'portico-test-home'
+          $env:HOME = $env:USERPROFILE = $profileDir
+          $env:APPDATA = Join-Path $profileDir 'AppData/Roaming'
+          $env:LOCALAPPDATA = Join-Path $profileDir 'AppData/Local'
+          $env:TMPDIR = $env:TMP = $env:TEMP = Join-Path $profileDir 'tmp'
+          New-Item -ItemType Directory -Force $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP | Out-Null
+          cargo test --locked --workspace
+      - name: Source and packaging tests
+        run: python -m unittest discover -s qa/tests
+      - name: Build native GUI with static CRT
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p portico-app --bin portico
+      - name: Verify executable, collect notices and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/portico.exe dist/portico.exe
+          python tools/ci-smoke.py dist/portico.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/ci-notices.py x86_64-pc-windows-msvc dist/notices
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $docs = Join-Path (rustc --print sysroot) 'share/doc/rust'
+          New-Item -ItemType Directory dist/notices/rust-stdlib | Out-Null
+          Copy-Item "$docs/COPYRIGHT-library.html", "$docs/licenses/*.txt" dist/notices/rust-stdlib/
+          ((Get-FileHash dist/portico.exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  portico.exe') | Set-Content -Encoding ascii dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portico-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  rpm:
+    name: Fedora 44 x86_64 RPM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      FEDORA: registry.fedoraproject.org/fedora@sha256:fda4ca1ebd3e2a3eee136d17aa711198bb38c33283c23cdba0c5ec55a39a38c1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build from source using the spec
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/rpms"
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/rpms:/out" "$FEDORA" bash /src/packaging/linux/ci-build.sh
+      - name: Install and verify in a fresh Fedora container
+        shell: bash
+        run: bash packaging/linux/ci-test-installed.sh "$FEDORA" "$RUNNER_TEMP/rpms"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portico-fedora44-x86_64
+          path: ${{ runner.temp }}/rpms/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

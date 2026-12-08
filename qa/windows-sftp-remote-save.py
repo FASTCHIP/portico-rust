@@ -23,11 +23,11 @@ def run(a,r):
         with sm.Peer(a.node,env,h,'--text-editor') as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:
-                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.click(w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n)['name']);w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n.startswith('edit.conf'))
-                def tell(s):peer.proc.stdin.write(s.encode()+b'\n');peer.proc.stdin.flush()
+                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.select_profile('QA Loopback');w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n.startswith('edit.conf'))
+                tell=peer.mutate
                 def open_doc(filename):w.click(w.choose(lambda n:n.startswith(filename+'  ·'))['name']);w.click('Edit text');w.choose(lambda n:n=='SFTP: /'+filename)
                 def save(path):w.set_field('Absolute local path',str(path));w.click('Save local copy')
-                def query(cmd):tell(cmd);return peer.line()
+                query=peer.query
                 def counts():return list(map(int,query('save-stats').split()))
                 def on_server():return bytes.fromhex(query('edit-hex'))
                 def encoded(s):return ('\ufeff'+s.replace('\n','\r\n')).encode()

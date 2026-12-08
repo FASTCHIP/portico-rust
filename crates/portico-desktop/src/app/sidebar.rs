@@ -63,12 +63,16 @@ impl PorticoApp {
         let heading = ui.strong(t("Сессии пользователя", "User sessions")).rect;
         let (paths, roots) = folder_paths(&self.ws.snapshot.folders, &self.ws.snapshot.profiles);
         ui.horizontal(|ui| {
-            ui.add(
+            let mut filter = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .id_salt("session-filter")
                     .hint_text(t("Фильтр сессий…", "Filter sessions…"))
                     .desired_width((ui.available_width() - 62.0).max(35.0)),
             );
+            ui.ctx().accesskit_node_builder(filter.id, |node| {
+                node.set_label(t("Фильтр сессий", "Filter sessions"));
+            });
+            crate::forms::plain_text_value(ui, &mut filter, &mut self.query);
             if square(ui, "+", t("Раскрыть все", "Expand all"), true).clicked() {
                 self.folded.clear();
             }
@@ -102,6 +106,22 @@ impl PorticoApp {
                 root_profiles.push(profile.clone());
             }
         }
+        let mut visible = HashSet::new();
+        if !query.is_empty() {
+            for (path, matches) in &list {
+                if matches.is_empty() && !path.to_lowercase().contains(&query) {
+                    continue;
+                }
+                // Mark the matching folder and its ancestors once, including empty folders.
+                let mut ancestor = path.as_str();
+                while visible.insert(ancestor) {
+                    let Some((parent, _)) = ancestor.rsplit_once('/') else {
+                        break;
+                    };
+                    ancestor = parent;
+                }
+            }
+        }
         let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for key in list.keys() {
             if let Some((parent, _)) = key.rsplit_once('/') {
@@ -118,6 +138,7 @@ impl PorticoApp {
                 let rows = TreeRows {
                     query: &query,
                     profiles: &list,
+                    visible: &visible,
                     children: &children,
                     lang,
                 };
@@ -137,7 +158,6 @@ impl PorticoApp {
                 self.tree_keys(ui, &nav);
             });
         self.tree_drag(ui, lang, p, &nav, heading, scroll);
-        self.tree_keys(ui, &nav);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -323,10 +343,10 @@ impl PorticoApp {
     /// like a click does and never connects; Right/Left expand or collapse a
     /// folder, and Left on an already collapsed row steps to its parent folder.
     fn tree_keys(&mut self, ui: &mut Ui, nav: &TreeNav) {
-        let Some(index) = nav
-            .iter()
-            .position(|(id, ..)| ui.memory(|m| m.has_focus(*id)))
-        else {
+        let Some(focused) = ui.memory(|m| m.focused()) else {
+            return;
+        };
+        let Some(index) = nav.iter().position(|(id, ..)| *id == focused) else {
             return;
         };
         if !ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) {
@@ -351,7 +371,7 @@ impl PorticoApp {
                 keep(ui, row_id);
                 return;
             }
-            if press(ui, Key::ArrowLeft) && !self.folded.contains(path) {
+            if !self.folded.contains(path) && press(ui, Key::ArrowLeft) {
                 self.folded.insert(path.clone());
                 keep(ui, row_id);
                 return;
@@ -398,17 +418,11 @@ impl PorticoApp {
         let TreeRows {
             query,
             profiles,
+            visible,
             children,
             lang,
         } = *rows;
-        if !query.is_empty()
-            && !path.to_lowercase().contains(query)
-            && !profiles.iter().any(|(group, rows)| {
-                !rows.is_empty()
-                    && (group == path
-                        || group.strip_prefix(path).is_some_and(|s| s.starts_with('/')))
-            })
-        {
+        if !query.is_empty() && !visible.contains(path) {
             return;
         }
         let expanded = !query.is_empty() || !self.folded.contains(path);
@@ -672,10 +686,14 @@ impl PorticoApp {
             {
                 request = Some(remote_parent(&remote.path));
             }
-            let address = ui.add(
+            let mut address = ui.add(
                 egui::TextEdit::singleline(&mut remote.address)
                     .desired_width((ui.available_width() - 29.0).max(20.0)),
             );
+            ui.ctx().accesskit_node_builder(address.id, |node| {
+                node.set_label(t("Путь к папке SFTP", "SFTP directory path"));
+            });
+            crate::forms::plain_text_value(ui, &mut address, &mut remote.address);
             let refresh = square(
                 ui,
                 "↻",
@@ -843,9 +861,8 @@ fn file_keys(
     tree: &mut crate::state::Sftp,
     nav: &[(egui::Id, Rect, FileRow)],
 ) -> Option<FileAction> {
-    let index = nav
-        .iter()
-        .position(|(id, ..)| ui.memory(|m| m.has_focus(*id)))?;
+    let focused = ui.memory(|m| m.focused())?;
+    let index = nav.iter().position(|(id, ..)| *id == focused)?;
     if !ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) {
         return None;
     }
@@ -865,7 +882,7 @@ fn file_keys(
             return (!tree.branches.contains_key(&child))
                 .then(|| FileAction::Toggle(parent.clone(), name.clone()));
         }
-        if press(ui, Key::ArrowLeft) && tree.branches.contains_key(&child) {
+        if tree.branches.contains_key(&child) && press(ui, Key::ArrowLeft) {
             keep(ui, row_id);
             return Some(FileAction::Toggle(parent.clone(), name.clone()));
         }
@@ -1063,6 +1080,7 @@ fn file_rows(
 struct TreeRows<'a> {
     query: &'a str,
     profiles: &'a BTreeMap<String, Vec<ProfileMeta>>,
+    visible: &'a HashSet<&'a str>,
     children: &'a BTreeMap<String, Vec<String>>,
     lang: Language,
 }

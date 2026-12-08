@@ -946,6 +946,42 @@ fn ssh_automatically_lists_once_and_failed_list_can_be_retried() {
 }
 
 #[test]
+fn local_shortcut_uses_keydown_modifiers_once() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    let chord = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+    let key = |pressed, modifiers| egui::Event::Key {
+        key: Key::T,
+        physical_key: Some(Key::T),
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    // The modifier release may already have arrived by the time the frame is rendered.
+    // frame() leaves RawInput.modifiers empty; the key event still knows its chord.
+    frame(
+        &mut app,
+        &ctx,
+        0.1,
+        vec![key(true, chord), key(false, egui::Modifiers::NONE)],
+    );
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenLocal { .. })));
+    frame(&mut app, &ctx, 0.2, vec![key(true, chord)]);
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenLocal { .. })));
+    frame(&mut app, &ctx, 0.3, vec![key(true, chord)]); // held, not a third press
+    assert!(commands.try_recv().is_err());
+    frame(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![key(false, chord), key(true, chord | egui::Modifiers::ALT)],
+    );
+    assert!(commands.try_recv().is_err());
+    assert_eq!(app.ws.tabs.len(), 2);
+}
+
+#[test]
 fn ssh_key_option_only_during_password_event_and_is_bound_to_its_pane() {
     let (mut app, events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -2375,6 +2411,65 @@ fn plain_key(key: Key) -> Vec<egui::Event> {
         pressed: true,
         repeat: false,
     }]
+}
+
+#[test]
+fn filter_shows_matching_empty_folders_and_only_their_ancestors() {
+    let (mut app, _events, _commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.ws.snapshot.folders = vec!["Office/Архив".into(), "Off/Other".into()];
+    app.query = "АРХИВ".into();
+    let out = frame(&mut app, &ctx, 0.1, vec![]);
+    let labels = inspect(&out).0;
+    for (name, visible) in [
+        ("▱ Office", true),
+        ("▱ Архив", true),
+        ("▱ Off", false),
+        ("▱ Ops", false),
+    ] {
+        assert_eq!(labels.iter().any(|(s, _)| s == name), visible, "{name}");
+    }
+}
+
+#[test]
+fn left_on_an_already_collapsed_folder_selects_its_parent() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    let first = frame(&mut app, &ctx, 0.0, vec![]);
+    click_at(&mut app, &ctx, 0.1, label(&first, "▱ Unix"));
+    frame(&mut app, &ctx, 0.2, plain_key(Key::ArrowLeft));
+    assert!(app.folded.contains("Ops/Unix"));
+    frame(&mut app, &ctx, 0.3, plain_key(Key::ArrowLeft));
+    assert_eq!(app.folder, "Ops");
+    assert!(
+        !commands
+            .try_iter()
+            .any(|c| matches!(c, Command::ConnectChecked { .. }))
+    );
+}
+
+/// Opt-in timing of real headless egui frames, not a timing-sensitive CI assertion.
+#[test]
+#[ignore = "manual release benchmark: filter 2000 folders with no matching profile"]
+fn bench_sparse_folder_filter() {
+    let (mut app, _events, _commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.ws.snapshot.folders = (0..2000).map(|i| format!("group-{i:04}")).collect();
+    app.query = "no-match".into();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let mut samples = Vec::new();
+    for i in 1..=15 {
+        let t = std::time::Instant::now();
+        std::hint::black_box(frame(&mut app, &ctx, f64::from(i), vec![]));
+        samples.push(t.elapsed().as_micros());
+    }
+    samples.sort_unstable();
+    println!(
+        "sparse_filter_2000 median_us={} samples={samples:?}",
+        samples[7]
+    );
 }
 
 #[test]

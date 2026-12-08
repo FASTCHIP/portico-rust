@@ -385,18 +385,31 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
     let mut sent = false;
     let mut passed = false;
     let mut connected = false;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !passed {
-        assert!(Instant::now() < deadline);
-        match app.event() {
+    let mut received = 0;
+    let mut answered = 0;
+    let marker = format!("PorticoAppProof{}", 21 * 11);
+    // Keep serving terminal queries until the child actually exits (including
+    // after a resize). A cold PowerShell on a hosted runner can be slow to start.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let event = app.rx.as_ref().unwrap().recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|e| panic!("local terminal: {e}; connected={connected} sent={sent} marker={passed} received={received} answered={answered}"));
+        assert!(
+            Instant::now() < deadline,
+            "local shell did not exit in time"
+        );
+        match event {
             Event::Bytes { pane: 1, bytes } => {
+                received += bytes.len();
                 parser.process(&bytes);
                 let reply = parser.callbacks_mut().take();
                 if !reply.is_empty() {
+                    answered += reply.len();
                     app.send(Command::Input { pane, bytes: reply });
                 }
                 let drawn = parser.screen().contents();
                 if !sent && drawn.contains('>') {
+                    parser.set_size(31.try_into().unwrap(), 102.try_into().unwrap());
                     app.send(Command::Resize {
                         pane,
                         cols: 102,
@@ -408,8 +421,12 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
                     });
                     sent = true;
                 }
-                if sent && drawn.contains(&format!("PorticoAppProof{}", 21 * 11)) {
+                if sent && !passed && drawn.contains(&marker) {
                     passed = true;
+                    app.send(Command::Input {
+                        pane,
+                        bytes: b"exit 9\r".to_vec(),
+                    });
                 }
             }
             Event::State {
@@ -417,31 +434,24 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
                 ..
             } => connected = true,
             Event::State {
+                pane: 1,
+                stage: Stage::Closed,
+                message,
+            } => {
+                assert!(
+                    connected && sent && passed,
+                    "shell closed before the computed marker"
+                );
+                assert!(message.contains('9'));
+                break;
+            }
+            Event::State {
                 stage: Stage::Failed,
                 ..
             } => panic!("local failed"),
             _ => (),
         }
     }
-    assert!(connected && sent);
-    app.send(Command::Input {
-        pane,
-        bytes: b"exit 9\r".to_vec(),
-    });
-    let Event::State { stage, message, .. } = app.until(|e| {
-        matches!(
-            e,
-            Event::State {
-                pane: 1,
-                stage: Stage::Closed | Stage::Failed,
-                ..
-            }
-        )
-    }) else {
-        unreachable!()
-    };
-    assert_eq!(stage, Stage::Closed);
-    assert!(message.contains('9'));
 }
 #[test]
 fn confirmed_network_destination_cannot_follow_a_queued_profile_edit() {

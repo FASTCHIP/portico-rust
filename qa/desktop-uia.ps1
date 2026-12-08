@@ -37,7 +37,7 @@ if($req.action -eq 'list') {
  $out=@(foreach($e in $all){$c=$e.Current;if($c.ProcessId -ne $TargetPid){continue};$r=$c.BoundingRectangle;if($r.IsEmpty){continue};[ordered]@{name=$c.Name;type=$c.ControlType.ProgrammaticName;enabled=$c.IsEnabled;focused=$c.HasKeyboardFocus;x=$r.X;y=$r.Y;w=$r.Width;h=$r.Height}})
  [Console]::WriteLine((ConvertTo-Json -InputObject $out -Depth 4 -Compress));return
 }
-if($req.action -notin @('click','set_text','focus_masked_field','focus_file_editor')){throw 'Unsupported QA operation'}
+if($req.action -notin @('click','set_text','text_equals','focus_masked_field','focus_file_editor')){throw 'Unsupported QA operation'}
 $hits=@(foreach($e in $all){$c=$e.Current;if($c.ProcessId -eq $TargetPid -and $c.Name -ceq $req.name -and $c.ControlType.ProgrammaticName -eq $req.target.type -and $c.IsEnabled -and -not $c.BoundingRectangle.IsEmpty -and [Math]::Abs($c.BoundingRectangle.X-$req.target.x) -lt 2 -and [Math]::Abs($c.BoundingRectangle.Y-$req.target.y) -lt 2){$e}})
 if($hits.Length -ne 1){throw ('Expected exactly one enabled control: '+[string]$req.name+'; count='+$hits.Length)}
 if($req.action -eq 'focus_file_editor') {
@@ -48,10 +48,15 @@ if($req.action -eq 'focus_masked_field') {
     if($hits[0].Current.ControlType -ne [Windows.Automation.ControlType]::Edit -or -not $hits[0].Current.IsPassword -or $req.name -cne 'Manual password entry') { throw 'Target must be the owned QA masked edit' }
     $hits[0].SetFocus();[Console]::WriteLine('{"requested":true}');return
 }
-if($req.action -eq 'set_text') {
+if($req.action -in @('set_text','text_equals')) {
     if($hits[0].Current.ControlType -ne [Windows.Automation.ControlType]::Edit -or $hits[0].Current.IsPassword){throw 'Only ordinary text fields in the test window may be set'}
     $provider=$null
     if($hits[0].TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$provider) -and -not ([Windows.Automation.ValuePattern]$provider).Current.IsReadOnly){
+        if($req.action -eq 'text_equals') {
+            # Compare only the expected synthetic value; never return field contents.
+            $matchesExpected=([Windows.Automation.ValuePattern]$provider).Current.Value -ceq [string]$req.target.qa_value
+            [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{matches=[bool]$matchesExpected}));return
+        }
         ([Windows.Automation.ValuePattern]$provider).SetValue([string]$req.target.qa_value)
         [Console]::WriteLine('{"edited":true}');return
     }

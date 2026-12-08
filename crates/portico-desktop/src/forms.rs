@@ -800,6 +800,14 @@ pub(crate) fn field(ui: &mut egui::Ui, label: &str, value: &mut String) -> egui:
             StrokeKind::Inside,
         );
     }
+    plain_text_value(ui, &mut r, value);
+    ui.end_row();
+    r
+}
+
+/// Accept accessibility edits for visible, ordinary single-line text only.
+/// Password inputs use `Secret`; setting text must never submit the field.
+pub(crate) fn plain_text_value(ui: &egui::Ui, r: &mut egui::Response, value: &mut String) {
     if r.enabled() && ui.is_visible() && ui.clip_rect().intersects(r.rect) {
         use egui::accesskit::{Action, ActionData};
         let mut changed = false;
@@ -829,8 +837,6 @@ pub(crate) fn field(ui: &mut egui::Ui, label: &str, value: &mut String) -> egui:
             ui.ctx().request_repaint();
         }
     }
-    ui.end_row();
-    r
 }
 fn theme_name(theme: Theme, lang: Language) -> &'static str {
     match theme {

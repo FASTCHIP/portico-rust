@@ -115,6 +115,13 @@ impl Fixture {
         self.command(b"status\n");
         self.line()
     }
+    // A stdin write and an SFTP request go through different transports. Wait for
+    // the peer to apply the mutation instead of assuming their arrival order.
+    fn mutate(&mut self, command: &[u8]) {
+        self.command(command);
+        self.command(b"sync\n");
+        assert_eq!(self.line(), "synced");
+    }
     fn command(&mut self, command: &[u8]) {
         self.child
             .stdin
@@ -291,7 +298,7 @@ async fn independent_loopback() {
             result = tokio::time::timeout(Duration::from_secs(5), wait_until_pending) => result.unwrap(),
         }
     }
-    server.command(b"release\n");
+    server.mutate(b"release\n");
     assert!(sftp.read_dir("/cancel").await.unwrap().entries.is_empty());
     assert!(matches!(
         sftp.upload(&source, "/nested", "seed.bin").await,
@@ -482,7 +489,7 @@ async fn delete_refuses_a_changed_or_mistyped_entry_and_removes_only_one() {
     assert_eq!(requests(&mut server), 0);
 
     // A change after the first check (here: a new mtime) cancels the deletion.
-    server.command(b"delete-mutate 1\n");
+    server.mutate(b"delete-mutate 1\n");
     assert!(matches!(
         sftp.remove("/trash", "file.txt", false).await,
         Err(Error::EntryChanged)

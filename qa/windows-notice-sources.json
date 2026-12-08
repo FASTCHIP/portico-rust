@@ -1,5 +1,10 @@
 {
   "AccessKit/accesskit": {
+    "f40dfc01a0c0e76de535969f82fb35e19513737d": {
+      "LICENSE-APACHE": {"git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"},
+      "LICENSE-MIT": {"git_blob": "31aa79387f27e730e33d871925e152e35e428031"},
+      "LICENSE.chromium": {"git_blob": "a32e00ce6be3620adca152e53734f7de8fda38cf"}
+    },
     "1bbcf100942bac96c2c3a4a91cb67b0b20201a24": {
       "LICENSE-APACHE": {
         "git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
