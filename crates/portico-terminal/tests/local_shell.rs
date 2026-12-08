@@ -29,17 +29,30 @@ fn interactive_shell_outputs_computed_value_and_resizes() {
 fn default_powershell_draws_its_prompt_and_executes_interactive_input() {
     exercise_shell(
         LocalShell::PlatformDefault,
-        b"Write-Output ('PORTICO_PTY_RESULT_' + (12*17))\r",
+        b"Write-Output ('PORTICO_PTY_RESULT_' + (12*17))\x0d",
     );
 }
+
+fn has_result_line(rendered: &str, marker: &str) -> bool {
+    rendered.lines().any(|line| line.trim_end() == marker)
+}
+
+#[test]
+fn result_is_a_rendered_line_not_command_echo_or_contiguous_pty_bytes() {
+    let mut screen = vt100::Parser::default();
+    let marker = "PORTICO_PTY_RESULT_204";
+    screen.process(b"PS> echo PORTICO_PTY_RESULT_204\x0d\n");
+    assert!(!has_result_line(&screen.screen().contents(), marker));
+    // A redraw can split the result with cursor movements or style changes.
+    screen.process(b"PORTICO_PTY_RESULT_205\x1b[D");
+    screen.process(b"\x1b[32m4\x1b[0m\x0d\n");
+    assert!(has_result_line(&screen.screen().contents(), marker));
+}
+
 fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     let scratch = tempfile::tempdir().unwrap();
-    let mut pty = LocalPty::open(
-        shell,
-        TerminalSize::new(80, 24).unwrap(),
-        Some(scratch.path()),
-    )
-    .unwrap();
+    let initial = TerminalSize::new(80, 24).unwrap();
+    let mut pty = LocalPty::open(shell, initial, Some(scratch.path())).unwrap();
     let mut reader = pty.take_output().unwrap();
     assert!(pty.take_output().is_err());
     let (tx, rx) = mpsc::channel();
@@ -57,65 +70,76 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
         }
     });
     let new_size = TerminalSize::new(104, 35).unwrap();
-    pty.resize(new_size).unwrap();
-    assert_eq!(pty.size().unwrap(), new_size);
     let mut screen = vt100::Parser::new_with_callbacks(
-        new_size.rows().try_into().unwrap(),
-        new_size.cols().try_into().unwrap(),
+        initial.rows().try_into().unwrap(),
+        initial.cols().try_into().unwrap(),
         0,
         portico_model::terminal_replies::TerminalReplies::default(),
     );
-    #[cfg(windows)]
-    {
-        let until = Instant::now() + Duration::from_secs(8);
-        while !screen.screen().contents().contains('>') {
-            let chunk = rx
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .expect("initial local shell prompt");
-            screen.process(&chunk);
-            let answers = screen.callbacks_mut().take();
-            if !answers.is_empty() {
-                pty.write_input(&answers).unwrap();
-            }
-        }
-    }
-    pty.write_input(commands).unwrap();
     let marker = format!("PORTICO_PTY_RESULT_{}", 12 * 17);
     assert!(!String::from_utf8_lossy(commands).contains(&marker));
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut transcript = Vec::new();
-    while !transcript
-        .windows(marker.len())
-        .any(|x| x == marker.as_bytes())
-    {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            !remain.is_zero(),
-            "owned local PTY did not produce the computed marker"
-        );
-        let chunk = rx
-            .recv_timeout(remain)
-            .expect("owned local shell stopped before marker");
-        screen.process(&chunk);
-        let answers = screen.callbacks_mut().take();
-        if !answers.is_empty() {
-            pty.write_input(&answers).unwrap();
-        }
-        transcript.extend(chunk);
-        assert!(transcript.len() < 256 * 1024);
-    }
-    #[cfg(windows)]
-    pty.write_input(b"exit 7\r").unwrap();
-    #[cfg(not(windows))]
-    pty.write_input(b"exit 7\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // One bounded conversation. Keep answering terminal queries after resize
+    // and during shutdown, just as a real terminal does on a cold CI runner.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let (mut sent, mut seen, mut exiting) = (false, false, false);
+    let (mut received, mut answered) = (0, 0);
     loop {
-        if let Some(code) = pty.try_exit().unwrap() {
+        let drawn = screen.screen().contents();
+        let ready = !cfg!(windows) || drawn.trim_end().ends_with('>');
+        if !sent && ready {
+            pty.resize(new_size).unwrap();
+            assert_eq!(pty.size().unwrap(), new_size);
+            screen.set_size(
+                new_size.rows().try_into().unwrap(),
+                new_size.cols().try_into().unwrap(),
+            );
+            pty.write_input(commands).unwrap();
+            sent = true;
+        }
+        seen |= sent && has_result_line(&drawn, &marker);
+        if seen && !exiting && ready {
+            pty.write_input(if cfg!(windows) {
+                b"exit 7\x0d"
+            } else {
+                b"exit 7\n"
+            })
+            .unwrap();
+            exiting = true;
+        }
+        if exiting && let Some(code) = pty.try_exit().unwrap() {
             assert_eq!(code, 7);
             break;
         }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(20));
+        let remain = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remain.is_zero(),
+            "{shell:?} timed out: sent={sent} marker={seen} exit_sent={exiting} bytes={received} reply_bytes={answered}"
+        );
+        let wait = if exiting {
+            remain.min(Duration::from_millis(50))
+        } else {
+            remain
+        };
+        match rx.recv_timeout(wait) {
+            Ok(chunk) => {
+                received += chunk.len();
+                assert!(received < 256 * 1024);
+                screen.process(&chunk);
+                let reply = screen.callbacks_mut().take();
+                if !reply.is_empty() {
+                    answered += reply.len();
+                    pty.write_input(&reply).unwrap();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                assert!(
+                    exiting,
+                    "{shell:?} closed before the computed result and exit command"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
     pty.close().unwrap();
     pty.close().unwrap();
