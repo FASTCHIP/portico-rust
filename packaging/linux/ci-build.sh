@@ -13,6 +13,7 @@ git -c safe.directory=/src -C /src archive HEAD | tar -xf -
 python3 tools/prepare-rdp-deps.py --download
 python3 tools/prepare-rdp-deps.py --check
 python3 -m unittest discover -s qa/tests -p test_linux_inputs.py
+python3 -m unittest discover -s qa/tests -p test_notice_cache.py
 python3 tools/linux-source-archive.py "$work/rpm/SOURCES/portico-src.tar.gz"
 cargo vendor --locked --versioned-dirs "$work/inputs/vendor" >/dev/null
 python3 tools/ci-notices.py x86_64-unknown-linux-gnu "$work/inputs/notices"

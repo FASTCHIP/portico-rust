@@ -7,6 +7,7 @@ from pathlib import Path,PurePosixPath
 from urllib.parse import urlparse
 from urllib.request import build_opener,ProxyHandler,Request
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 ROOT=Path(__file__).resolve().parents[1]
 NAME=re.compile(r'^(licen[cs]es?|notices?|copying|unlicense|copyright|ofl|ufl)(?:$|[-._])',re.I)
 sha=lambda b:hashlib.sha256(b).hexdigest()
@@ -59,22 +60,48 @@ def bundled_font_notices(members):
         members['notices/Cantarell/'+name]=(root/name).read_bytes()
     return {'name':'Cantarell','version':'0.311','license':'OFL-1.1','copyright':'Copyright 2019 The Cantarell Project Authors','font_sha256':expected,'notice':'notices/Cantarell/LICENSE-OFL-1.1.txt','source':'notices/Cantarell/SOURCE.md'}
 
+def cached_notice(cache_dir, blob, fetch):
+    """Publish verified bytes without replacing a file another reader may have open."""
+    if not re.fullmatch(r'[a-f0-9]{40}', blob):
+        raise ValueError('invalid notice blob ID')
+    target = cache_dir / (blob + '.txt')
+
+    def checked(data):
+        if not data or hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest() != blob:
+            raise ValueError(f'notice does not match pinned Git blob {blob}')
+        return data
+
+    try:
+        return checked(target.read_bytes())
+    except FileNotFoundError:
+        pass
+    data = checked(fetch())
+    with tempfile.TemporaryDirectory(dir=cache_dir) as work:
+        stage = Path(work) / 'notice'
+        stage.write_bytes(data)
+        try:
+            if os.name == 'nt':
+                stage.rename(target)  # Windows rename never overwrites an existing target.
+            else:
+                os.link(stage, target)  # Atomic no-replace on the same filesystem.
+        except FileExistsError:
+            return checked(target.read_bytes())
+    return data
+
 def original_notices(args,rows,locks,members):
     pins=json.loads((ROOT/'qa/windows-notice-sources.json').read_text('utf-8')); cache_dir=args.cache;cache_dir.mkdir(parents=True,exist_ok=True)
+    # Different upstream URLs can point to the same Git blob. Serialize the fetch
+    # by its content ID while letting unrelated notices download in parallel.
+    guards = {item['git_blob']: Lock() for revs in pins.values() for files in revs.values() for item in files.values()}
     @functools.lru_cache(maxsize=256)
     def upstream(repo,revision,name,blob):
         assert re.fullmatch(r'[\w.-]+/[\w.-]+',repo) and re.fullmatch(r'[a-f0-9]{40}',revision) and re.fullmatch(r'[a-f0-9]{40}',blob) and '/' not in name
-        src='https://raw.githubusercontent.com/'+repo+'/'+revision+'/'+name;disk=cache_dir/(blob+'.txt')
-        if disk.exists():b=disk.read_bytes()
-        else:
+        src='https://raw.githubusercontent.com/'+repo+'/'+revision+'/'+name
+        def fetch():
             net=build_opener(ProxyHandler({}));with_timeout=net.open(Request(src,headers={'User-Agent':'Portico pinned source notices'}),timeout=14)
-            with with_timeout:b=with_timeout.read(1024*1024)
-        assert b and hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==blob,(repo,revision,name)
-        # Avoid concurrent cache truncation for shared blobs.
-        if not disk.exists():
-            with tempfile.NamedTemporaryFile(dir=cache_dir,delete=False) as t:t.write(b);tmp=t.name
-            os.replace(tmp,disk)
-        return src,b
+            with with_timeout:return with_timeout.read(1024*1024)
+        with guards[blob]:
+            return src, cached_notice(cache_dir, blob, fetch)
     def one(spec):
         name,ver=spec;prefix=f'{name}-{ver}';candidates=sorted((args.cargo_home/'registry/cache').glob('*/'+prefix+'.crate'))
         fallback=ROOT/'.cargo-vendor/archives'/(prefix+'.crate')
