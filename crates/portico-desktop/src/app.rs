@@ -950,6 +950,8 @@ mod contrast_tests;
 #[cfg(test)]
 mod icon_tests;
 #[cfg(test)]
+mod plain_fields_tests;
+#[cfg(test)]
 mod rdp_tests;
 #[cfg(test)]
 mod splitter_tests;

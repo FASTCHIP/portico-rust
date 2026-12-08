@@ -24,7 +24,7 @@ def exercise(a,gate):
         with qa.Peer(a.node,env,home) as peer:
             subprocess.run([a.seed,str(home),str(peer.port)],cwd=home,env=env,check=True,capture_output=True,timeout=10)
             with qa.Window(a.exe,home,env) as w:
-                w.click('Язык: Русский');row=w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n);w.click(row['name']);assert peer.status()['connections']==0
+                w.click('Язык: Русский');w.select_profile('QA Loopback');assert peer.status()['connections']==0
                 w.click('▷ Connect');w.choose(lambda n:n==peer.fp);assert not peer.status()['auth'];w.click('Trust');w.choose(lambda n:'nested' in n);s=peer.status();assert len(ids(s,'shell'))==1;one=ids(s,'shell')[0];assert ids(s,'list')==[one] and [e['connection'] for e in s['auth']]==[one];old=s['connections'];shape=sizes(s,one)[-1]
                 w.click('Two columns');w.choose(lambda n:n=='Apply layout');assert peer.status()['connections']==old;w.click('Cancel');term.positions(w,1);s=peer.status();assert s['connections']==old and len(s['auth'])==1;gate('cancel_remote_split_adds_no_tcp_or_login')
                 w.click('Two columns');w.click('Apply layout');term.positions(w,2);qa.until(lambda:len(ids(peer.status(),'shell'))==2);s=peer.status();one,two=ids(s,'shell');assert one!=two and [e['connection'] for e in s['auth']]==[one,two] and ids(s,'sftp')==[one] and ids(s,'list')==[one];qa.until(lambda:sizes(peer.status(),one)[-1][0]<shape[0]);gate('explicit_remote_split_one_new_login_no_background_listing')

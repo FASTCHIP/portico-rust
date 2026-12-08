@@ -26,7 +26,7 @@ def run(a,r):
         with sm.Peer(a.node,env,h,'--manual-tunnel',str(port)) as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:
-                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.click(w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n)['name']);w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:re.fullmatch(r'Output: [1-9]\d* B · Input: \d+ B',n));checks['measured_nonzero_ssh_payload_in_window']=True
+                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.select_profile('QA Loopback');w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:re.fullmatch(r'Output: [1-9]\d* B · Input: \d+ B',n));checks['measured_nonzero_ssh_payload_in_window']=True
                 w.click('Tunnel…');w.set_field('Port on server',str(port));w.click('Cancel');assert not any(e['kind']=='manual-forward' for e in peer.status()['events']);checks['cancel_no_remote_channel']=True
                 w.click('Tunnel…');w.set_field('Port on server',str(port));w.click('Start tunnel');w.click('Tunnel…');row=w.choose(lambda n:n.startswith('127.0.0.1:') and n.endswith(':'+str(port)));local=int(row['name'].split(':')[1].split()[0]);assert not any(e['kind']=='manual-forward' for e in peer.status()['events']);checks['idle_listener_opens_no_ssh_channel']=True
                 threading.Thread(target=service,daemon=True).start()

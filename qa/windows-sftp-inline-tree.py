@@ -16,7 +16,7 @@ def run(a,r):
         with sm.Peer(a.node,env,h,'--inline-tree') as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:
-                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.click(w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n)['name']);w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n=='▱ nested')
+                r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256'];w.click('Язык: Русский');w.select_profile('QA Loopback');w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n=='▱ nested')
                 def seen(fragment):return any(fragment in x['name'] for x in w.command('list'))
                 def lists():return len([e for e in peer.status()['events'] if e['kind']=='list'])
                 def file_action(action,remote,local):

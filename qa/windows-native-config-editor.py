@@ -31,7 +31,7 @@ def run(a,r):
         with sm.Peer(a.node,env,h,'--text-editor','--native-editor') as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:
-                ui.owned_image_path(w,a.exe);w.click('Язык: Русский');w.click(w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n)['name']);w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.click(w.choose(lambda n:n.startswith('edit.conf  ·'))['name']);w.click('Edit text')
+                ui.owned_image_path(w,a.exe);w.click('Язык: Русский');w.select_profile('QA Loopback');w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.click(w.choose(lambda n:n.startswith('edit.conf  ·'))['name']);w.click('Edit text')
                 with EditorWindow(w) as ed:
                     r['image']=ui.owned_image_path(ed,a.exe);r['hwnds']=[w.hw,ed.hw];assert w.hw!=ed.hw and u.GetAncestor(ed.hw,2)==ed.hw;checks['separate_native_top_level_same_pid']=True
                     ed.choose(lambda n:n=='SFTP: /edit.conf');w.choose(lambda n:n=='Send line…');assert not any(c['name']=='File text' for c in w.command('list'));checks['terminal_controls_stay_available']=True

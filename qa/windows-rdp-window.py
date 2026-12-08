@@ -61,8 +61,7 @@ def enabled(w, label):
 def connect(w, title, peer):
     require(peer.child.poll() is None, 'fixture is not alive')
     start = len(peer.events())
-    row = w.choose(lambda n: n.startswith('▣') and title in n)
-    w.click(row['name'])
+    w.select_profile(title)
     require(len(peer.events()) == start, 'single profile selection made a network connection')
     enabled(w, '▷ Connect')
     w.click('▷ Connect')
@@ -110,11 +109,11 @@ def verify_pin(path, peer):
 
 
 class OwnedWindow(qa.Window):
-    def click(self, name):
+    def _click_row(self, target):
         # Invoke/Select/Toggle target a verified element of THIS PID even if the desktop
         # foreground changes. Native keyboard and pointer injection below are stricter.
         require(self.owned(), 'stale HWND before targeted UIA action')
-        action = super().click(name)
+        action = super()._click_row(target)
         require(self.owned(), 'UIA action target disappeared')
         require(any(action.get(k) is True for k in ('invoked','selected','toggled')), 'expected a targeted UIA pattern, not a cursor fallback')
         return action

@@ -63,12 +63,16 @@ impl PorticoApp {
         let heading = ui.strong(t("Сессии пользователя", "User sessions")).rect;
         let (paths, roots) = folder_paths(&self.ws.snapshot.folders, &self.ws.snapshot.profiles);
         ui.horizontal(|ui| {
-            ui.add(
+            let mut filter = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .id_salt("session-filter")
                     .hint_text(t("Фильтр сессий…", "Filter sessions…"))
                     .desired_width((ui.available_width() - 62.0).max(35.0)),
             );
+            ui.ctx().accesskit_node_builder(filter.id, |node| {
+                node.set_label(t("Фильтр сессий", "Filter sessions"));
+            });
+            crate::forms::plain_text_value(ui, &mut filter, &mut self.query);
             if square(ui, "+", t("Раскрыть все", "Expand all"), true).clicked() {
                 self.folded.clear();
             }
@@ -682,10 +686,14 @@ impl PorticoApp {
             {
                 request = Some(remote_parent(&remote.path));
             }
-            let address = ui.add(
+            let mut address = ui.add(
                 egui::TextEdit::singleline(&mut remote.address)
                     .desired_width((ui.available_width() - 29.0).max(20.0)),
             );
+            ui.ctx().accesskit_node_builder(address.id, |node| {
+                node.set_label(t("Путь к папке SFTP", "SFTP directory path"));
+            });
+            crate::forms::plain_text_value(ui, &mut address, &mut remote.address);
             let refresh = square(
                 ui,
                 "↻",

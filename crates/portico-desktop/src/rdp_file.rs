@@ -49,8 +49,9 @@ impl Export {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(t("RD Gateway (необязательно)", "RD Gateway (optional)"));
-            ui.text_edit_singleline(&mut self.gw);
+            let label = ui.label(t("RD Gateway (необязательно)", "RD Gateway (optional)"));
+            let mut gateway = ui.text_edit_singleline(&mut self.gw).labelled_by(label.id);
+            crate::forms::plain_text_value(ui, &mut gateway, &mut self.gw);
         });
         self.path.ui(ui, l, Some("connection.rdp"), true);
         let path = self.path.path();
@@ -181,6 +182,55 @@ impl Export {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accessible_gateway_is_editable_without_writing_a_file() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut export = Export::default();
+        let mut draw = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    export.ui(
+                        ui,
+                        Language::En,
+                        "localhost",
+                        "3389",
+                        "qa",
+                        Default::default(),
+                    );
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let nodes = &output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let (label, _) = nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Label && n.value() == Some("RD Gateway (optional)"))
+            .unwrap();
+        let (id, field) = nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::TextInput && n.labelled_by().contains(label))
+            .unwrap();
+        assert!(field.supports_action(Action::SetValue));
+        draw(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: Some(ActionData::Value("gateway.invalid".into())),
+        })]);
+        assert_eq!(export.gw, "gateway.invalid");
+        assert!(export.result.is_none());
+    }
     #[test]
     fn each_resource_and_gateway_roundtrips_to_its_own_rdp_property() {
         let names = [

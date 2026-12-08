@@ -29,7 +29,7 @@ def run(a,r):
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:
                 r['image']=ui.owned_image_path(w,a.exe);assert r['image']['sha256']==r['exe_sha256']
-                w.click('Язык: Русский');w.click(w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n)['name']);w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n=='▱ trash')
+                w.click('Язык: Русский');w.select_profile('QA Loopback');w.click('▷ Connect');w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:n=='▱ trash')
                 row=w.choose(lambda n:n=='▱ trash')
                 toggle=[c for c in w.command('list') if c['type']=='ControlType.Button' and c['enabled'] and c['name']=='+' and c['x']<row['x'] and same_row(row,c)]
                 assert len(toggle)==1;w.command('click','+',toggle[0]);sm.until(lambda:listed(w,'file.txt  ·  9 B'))
