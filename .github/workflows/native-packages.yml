@@ -115,14 +115,7 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/rpms:/out" "$FEDORA" bash /src/packaging/linux/ci-build.sh
       - name: Install and verify in a fresh Fedora container
         shell: bash
-        run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/rpms:/out:ro" "$FEDORA" bash -euo pipefail -c '
-            cd /out; sha256sum -c SHA256SUMS
-            dnf -y install python3 desktop-file-utils ./*.rpm
-            rpm -V portico
-            desktop-file-validate /usr/share/applications/portico.desktop
-            python3 /src/tools/ci-smoke.py /usr/bin/portico
-          '
+        run: bash packaging/linux/ci-test-installed.sh "$FEDORA" "$RUNNER_TEMP/rpms"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: portico-fedora44-x86_64

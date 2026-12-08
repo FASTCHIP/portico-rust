@@ -39,6 +39,8 @@ cargo build --locked --release -p portico-app --bin portico
 
 Windows: MSVC, закреплённый Rust, `cargo build --locked --release --target x86_64-pc-windows-msvc -p portico-app --bin portico` со статическим CRT. npm-модули тестового SSH-сервера устанавливаются по `qa/ssh-peer/package-lock.json` и в EXE не входят. Fedora: исходники текущего коммита, проверенные path-патчи и `cargo vendor --locked`; spec запускает `cargo build --frozen`, затем CI устанавливает именно созданный RPM в **новый** контейнер Fedora 44 и запускает установленную `/usr/bin/portico`.
 
+Проверка окна Fedora работает без внешней сети, от непривилегированного пользователя на отдельном виртуальном дисплее X11 (Xvfb). Она открывает локальную вкладку клавиатурой, проверяет вычисленный ответ в PTY и цветной вывод в пикселях окна, затем закрывает приложение. В артефакте `portico-fedora44-x86_64` каталог `window-qa/` содержит `report.json` и два снимка окна. Это не проверка Wayland, аппаратного GPU или удалённого входа.
+
 ## Проверка на Windows
 
 Для сборки нужны Git, Python 3 и Rust MSVC с Windows SDK. Для SSH-тестов дополнительно нужен Node.js с модулями одноразового сервера (клиент их не использует). В отдельной копии исходников:
