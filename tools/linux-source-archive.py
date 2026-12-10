@@ -8,6 +8,7 @@ def files():
     root=ROOT; selected={root/k for k in ('Cargo.toml','Cargo.lock','LICENSE','PREVIEW_BUILD','packaging/linux/portico.desktop')}
     for member in tomllib.loads((root/'Cargo.toml').read_text())['workspace']['members']:
         crate=root/member;selected.add(crate/'Cargo.toml');selected.update((crate/'src').rglob('*.rs'))
+    selected.update(root/p for p in ('crates/portico-app/build.rs','crates/portico-app/portico.rc','crates/portico-desktop/assets/portico.ico','crates/portico-desktop/assets/portico.png','crates/portico-desktop/assets/session-icons.png'))
     selected.update((root/'crates/portico-desktop/assets/fonts').glob('*'))
     selected.add(root/'.cargo-vendor/eframe-0.35.0/data/icon.png')
     for name in ('eframe-0.35.0','pkcs1-0.8.0','rsa-0.10.0','russh-0.65.4','ssh-key-0.7.0-rc.12'):

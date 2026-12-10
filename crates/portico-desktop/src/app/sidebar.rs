@@ -86,6 +86,11 @@ impl PorticoApp {
         for profile in &self.ws.snapshot.profiles {
             if !query.is_empty()
                 && ![
+                    match profile.protocol {
+                        Protocol::Ssh => "ssh",
+                        Protocol::Rdp => "rdp",
+                        Protocol::Telnet => "telnet",
+                    },
                     &profile.name,
                     &profile.host,
                     &profile.folder,

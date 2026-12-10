@@ -72,13 +72,11 @@ pub struct Settings {
     pub ui_scale_percent: u16,
     pub ui_font_weight: UiFontWeight,
     pub language: Language,
-    pub terminal_font: String,
     pub font_size: u8,
     pub history: u32,
     pub copy_on_select: bool,
     pub ssh_metrics: bool,
     pub sidebar_width: u16,
-    pub rdp_quality: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -87,13 +85,11 @@ impl Default for Settings {
             ui_scale_percent: 100,
             ui_font_weight: UiFontWeight::Regular,
             language: Language::Ru,
-            terminal_font: "Consolas".into(),
             font_size: 14,
             history: 10000,
-            copy_on_select: false,
+            copy_on_select: true,
             ssh_metrics: true,
             sidebar_width: 280,
-            rdp_quality: "auto".into(),
         }
     }
 }
@@ -102,14 +98,6 @@ impl Settings {
         UI_SCALE_PERCENTAGES.contains(&self.ui_scale_percent)
             && matches!(self.font_size, 12 | 14 | 16 | 18 | 20 | 24)
             && matches!(self.history, 1000 | 5000 | 10000 | 50000)
-            && matches!(
-                self.terminal_font.as_str(),
-                "Consolas" | "Cascadia Mono" | "monospace"
-            )
-            && matches!(
-                self.rdp_quality.as_str(),
-                "auto" | "slow" | "normal" | "lan"
-            )
             && (180..=900).contains(&self.sidebar_width)
     }
 }

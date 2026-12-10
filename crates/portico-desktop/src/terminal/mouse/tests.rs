@@ -28,6 +28,7 @@ fn right_click_delivers_exact_bytes_only_to_active_pane() {
 }
 
 struct Harness {
+    copy_on_select: bool,
     ctx: egui::Context,
     t: Terminal,
     time: f64,
@@ -40,6 +41,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let mut h = Self {
+            copy_on_select: true,
             ctx: Default::default(),
             t: Terminal::new(30, 8, 500),
             time: 0.,
@@ -75,7 +77,7 @@ impl Harness {
                     ui,
                     Theme::Dark.palette(),
                     14,
-                    Some(Language::En),
+                    Some((Language::En, self.copy_on_select)),
                     active,
                     false,
                 );
@@ -140,6 +142,20 @@ fn shift_reverse_drag_copies_visible_unicode_cells_without_pty_bytes() {
     h.frame(vec![Event::PointerMoved(a)], true);
     assert_eq!(h.btn(a, PointerButton::Primary, false, true, true), ["Я界"]);
     assert!(h.bytes.is_empty());
+}
+#[test]
+fn copy_disabled_keeps_selection_without_clipboard_output() {
+    let mut h = Harness::new();
+    h.copy_on_select = false;
+    let a = h.cell_at(0., 2.);
+    let b = h.cell_at(0., 4.);
+    h.btn(b, PointerButton::Primary, true, true, true);
+    h.frame(vec![Event::PointerMoved(a)], true);
+    assert!(
+        h.btn(a, PointerButton::Primary, false, true, true)
+            .is_empty()
+    );
+    assert_eq!(h.t.mouse.copy_range(&h.t).as_deref(), Some("Я界"));
 }
 #[test]
 fn ctrl_wheel_changes_grid_not_ui_zoom_or_other_terminal() {

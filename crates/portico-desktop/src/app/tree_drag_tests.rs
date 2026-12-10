@@ -85,6 +85,36 @@ fn drag_long_tree_scrolls_both_edges_previews_exact_destination_and_only_moves_o
     assert!(app.ws.tabs.is_empty());
 }
 #[test]
+fn filter_matches_mixed_case_protocol_without_text_coincidence() {
+    let (mut app, _tx, _rx) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    let proto = app.ws.snapshot.profiles[0].clone();
+    app.ws.snapshot.profiles.clear();
+    for (i, p) in [Protocol::Ssh, Protocol::Rdp, Protocol::Telnet]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = proto.clone();
+        row.id = format!("p{i}");
+        row.name = format!("Row {i}");
+        row.folder = "Test".into();
+        row.protocol = p;
+        app.ws.snapshot.profiles.push(row);
+    }
+    for (i, q) in ["sSh", "RdP", "TELNET"].iter().enumerate() {
+        app.query = q.to_string();
+        let shot = frame(&mut app, &ctx, i as f64 + 1., vec![]);
+        let seen: Vec<_> = inspect(&shot)
+            .0
+            .into_iter()
+            .map(|(s, _)| s)
+            .filter(|s| matches!(s.as_str(), "Row 0" | "Row 1" | "Row 2"))
+            .collect();
+        assert_eq!(seen, vec![format!("Row {i}")]);
+    }
+}
+#[test]
 fn tree_drop_outside_or_on_source_or_escape_does_not_move_to_root() {
     for mode in ["outside", "same", "escape", "root"] {
         let (mut app, _tx, rx) = fixture();

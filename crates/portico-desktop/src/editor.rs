@@ -397,7 +397,7 @@ impl Editor {
             "Ctrl+S записывает файл на сервер; локальная копия — отдельной кнопкой.",
             "Ctrl+S writes the file to the server; a local copy has its own button.",
         ));
-        ui.small(t("До отправки копия UTF-8 сохраняется в папке editor-recovery вашего профиля. При ошибке она останется там.","Before upload, a UTF-8 copy is saved in editor-recovery in your profile. It is kept on failure."));
+        ui.small(t("В Windows черновик шифруется для вашей учётной записи в editor-recovery. Восстановление: portico --recover-draft <файл.dpapi> <новый файл>. Без защиты запись не начинается.","Before upload, Windows encrypts the draft in editor-recovery for this user. Restore with portico --recover-draft <draft.dpapi> <new file>. It is kept on failure."));
         if let Some(p) = &self.recovery {
             ui.label(format!(
                 "{}: {}",

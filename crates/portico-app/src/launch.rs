@@ -8,9 +8,12 @@ use std::{
     sync::mpsc,
     thread,
 };
-const USAGE: &str = "Portico (Rust)\n  portico [--profile-dir <absolute local directory>]\n  portico --version | --help\n";
+const USAGE: &str = "Portico (Rust)\n  portico [--profile-dir <absolute local directory>]\n  portico --recover-draft <absolute .dpapi file> <new absolute plaintext file>\n  portico --list-drafts <absolute profile directory>\n  portico --delete-draft <absolute draft file> --confirm\n  portico --version | --help\n";
 enum Action {
     Run(PathBuf),
+    Recover(PathBuf, PathBuf),
+    List(PathBuf),
+    Delete(PathBuf),
     Help,
     Version,
 }
@@ -35,6 +38,24 @@ fn default_home() -> Result<PathBuf> {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> {
     let mut args = args.into_iter();
     match (args.next(), args.next(), args.next()) {
+        (Some(a), Some(s), Some(d)) if a == "--recover-draft" && args.next().is_none() => {
+            let (s, d) = (PathBuf::from(s), PathBuf::from(d));
+            if !s.is_absolute() || !d.is_absolute() {
+                bail!("Absolute paths required");
+            }
+            Ok(Action::Recover(s, d))
+        }
+        (Some(a), Some(p), None) if a == "--list-drafts" && Path::new(&p).is_absolute() => {
+            Ok(Action::List(p.into()))
+        }
+        (Some(a), Some(p), Some(c))
+            if a == "--delete-draft"
+                && c == "--confirm"
+                && args.next().is_none()
+                && Path::new(&p).is_absolute() =>
+        {
+            Ok(Action::Delete(p.into()))
+        }
         (None, None, None) => Ok(Action::Run(default_home()?)),
         (Some(a), None, None) if a == "--version" => Ok(Action::Version),
         (Some(a), None, None) if a == "--help" || a == "-h" => Ok(Action::Help),
@@ -98,6 +119,33 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     };
     match action {
+        Action::Recover(src, dst) => match portico_profiles::Store::recover_editor_copy(&src, &dst)
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Recovery failed (original draft kept): {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Action::List(path) => match portico_profiles::Store::list_editor_copies(&path) {
+            Ok(rows) => {
+                for p in rows {
+                    println!("{}", p.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Action::Delete(path) => match portico_profiles::Store::delete_editor_copy(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         Action::Help => {
             println!("{USAGE}");
             ExitCode::SUCCESS

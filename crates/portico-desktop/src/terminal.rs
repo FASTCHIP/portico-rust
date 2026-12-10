@@ -15,7 +15,7 @@ impl Terminal {
         ui: &mut egui::Ui,
         palette: Palette,
         font_size: u8,
-        ssh: Option<portico_model::Language>,
+        ssh: Option<(portico_model::Language, bool)>,
         interactive: bool,
         focus_on_open: bool,
     ) -> TerminalAction {
@@ -98,13 +98,14 @@ impl Terminal {
         }
         self.apply_scroll();
         let mut mouse = std::mem::take(&mut self.mouse);
-        let using_dialog = if let Some(language) = ssh.filter(|_| interactive) {
+        let using_dialog = if let Some((language, copy_on_select)) = ssh.filter(|_| interactive) {
             mouse.handle(
                 &response,
                 rect,
                 (w, h),
                 self,
                 language,
+                copy_on_select,
                 font_size,
                 &mut input,
             )

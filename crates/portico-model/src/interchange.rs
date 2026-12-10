@@ -3,16 +3,16 @@ use crate::Protocol;
 use std::path::PathBuf;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum Source {
-    #[default]
     PorticoJson,
+    #[default]
     NativeJson,
     MobaBookmarks,
     PuttyReg,
 }
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum Destination {
-    #[default]
     PorticoJson,
+    #[default]
     NativeJson,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

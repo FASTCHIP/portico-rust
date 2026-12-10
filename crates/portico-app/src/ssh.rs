@@ -527,7 +527,10 @@ async fn file_operation(
             let snap = editor
                 .get_mut(doc)
                 .context("Editor document no longer open")?;
-            let backup=guard(store)?.save_editor_recovery(text.expose().as_bytes()).map_err(|_|anyhow!(lane.text("Локальный черновик не создан. Проверьте папку editor-recovery в профиле (лимит 32 файла). Запись на сервер не начата.","Local recovery copy not created. Check editor-recovery in the profile (32 file limit). No server write started.")))?;
+            let backup=guard(store)?.save_editor_recovery(text.expose().as_bytes()).map_err(|e|anyhow!(match e {
+                portico_profiles::Error::Limit=>lane.text("Лимит черновиков (32). Закройте Portico, восстановите нужные копии из editor-recovery и удалите выбранные. Сервер не изменён.","Recovery directory full (32). Close Portico, recover needed drafts and delete selected copies. No server write started."),
+                portico_profiles::Error::VaultUnavailable=>lane.text("Защита черновика недоступна. Сохраните локальную копию вручную. Запись на сервер не начата.","Protected recovery is unavailable. Save a local copy manually. No server write started."),
+                _=>lane.text("Локальный черновик не создан. Проверьте папку editor-recovery. Запись на сервер не начата.","Local recovery copy not created. Check editor-recovery. No server write started.")}))?;
             lane.publish(Event::Editor {
                 pane,
                 doc: *doc,

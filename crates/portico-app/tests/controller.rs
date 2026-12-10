@@ -874,11 +874,14 @@ fn sftp_editor_save_is_atomic_and_a_conflict_never_touches_the_source() {
         .map(|n| n.parse().unwrap())
         .collect();
     assert_eq!(stats[0], 1, "a refused save may not publish a rename");
-    let kept = leaks(&vault, "конфликт-не-записан".as_bytes());
+    assert!(leaks(&vault, "конфликт-не-записан".as_bytes()).is_empty());
+    let copies = portico_profiles::Store::list_editor_copies(&vault).unwrap();
+    assert_eq!(copies.len(), 1);
+    let out = temp.path().join("explicit-recovery.txt");
+    portico_profiles::Store::recover_editor_copy(&copies[0], &out).unwrap();
     assert_eq!(
-        kept.len(),
-        1,
-        "the refused draft stays as one recovery copy"
+        std::fs::read_to_string(out).unwrap(),
+        "конфликт-не-записан\n"
     );
     // 4. A save for a document that is not open cannot reach the server.
     app.send(Command::SaveText {

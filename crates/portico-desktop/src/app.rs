@@ -613,7 +613,9 @@ impl PorticoApp {
             });
             ui.separator();
         }
-        let ssh = tab.connected_ssh().then_some(s.language);
+        let ssh = tab
+            .connected_ssh()
+            .then_some((s.language, s.copy_on_select));
         let focus = self.focus_terminal && connected && !blocked && active;
         if focus {
             self.focus_terminal = false;

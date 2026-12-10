@@ -942,6 +942,14 @@ pub(crate) fn settings_ui(ui: &mut egui::Ui, form: &mut Settings, lang: Language
                             }
                         });
                     ui.end_row();
+                    ui.checkbox(
+                        &mut form.copy_on_select,
+                        t(
+                            "Копировать выделение SSH при отпускании мыши",
+                            "Copy SSH selection on mouse release",
+                        ),
+                    );
+                    ui.end_row();
                     ui.checkbox(&mut form.ssh_metrics, t("Метрики SSH", "SSH host metrics"));
                     ui.end_row();
                     ui.label(t("Ширина боковой панели", "Sidebar width"));
@@ -955,8 +963,8 @@ pub(crate) fn settings_ui(ui: &mut egui::Ui, form: &mut Settings, lang: Language
         "Interface scale and font weight do not change the terminal font size.",
     ));
     ui.small(t(
-        "Именованные шрифты, копирование при выделении и параметры RDP здесь недоступны.",
-        "Named fonts, copy-on-select, and RDP settings are unavailable here.",
+        "Параметры экрана RDP находятся в свойствах подключения.",
+        "RDP display options are in connection properties.",
     ));
     if save {
         DialogAction::Settings(form.clone())

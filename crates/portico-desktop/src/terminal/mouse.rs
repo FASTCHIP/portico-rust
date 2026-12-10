@@ -89,6 +89,7 @@ impl SshMouse {
         cell_size: (f32, f32),
         term: &Terminal,
         lang: Language,
+        copy_on_select: bool,
         base: u8,
         out: &mut Vec<u8>,
     ) -> bool {
@@ -197,7 +198,7 @@ impl SshMouse {
                             if *b != self.down {
                                 *a = self.down;
                             }
-                            if *a != *b || self.extend {
+                            if copy_on_select && (*a != *b || self.extend) {
                                 copied = self.copy_range(term);
                             }
                         }

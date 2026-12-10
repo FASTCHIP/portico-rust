@@ -41,9 +41,23 @@ pub(crate) struct Database {
     pub profiles: Vec<Profile>,
     pub accounts: Vec<Account>,
     pub folders: BTreeSet<String>,
+    #[serde(deserialize_with = "read_settings")]
     pub settings: Settings,
 }
 
+// Old releases always wrote these inert keys. Keep the actual old mouse behaviour
+// on migration; afterwards copy_on_select is an explicit, persistent preference.
+fn read_settings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Settings, D::Error> {
+    let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+    let font = fields.remove("terminal_font");
+    let quality = fields.remove("rdp_quality");
+    if font.is_some() || quality.is_some() {
+        fields.insert("copy_on_select".into(), true.into());
+    }
+    serde_json::from_value(fields.into()).map_err(serde::de::Error::custom)
+}
 impl Default for Database {
     fn default() -> Self {
         Self {

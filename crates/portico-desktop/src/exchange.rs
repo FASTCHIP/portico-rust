@@ -248,8 +248,11 @@ impl Form {
                     "import-format",
                     &mut self.source,
                     &[
-                        (Source::PorticoJson, "Portico JSON"),
                         (Source::NativeJson, "Portico Rust JSON"),
+                        (
+                            Source::PorticoJson,
+                            t("Portico JSON (совместимость)", "Portico JSON (legacy)"),
+                        ),
                         (Source::MobaBookmarks, "MobaXterm Bookmarks (.ini)"),
                         (Source::PuttyReg, "PuTTY (.reg)"),
                     ],
@@ -259,12 +262,18 @@ impl Form {
                     "export-format",
                     &mut self.destination,
                     &[
-                        (Destination::PorticoJson, "Portico JSON"),
                         (Destination::NativeJson, "Portico Rust JSON"),
+                        (
+                            Destination::PorticoJson,
+                            t("Portico JSON (совместимость)", "Portico JSON (legacy)"),
+                        ),
                     ],
                 ),
             }
         });
+        if !importing && self.destination == Destination::PorticoJson {
+            ui.label(t("Формат совместимости не переносит значки, разрешение, глубину цвета, эффекты и строгую проверку имени RDP. Для переноса в Portico Rust выберите Portico Rust JSON.","Legacy format omits icons, resolution, color depth, effects and strict RDP name checking. Use Portico Rust JSON to retain these settings."));
+        }
         let label = if importing {
             ui.small(t(
                 "Будет прочитан только выбранный файл. Соединения открываться не будут.",
@@ -445,7 +454,11 @@ mod tests {
     fn failed_export_is_retryable_and_late_success_does_not_replace_error() {
         let mut x = Exchange::default();
         x.open(Direction::Export);
-        let Some(Operation::Export { request, .. }) = x.action(Action::Start("target".into()))
+        let Some(Operation::Export {
+            request,
+            format: Destination::NativeJson,
+            ..
+        }) = x.action(Action::Start("target".into()))
         else {
             panic!()
         };

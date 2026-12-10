@@ -30,10 +30,9 @@ fn defaults_match_reference_settings_and_theme() {
     assert!(s.valid());
     assert_eq!(s.theme, Theme::Light);
     assert_eq!(s.language, Language::Ru);
-    assert_eq!(s.terminal_font, "Consolas");
     assert_eq!((s.font_size, s.history, s.sidebar_width), (14, 10000, 280));
     assert!(s.ssh_metrics);
-    assert!(!s.copy_on_select);
+    assert!(s.copy_on_select);
     assert_eq!(Theme::Light.palette().accent, 0x0451a5);
     assert_eq!(Theme::Dark.palette().accent, 0x3b8eea);
     assert_eq!(Theme::Dark.palette().panel, 0x1e1e1e);

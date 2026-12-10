@@ -1056,7 +1056,7 @@ fn appearance_settings_apply_black_green_scale_and_weight_then_reset_on_minimal_
     assert_eq!(saved.ui_scale_percent, 150);
     assert_eq!(saved.ui_font_weight, UiFontWeight::Bold);
     assert_eq!(saved.font_size, 14);
-    assert_eq!(saved.terminal_font, "Consolas");
+    assert_eq!(saved.copy_on_select, Settings::default().copy_on_select);
     assert_eq!(app.ws.tabs.len(), 1, "the terminal tab survived settings");
     assert_eq!(app.ws.tab(pane).unwrap().stage, Stage::Connected);
 
