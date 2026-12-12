@@ -76,6 +76,7 @@ impl ImportRow {
             host: self.host.clone(),
             port: self.port,
             username: self.username.clone(),
+            tags: Vec::new(),
         })
     }
 }
@@ -353,6 +354,7 @@ fn portico(bytes: &[u8]) -> Result<ImportPreview> {
             host: row.cfg.host.trim().into(),
             port,
             username: row.cfg.username.unwrap_or_default(),
+            tags: Vec::new(),
         })?;
     }
     Ok(out)
@@ -486,6 +488,7 @@ fn moba(text: &str) -> Result<ImportPreview> {
             host: host.trim().into(),
             port,
             username: f.next().unwrap_or_default().into(),
+            tags: Vec::new(),
         };
         if row.validate().is_ok() {
             out.push(row)?;
@@ -524,6 +527,7 @@ impl PuttySession<'_> {
             host: self.host.unwrap_or_default(),
             port: self.port.unwrap_or(22),
             username: self.username.unwrap_or_default(),
+            tags: Vec::new(),
         };
         if !self.invalid
             && self

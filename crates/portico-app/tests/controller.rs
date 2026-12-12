@@ -132,6 +132,7 @@ fn profile_move_keeps_identity_and_refuses_an_unknown_folder() {
             host: "fixture.invalid".into(),
             port: 22,
             username: "qa".into(),
+            tags: Vec::new(),
         },
         password: PasswordChange::Clear,
     });
@@ -178,6 +179,7 @@ fn duplicate_commands_reach_the_store_and_leave_the_source_row_alone() {
             host: "fixture.invalid".into(),
             port: 22,
             username: "qa".into(),
+            tags: Vec::new(),
         },
         password: PasswordChange::Clear,
     });
@@ -316,6 +318,7 @@ fn draft(proto: Protocol, port: u16) -> ProfileDraft {
         host: "127.0.0.1".into(),
         port,
         username: "synthetic".into(),
+        tags: Vec::new(),
     }
 }
 #[test]

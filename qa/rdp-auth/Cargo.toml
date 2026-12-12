@@ -5,19 +5,23 @@ edition = "2024"
 rust-version = "1.94"
 publish = false
 
-# Isolate IronRDP's current prerelease RSA stack from the SSH workspace.
+# Separate proof crate; use the same verified connector as the desktop.
 [workspace]
+
+[patch.crates-io]
+iso7816 = {path="../../.cargo-vendor/iso7816-0.1.4"}
+ironrdp-connector = {path="../../.cargo-vendor/ironrdp-connector-0.12.0"}
 
 [dependencies]
 ironrdp-core = { version = "=0.3.1", features = ["std"] }
 ironrdp-pdu = { version = "=0.11.0", features = ["std"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ironrdp-blocking = "=0.12.0"
 ironrdp-connector = "=0.12.0"
 ironrdp-session = "=0.13.0"
 ironrdp-graphics = "=0.11.0"
 picky-asn1-der = "0.5"
-picky-asn1-x509 = "0.15"
+picky-asn1-x509 = "0.16"
 
 [dev-dependencies]
 rcgen = "=0.14.10"

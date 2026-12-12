@@ -11,10 +11,10 @@ publish = false
 workspace = true
 
 [dependencies]
-russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "=4.0.0"
 sha2 = "=0.11.3"
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
 zeroize = "=1.9.2"
 thiserror = "2"
 tempfile = "=3.27.0"

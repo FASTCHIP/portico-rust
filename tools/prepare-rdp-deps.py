@@ -1,4 +1,4 @@
-"""Restore the original SSH graph under distinct Cargo source IDs (no Rust source changes).
+"""Verify source archives, adjust pinned security dependencies and apply the eframe patch.
 Re-run with --check before building a release. Never write into a Cargo registry or overwrite a changed tree.
 """
 import argparse
@@ -13,12 +13,12 @@ import subprocess
 from urllib.request import urlopen
 
 ROOT=Path(__file__).resolve().parents[1]
-# Versions and SHA-256 from the accepted r3 Cargo.lock, not inferred from a local directory.
-LOCK={'eframe':('0.35.0','8dc8234e2f681b2afd2b2e8c332fa614de2fddbdcb28d0acf5c420449682ea90',()),
-      'russh':('0.65.4','569d8c45e20c123af2fc5ecb4803fde0a98572449ba4c24ed97741d7b02fedf7',('rsa','pkcs1')),
-      'ssh-key':('0.7.0-rc.12','0701b552e6bd8f13a6e07bde25307c32d7daad80a79b65832d110c0416e7b638',('rsa',)),
-      'rsa':('0.10.0','23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699',('pkcs1',)),
-      'pkcs1':('0.8.0','6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650',())}
+# Upstream .crate SHA-256 pins; adapters validated against exact original source bytes.
+LOCK={
+      'iso7816':('0.1.4', 'cd3c7e91da489667bb054f9cd2f1c60cc2ac4478a899f403d11dbc62189215b0', ()),
+      'ironrdp-connector':('0.12.0', '0c7dc2114dd834136536b8381219fd192ceeda66039b9c7f391a468e3d046271', ()),
+      'eframe':('0.35.0','8dc8234e2f681b2afd2b2e8c332fa614de2fddbdcb28d0acf5c420449682ea90',()),
+}
 
 def check(ok,msg):
     if not ok:raise RuntimeError(msg)
@@ -56,6 +56,32 @@ def material(cargo,base,online,name):
         files.pop('.cargo_vcs_info.json')
         files['PORTICO-PATCH.md'] = (patches/'PORTICO-PATCH.md').read_text(encoding='utf8').encode()
     manifest=files['Cargo.toml'];
+    # Bind the RDP consumers to stable RustCrypto; never modify the registry.
+    if name == 'ironrdp-connector':
+        source = 'src/credssp.rs'
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)/source
+            out.parent.mkdir(parents=True)
+            out.write_bytes(files[source])
+            delta = (ROOT/'tools/patches/ironrdp-sspi-024.patch').read_text(encoding='utf8').encode()
+            subprocess.run(['git','-c','core.autocrlf=false','apply','--no-index','-'],cwd=tmp,input=delta,check=True)
+            files[source] = out.read_bytes()
+            check(hashlib.sha256(files[source]).hexdigest() == 'c30841dd35127191b86b590e92d88436540a82524b0caf75c2812b8a6a3f57f9', 'unexpected connector bytes')
+        files.pop('.cargo_vcs_info.json', None)
+        changes = [(b'"=7.0.0-rc.26"', b'"=7.0.0-rc.31"'),
+                   (b'"0.15"', b'"0.16"'), (b'"0.23"', b'"0.24"')]
+    elif name == 'iso7816':
+        # heapless 0.9 returns CapacityError instead of (); keep the public error contract.
+        source = 'src/command.rs'
+        call = b'self.data.extend_from_slice(command.data())'
+        check(files[source].count(call) == 1, 'iso7816 adapter drift')
+        files[source] = files[source].replace(call, call+b'.map_err(|_| ())')
+        changes = [(b'[dependencies.heapless]\nversion = "0.7"', b'[dependencies.heapless]\nversion = "=0.9.4"')]
+    else:
+        changes = []
+    for old, new in changes:
+        check(manifest.count(old) == 1, 'dependency pin drift: '+prefix)
+        manifest = manifest.replace(old, new)
     for child in edges:
         marker=f'[dependencies.{child}]'.encode();check(manifest.count(marker)==1,'source manifest drift: '+prefix)
         manifest=manifest.replace(marker,marker+f'\npath = "../{child}-{LOCK[child][0]}"'.encode())

@@ -76,8 +76,12 @@ impl Harness {
                 let a = self.t.show(
                     ui,
                     Theme::Dark.palette(),
-                    14,
-                    Some((Language::En, self.copy_on_select)),
+                    portico_terminal::style::Appearance {
+                        font_size: 14,
+                        copy_on_select: self.copy_on_select,
+                        ..Default::default()
+                    },
+                    Some((Language::En, self.copy_on_select, "QA target")),
                     active,
                     false,
                 );
@@ -237,4 +241,91 @@ fn right_click_reads_only_private_native_clipboard() {
         h.bytes == expected.as_bytes(),
         "paste did not deliver the expected one-shot bytes"
     );
+}
+
+#[test]
+fn audit_ssh_clipboard_preview_limits_and_escapes() {
+    assert_eq!(line_count("a\r\nb\rc\n"), 4);
+    assert_eq!(line_count(""), 0);
+    assert_eq!(preview(&"界".repeat(200)).chars().count(), 161);
+    assert!(!preview("a\u{202e}\tb").contains(['\u{202e}', '\t']));
+}
+fn focused_ssh() -> Harness {
+    let mut h = Harness::new();
+    let pt = h.cell_at(0., 2.);
+    h.frame(vec![Event::PointerMoved(pt)], true);
+    h.btn(pt, PointerButton::Primary, true, false, true);
+    h.btn(pt, PointerButton::Primary, false, false, true);
+    h
+}
+#[test]
+fn audit_keyboard_confirms_once_with_and_without_brackets() {
+    for (mode, expected) in [
+        (b"\x1b[?2004h", "\x1b[200~one\ntwo\x1b[201~"),
+        (b"\x1b[?2004l", "one\ntwo"),
+    ] {
+        let mut h = focused_ssh();
+        h.t.process(mode);
+        h.frame(
+            vec![
+                Event::Paste("one\ntwo".into()),
+                Event::Text("not-sent".into()),
+            ],
+            true,
+        );
+        assert!(h.bytes.is_empty() && h.t.mouse.pending.is_some());
+        h.frame(vec![], true);
+        h.frame(vec![Event::Text("not-sent".into())], true);
+        assert!(h.bytes.is_empty());
+        let at = h
+            .btn_positions
+            .iter()
+            .find(|(t, _)| t == "Paste text")
+            .unwrap()
+            .1;
+        h.frame(vec![Event::PointerMoved(at)], true);
+        h.btn(at, PointerButton::Primary, true, false, true);
+        h.btn(at, PointerButton::Primary, false, false, true);
+        h.frame(vec![], true);
+        assert!(h.t.mouse.pending.is_none());
+        assert_eq!(h.bytes, expected.as_bytes());
+    }
+}
+#[test]
+fn audit_keyboard_blocks_controls_and_cancels_on_escape_or_deactivation() {
+    for (text, reject) in [
+        ("row\tcell", false),
+        ("one\rtwo", false),
+        ("bad\x07", true),
+        ("\x1b[201~", true),
+    ] {
+        let mut h = focused_ssh();
+        h.frame(
+            vec![Event::Paste(text.into()), Event::Paste("not-sent".into())],
+            true,
+        );
+        assert!(h.bytes.is_empty());
+        assert_eq!(h.t.mouse.notice.is_some(), reject);
+        assert_eq!(h.t.mouse.pending.is_some(), !reject);
+        h.frame(vec![], true);
+        h.frame(
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                modifiers: Modifiers::NONE,
+                pressed: true,
+                repeat: false,
+            }],
+            true,
+        );
+        assert!(h.t.mouse.pending.is_none() && h.t.mouse.notice.is_none() && h.bytes.is_empty());
+    }
+    let mut h = focused_ssh();
+    h.frame(vec![Event::Paste("one\ntwo".into())], true);
+    assert!(h.t.mouse.pending.is_some());
+    h.frame(vec![], false);
+    assert!(h.t.mouse.pending.is_none() && h.bytes.is_empty());
+    let mut h = focused_ssh();
+    h.frame(vec![Event::Paste("одна строка".into())], true);
+    assert_eq!(h.bytes, "одна строка".as_bytes());
 }

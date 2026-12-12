@@ -11,7 +11,7 @@ def files():
     selected.update(root/p for p in ('crates/portico-app/build.rs','crates/portico-app/portico.rc','crates/portico-desktop/assets/portico.ico','crates/portico-desktop/assets/portico.png','crates/portico-desktop/assets/session-icons.png'))
     selected.update((root/'crates/portico-desktop/assets/fonts').glob('*'))
     selected.add(root/'.cargo-vendor/eframe-0.35.0/data/icon.png')
-    for name in ('eframe-0.35.0','pkcs1-0.8.0','rsa-0.10.0','russh-0.65.4','ssh-key-0.7.0-rc.12'):
+    for name in ('eframe-0.35.0','iso7816-0.1.4','ironrdp-connector-0.12.0'):
         crate=root/'.cargo-vendor'/name
         assert (crate/'src/lib.rs').is_file()
         selected.update(p for p in crate.iterdir() if p.is_file() and (p.name in ('Cargo.toml','build.rs') or p.name.upper().startswith(('README','LICENSE','COPYING','NOTICE'))));selected.update(p for p in (crate/'src').rglob('*') if p.is_file())

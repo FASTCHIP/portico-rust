@@ -1,4 +1,5 @@
 //! Native, user-operated terminal. No executable selection from saved/imported data.
+pub mod style;
 pub mod telnet;
 use anyhow::{Context, Result, bail};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};

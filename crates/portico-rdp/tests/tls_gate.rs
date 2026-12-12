@@ -69,13 +69,14 @@ impl Endpoint {
         params.serial_number = Some(serial.into());
         let leaf = params.self_signed(signing_key).unwrap().der().clone();
         let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-        let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("configure fixture TLS versions")
-                .with_no_client_auth()
-                .with_single_cert(vec![leaf.clone()], key.into())
-                .expect("configure fixture leaf and key");
+        let mut config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("configure fixture TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.clone()], key.into())
+        .expect("configure fixture leaf and key");
         // Every connection must present the leaf. Do not send post-handshake tickets.
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -300,7 +301,7 @@ fn peer_byte_counter_detects_non_secret_application_data() {
     roots.add(endpoint.leaf).unwrap();
     let peer = thread::spawn(move || serve(listener, endpoint.config));
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

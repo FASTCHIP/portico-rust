@@ -121,6 +121,7 @@ impl Workspace {
         if let Some(g) = self.groups.iter_mut().find(|g| g.id == owner) {
             g.split = split;
         }
+        self.layout_dirty = true;
     }
     pub fn close_group(&mut self, owner: PaneId) {
         if let Some(group) = self.groups.iter().find(|g| g.id == owner) {
@@ -128,6 +129,7 @@ impl Workspace {
                 self.close(id);
             }
         }
+        self.layout_dirty = true;
     }
 }
 
@@ -190,6 +192,7 @@ mod tests {
             port: 2222,
             username: "qa".into(),
             has_password: false,
+            tags: Vec::new(),
         };
         w.snapshot.profiles.push(p.clone());
         w.open(Some(p));

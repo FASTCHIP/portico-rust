@@ -23,6 +23,9 @@ impl PorticoApp {
                     form.ui(ui, lang)
                         .map_or(DialogAction::Stay, DialogAction::Send)
                 }
+                Dialog::GroupEdit(form) => form
+                    .ui(ui, lang)
+                    .map_or(DialogAction::Stay, DialogAction::Send),
                 Dialog::Tools(tools)=>tools.draw(ui,lang,&self.ws),
                 Dialog::About => {
                     ui.heading(t("О приложении", "About Portico"));
@@ -205,6 +208,7 @@ impl PorticoApp {
                         DialogAction::ConnectTelnet(profile.clone())
                     } else { DialogAction::Stay }
                 }
+                Dialog::Journal { pane, consent } => self.journal(ui, lang, *pane, *consent),
                 Dialog::DeleteRemote {
                     pane,
                     dir,
@@ -369,12 +373,94 @@ impl PorticoApp {
                 }
             }
             DialogAction::Settings(settings) => self.ws.settings(settings),
+            DialogAction::JournalStart(pane) => match self.ws.start_journal(pane) {
+                Ok(()) => {
+                    self.ws.notice = lang
+                            .text(
+                                "Запись сеанса начата. В журнал попадают только факты: начало, объём вывода и ввода в байтах, причина остановки. Содержимое терминала не записывается.",
+                                "Session recording started. The journal holds facts only: start, output and input byte counts, stop reason. Terminal content is never written.",
+                            )
+                            .into();
+                    self.focus_terminal = true;
+                }
+                Err(message) => self.ws.notice = message,
+            },
+            DialogAction::JournalStop(pane) => {
+                self.ws.stop_journal(pane, "user");
+                self.ws.notice = lang
+                    .text("Запись сеанса остановлена.", "Session recording stopped.")
+                    .into();
+                self.focus_terminal = true;
+            }
             DialogAction::ConnectTelnet(profile) => {
                 self.ws.confirm_telnet(&profile);
                 self.focus_terminal = true;
             }
+            DialogAction::Forwards(edit) => {
+                self.ws.forwards_edit(edit);
+                // The tunnel dialog stays open: a refused rule is reported in the
+                // notice bar while the list the user is editing is still there.
+                self.dialog = Some(dialog);
+            }
         }
     }
+    fn journal(&mut self, ui: &mut Ui, lang: Language, pane: u64, consent: bool) -> DialogAction {
+        let t = |a, b| lang.text(a, b);
+        ui.heading(t("Журнал сеанса", "Session journal"));
+        ui.label(t(
+            "Отдельный файл в каталоге профиля. Записываются только факты: начало, объём вывода и ввода в байтах, причина остановки.",
+            "A separate file inside the profile directory. Only facts are written: start, output and input byte counts, stop reason.",
+        ));
+        ui.small(t(
+            "Содержимое терминала, текст экрана, адрес сервера и имя пользователя в журнал не попадают. Без отметки согласия файл не создаётся.",
+            "Terminal content, screen text, server address and user name never reach the journal. Without the consent mark no file is created.",
+        ));
+        if self.ws.recording(pane) {
+            ui.label(t("Запись идёт.", "Recording is on."));
+            return if ui
+                .button(t("Остановить запись", "Stop recording"))
+                .clicked()
+            {
+                DialogAction::JournalStop(pane)
+            } else {
+                DialogAction::Stay
+            };
+        }
+        let mut checked = consent;
+        let mut action = DialogAction::Stay;
+        if ui
+            .checkbox(
+                &mut checked,
+                t(
+                    "Я согласен на запись фактов этого сеанса",
+                    "I consent to recording facts of this session",
+                ),
+            )
+            .changed()
+        {
+            action = DialogAction::Open(Dialog::Journal {
+                pane,
+                consent: checked,
+            });
+        }
+        if ui
+            .add_enabled(
+                checked && self.ws.can_record(),
+                egui::Button::new(t("Начать запись", "Start recording")),
+            )
+            .clicked()
+        {
+            action = DialogAction::JournalStart(pane);
+        }
+        if !self.ws.can_record() {
+            ui.small(t(
+                "Каталог профиля недоступен: запись невозможна.",
+                "Profile directory unavailable: recording is not possible.",
+            ));
+        }
+        action
+    }
+
     fn accounts(&self, ui: &mut Ui, lang: Language) -> DialogAction {
         let t = |a, b| lang.text(a, b);
         ui.heading(t("Книга учётных записей", "Account book"));

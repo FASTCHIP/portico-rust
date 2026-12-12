@@ -82,7 +82,7 @@ fn read_bounded_pin(source: impl Read) -> Result<CertificateDer<'static>, Error>
 }
 
 fn pinned_config(pin: CertificateDer<'static>) -> Result<ClientConfig, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     roots.add(pin.clone()).map_err(|_| Error::InvalidPin)?;
     let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
@@ -198,7 +198,7 @@ mod tests {
             roots.add(der.clone()).unwrap();
             let webpki = WebPkiServerVerifier::builder_with_provider(
                 Arc::new(roots),
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             )
             .build()
             .unwrap();

@@ -1,8 +1,10 @@
 mod interactive;
 mod jump;
+mod reconnect;
 use crate::{TransferLimits, TransferSession};
 pub use interactive::{InteractiveField, InteractiveRequest};
 pub use jump::JumpRoute;
+pub use reconnect::{Attempts, PolicyError, ReconnectPolicy};
 pub use russh::keys::ssh_key::{PrivateKey, PublicKey};
 use russh::{
     Channel, ChannelMsg, Disconnect, client,

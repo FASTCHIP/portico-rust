@@ -179,7 +179,7 @@ pub fn inspect_with_ip_warning(
     if mode != NlaMode::Hybrid {
         return Err(Error::NlaRequired);
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(Error::Tls)?
@@ -239,7 +239,7 @@ mod identity_tests {
                 ip_warning: false,
                 mismatch: Default::default(),
                 known: Some(fingerprint(bytes.as_ref())),
-                provider: Arc::new(rustls::crypto::ring::default_provider()),
+                provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             };
             identity.verify_server_cert(
                 &bytes,

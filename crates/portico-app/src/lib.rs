@@ -51,6 +51,13 @@ pub fn start(profile_dir: &Path) -> Result<(CommandSender, Receiver<Event>, Back
     let (events, rx) = mpsc::sync_channel(128);
     let bus = Bus(events);
     bus.send(Event::Snapshot(store.snapshot()))?;
+    let layout = store.layout();
+    // Always reported, even when empty: the UI only persists a layout after it
+    // has seen the stored one, so an empty record must still arm saving.
+    bus.send(Event::Layout(layout))?;
+    // Same contract for the saved forward rules: an empty record is still
+    // reported, so the UI never writes over a list it has not seen.
+    bus.send(Event::Forwards(store.forwards()))?;
     let rt = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -431,9 +438,17 @@ impl Controller {
                     answers,
                 },
             ),
-            Command::LocalTunnel { pane, remote_port } => {
-                self.files(pane, FileOp::Tunnel(remote_port))
-            }
+            Command::LocalTunnel {
+                pane,
+                remote_port,
+                local_port,
+            } => self.files(
+                pane,
+                FileOp::Tunnel {
+                    remote_port,
+                    local_port,
+                },
+            ),
             Command::SocksTunnel { pane, enable } => self.files(pane, FileOp::Socks(enable)),
             Command::WatchMetrics { pane, enable } => self.files(pane, FileOp::Watch(enable)),
             Command::ListDir {
@@ -444,7 +459,9 @@ impl Controller {
             Command::OpenText { pane, doc, path } => {
                 self.files(pane, FileOp::OpenText { doc, path })
             }
-            Command::CheckText { pane, doc } => self.files(pane, FileOp::CheckText(doc)),
+            Command::CheckText { pane, doc, text } => {
+                self.files(pane, FileOp::CheckText { doc, text })
+            }
             Command::SaveText { pane, doc, text } => {
                 self.files(pane, FileOp::SaveText { doc, text })
             }
@@ -469,9 +486,12 @@ impl Controller {
                         Command::SaveMacro { name, body } => s.save_macro(name, body).map(|_| ()),
                         Command::DeleteMacro(id) => s.remove_macro(&id),
                         Command::SaveSettings(v) => s.save_settings(v),
+                        Command::SaveLayout(text) => s.save_layout(&text),
+                        Command::SaveForwards(text) => s.save_forwards(&text),
                         Command::SaveProfile { draft, password } => {
                             s.save_profile(draft, password).map(|_| ())
                         }
+                        Command::SaveGroup { drafts } => s.save_profiles(drafts).map(|_| ()),
                         Command::DeleteProfile(id) => s.delete_profile(&id),
                         Command::AddFolder(f) => s.add_folder(&f),
                         Command::RenameFolder { path, name } => s.rename_folder(&path, &name),

@@ -63,6 +63,7 @@ fn imported_rdp_domain_user_can_save_a_manual_password_and_resolution_then_reope
         host: p.host,
         port: p.port,
         username: p.username,
+        tags: Vec::new(),
     };
     store
         .save_profile(
@@ -322,6 +323,7 @@ fn legacy_export_shape_matches_source_contract_and_native_shape_is_unchanged() {
                 host: "host.invalid".into(),
                 port: 3390,
                 username: "some-user".into(),
+                tags: Vec::new(),
             },
             PasswordChange::Clear,
         )

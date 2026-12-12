@@ -33,6 +33,23 @@ fn open_blob(blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         Err(Error::VaultUnavailable)
     }
 }
+fn is_draft(p: &Path) -> Result<bool> {
+    let m = fs::symlink_metadata(p)?;
+    if !m.is_file() || storage::reparse(&m) {
+        return Ok(false);
+    }
+    let stem_ok = p
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.strip_prefix("draft-"))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()));
+    let ext_ok = matches!(
+        p.extension().and_then(|v| v.to_str()),
+        Some("txt" | "dpapi"),
+    );
+    Ok(stem_ok && ext_ok)
+}
+
 impl Store {
     /// A named, recoverable UTF-8 copy in the caller's user-private profile.
     /// The caller can remove this path only after the remote operation is acknowledged.
@@ -58,8 +75,14 @@ impl Store {
         if !m.is_dir() || storage::reparse(&m) {
             return Err(Error::InvalidStore);
         }
-        if fs::read_dir(&dir)?.take(32).count() >= 32 {
-            return Err(Error::Limit);
+        let mut count = 0usize;
+        for entry in fs::read_dir(&dir)? {
+            if is_draft(&entry?.path())? {
+                count += 1;
+                if count >= 32 {
+                    return Err(Error::Limit);
+                }
+            }
         }
         let payload = seal(bytes)?;
         if open_blob(&payload)?.as_slice() != bytes {
@@ -94,17 +117,7 @@ impl Store {
         let mut rows = Vec::new();
         for entry in fs::read_dir(dir)? {
             let p = entry?.path();
-            let m = fs::symlink_metadata(&p)?;
-            if m.is_file()
-                && !storage::reparse(&m)
-                && p.file_stem().and_then(|v| v.to_str()).is_some_and(|s| {
-                    s.starts_with("draft-") && s[6..].bytes().all(|c| c.is_ascii_alphanumeric())
-                })
-                && matches!(
-                    p.extension().and_then(|v| v.to_str()),
-                    Some("txt" | "dpapi")
-                )
-            {
+            if is_draft(&p)? {
                 rows.push(p);
             }
         }

@@ -28,6 +28,7 @@ PACK = load('portico_packager_preview', QA / 'package-windows-preview.py')
 ALL_GATES = object()
 
 
+@unittest.skipUnless(APPEARANCE.is_dir(), 'private appearance run not included in source archive')
 class AppearanceCases(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -167,6 +168,7 @@ class AppearanceCases(unittest.TestCase):
         self.rejected()
 
 
+@unittest.skipUnless(INTERACTIVE.parent.is_dir(), 'private SSH run not included in source archive')
 class InteractiveCases(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -336,6 +338,16 @@ class ReleaseSelection(unittest.TestCase):
         self.assertEqual(set(gates), {'terminal', 'rdp', 'appearance', 'interactive'})
         self.assertEqual(self.calls, ['terminal_evidence', 'rdp_evidence', 'appearance_evidence', 'interactive_evidence'])
 
+    def test_desktop_preview_keeps_all_window_requirements(self):
+        for revision in ('desktop-preview.4', 'desktop-preview.4-dev'):
+            with self.subTest(revision=revision):
+                with self.assertRaises(AssertionError):
+                    PACK.release_evidence(revision, self.args(), 'a' * 64)
+                self.calls.clear()
+                gates = PACK.release_evidence(revision, self.args(appearance_ui='a', interactive_ui='i'), 'a' * 64)
+                self.assertEqual(set(gates), {'terminal', 'rdp', 'appearance', 'interactive'})
+                self.assertEqual(len(self.calls), 4)
+
     def test_invalid_revision_is_rejected(self):
         with self.assertRaises(AssertionError):
             PACK.release_evidence('preview-r0', self.args(), 'a' * 64)
@@ -346,6 +358,7 @@ class R4BackwardCompatibility(unittest.TestCase):
 
     R4 = ROOT / 'artifacts/full-port/rdp-r4/reviewed-31d6790fa1-unpacked-targeted'
 
+    @unittest.skipUnless(R4.is_dir(), 'private r4 run not included in source archive')
     def test_real_r4_evidence_still_passes(self):
         report = json.loads((self.R4 / 'term/results.json').read_text('utf-8'))
         args = type('Args', (), {'terminal_ui': self.R4 / 'term/results.json',

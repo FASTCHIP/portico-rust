@@ -17,7 +17,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 SHA = re.compile(r'[a-f0-9]{64}')
-REVISION = re.compile(r'preview-r[1-9][0-9]*')
+REVISION = re.compile(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)')
 BACKSLASH = chr(92)
 
 def check(value, error):
@@ -36,7 +36,7 @@ def module(name, file):
 
 def revision_number(revision):
     check(isinstance(revision, str) and REVISION.fullmatch(revision), 'expected revision must look like preview-rN')
-    return int(revision.removeprefix('preview-r'))
+    return 5 if revision.startswith('desktop-preview.') else int(revision.removeprefix('preview-r'))
 
 def font_expectation():
     # Canonical Cantarell record and notice bytes from the audited asset the packager embeds.

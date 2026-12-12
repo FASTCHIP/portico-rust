@@ -9,6 +9,8 @@ use portico_model::{
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
+mod plan;
+
 #[derive(Default)]
 pub(crate) struct Secret {
     value: Zeroizing<String>,
@@ -197,6 +199,7 @@ pub(crate) struct ProfileForm {
     focus_name: bool,
     draft: ProfileDraft,
     port: String,
+    tags_text: String,
     original: Option<(String, u16, String, Protocol)>,
     original_gateway: Option<Box<portico_model::GatewayRef>>,
     mode: PasswordMode,
@@ -222,6 +225,7 @@ impl ProfileForm {
                         host: p.host,
                         port: p.port,
                         username: p.username,
+                        tags: p.tags,
                     },
                     binding,
                 )
@@ -239,10 +243,24 @@ impl ProfileForm {
                     host: String::new(),
                     port: 22,
                     username: String::new(),
+                    tags: Vec::new(),
                 },
                 None,
             ),
         };
+        Self::from_draft(draft, original, had_password)
+    }
+    /// A new profile that inherits the settings of an existing one: the
+    /// destination, the name and the password start empty.
+    pub fn from_template(meta: &ProfileMeta) -> Self {
+        Self::from_draft(plan::prefill_from(meta), None, false)
+    }
+    fn from_draft(
+        draft: ProfileDraft,
+        original: Option<(String, u16, String, Protocol)>,
+        had_password: bool,
+    ) -> Self {
+        let tags_text = draft.tags.join(", ");
         Self {
             focus_name: true,
             had_password,
@@ -250,6 +268,7 @@ impl ProfileForm {
             export: Default::default(),
             original_gateway: draft.gateway.clone(),
             port: draft.port.to_string(),
+            tags_text,
             draft,
             original,
             mode: PasswordMode::Keep,
@@ -314,7 +333,10 @@ impl ProfileForm {
                                 ui.selectable_value(&mut self.draft.protocol, Protocol::Rdp, "RDP");
                             });
                         if prior != self.draft.protocol {
-                            self.port = self.draft.protocol.default_port().to_string();
+                            // A user-chosen port survives a protocol switch; only a
+                            // foreign default (or an empty field) is replaced.
+                            let typed = self.port.trim().parse::<u16>().ok();
+                            self.port = plan::autofill_port(typed, self.draft.protocol).to_string();
                             self.draft.gateway = None;
                             self.draft.resolution = Default::default();
                             self.draft.rdp_options = Default::default();
@@ -343,13 +365,17 @@ impl ProfileForm {
                         );
                         ui.end_row();
                         field(ui, t("Папка", "Folder"), &mut self.draft.folder);
+                        field(ui, t("Метки", "Tags"), &mut self.tags_text).on_hover_text(t(
+                            "Через запятую или пробел, до 16 меток. Фильтр в списке: #метка",
+                            "Comma or space separated, up to 16 tags. Sidebar filter: #tag",
+                        ));
                         field(
                             ui,
                             t("Удалённый хост *", "Remote host *"),
                             &mut self.draft.host,
                         );
                         field(ui, t("Порт *", "Port *"), &mut self.port);
-                        if self.draft.protocol == Protocol::Telnet {
+                        if !plan::shows(self.draft.protocol, plan::FormField::Username) {
                             return;
                         }
                         field(
@@ -357,7 +383,7 @@ impl ProfileForm {
                             t("Пользователь *", "Username *"),
                             &mut self.draft.username,
                         );
-                        if self.draft.protocol == Protocol::Ssh {
+                        if plan::shows(self.draft.protocol, plan::FormField::SshGateway) {
                             ui.label(t("SSH-шлюз", "SSH gateway"));
                             let direct = t("Напрямую", "Direct");
                             let label = |p: &ProfileMeta| {
@@ -596,6 +622,8 @@ impl ProfileForm {
         {
             let mut draft = self.draft.clone();
             draft.port = port.expect("validated port");
+            // Same parser as the filter, so what the user types is what the list matches.
+            draft.tags = crate::app::parse_tags(&self.tags_text);
             for field in [
                 &mut draft.name,
                 &mut draft.folder,
@@ -623,6 +651,260 @@ impl ProfileForm {
         }
     }
 }
+
+/// Edit several saved connections at once. The dialog only collects a patch;
+/// `forms::plan::apply_group` validates and applies it to fresh drafts, and the
+/// store writes them in one transaction, so cancelling (or any error) leaves
+/// every profile untouched.
+pub(crate) struct GroupEditForm {
+    drafts: Vec<ProfileDraft>,
+    names: Vec<String>,
+    folder: String,
+    tags: String,
+    port: String,
+    /// Jump-host candidates: (profile id, reference, label). Empty when the
+    /// selection mixes protocols or offers no connection with a saved password.
+    gateways: Vec<(String, Box<portico_model::GatewayRef>, String)>,
+    gateway: Option<String>,
+    mixed: bool,
+    error: Option<plan::GroupEditError>,
+}
+
+fn draft_of(p: &ProfileMeta) -> ProfileDraft {
+    ProfileDraft {
+        icon: p.icon,
+        resolution: p.resolution,
+        rdp_options: p.rdp_options,
+        gateway: p.gateway.clone(),
+        id: Some(p.id.clone()),
+        name: p.name.clone(),
+        folder: p.folder.clone(),
+        protocol: p.protocol,
+        host: p.host.clone(),
+        port: p.port,
+        username: p.username.clone(),
+        tags: p.tags.clone(),
+    }
+}
+
+impl GroupEditForm {
+    pub fn new(selected: &[ProfileMeta], all: &[ProfileMeta]) -> Self {
+        let Some(first) = selected.first() else {
+            return Self {
+                drafts: Vec::new(),
+                names: Vec::new(),
+                folder: String::new(),
+                tags: String::new(),
+                port: String::new(),
+                gateways: Vec::new(),
+                gateway: None,
+                mixed: false,
+                error: Some(plan::GroupEditError::Empty),
+            };
+        };
+        let mixed = selected.iter().any(|p| p.protocol != first.protocol);
+        let uniform = first.protocol;
+        let gateways = if mixed || matches!(uniform, Protocol::Telnet) {
+            // A jump host is an SSH/RDP field; on a mixed group it would silently
+            // apply to Telnet profiles that cannot use it.
+            Vec::new()
+        } else {
+            all.iter()
+                .filter(|p| {
+                    p.protocol == uniform
+                        && p.has_password
+                        && p.gateway.is_none()
+                        && !selected.iter().any(|s| s.id == p.id)
+                })
+                .map(|p| {
+                    (
+                        p.id.clone(),
+                        portico_model::GatewayRef::from_profile(p),
+                        format!("{} · {}@{}:{}", p.name, p.username, p.host, p.port),
+                    )
+                })
+                .collect()
+        };
+        Self {
+            names: selected.iter().map(|p| p.name.clone()).collect(),
+            drafts: selected.iter().map(draft_of).collect(),
+            folder: String::new(),
+            tags: String::new(),
+            port: String::new(),
+            gateways,
+            gateway: None,
+            mixed,
+            error: None,
+        }
+    }
+
+    /// The patch the fields describe. Port text that is not a usable port is an
+    /// error rather than a silent "leave unchanged".
+    fn patch(&self) -> Result<plan::GroupPatch, plan::GroupEditError> {
+        let port = match self.port.trim() {
+            "" => None,
+            text => Some(match text.parse::<u16>() {
+                Ok(0) | Err(_) => return Err(plan::GroupEditError::InvalidPort),
+                Ok(port) => port,
+            }),
+        };
+        let gateway = self
+            .gateway
+            .as_ref()
+            .and_then(|id| self.gateways.iter().find(|(gid, _, _)| gid == id))
+            .map(|(_, reference, _)| reference.clone());
+        Ok(plan::GroupPatch {
+            folder: Some(self.folder.clone()),
+            tags_add: crate::app::parse_tags(&self.tags),
+            port,
+            gateway,
+        })
+    }
+
+    /// Drafts to save: the group patch applied atomically to every draft.
+    fn plan(&self) -> Result<Vec<ProfileDraft>, plan::GroupEditError> {
+        plan::apply_group(&self.drafts, &self.patch()?)
+    }
+
+    fn error_text(err: plan::GroupEditError, lang: Language) -> &'static str {
+        match err {
+            plan::GroupEditError::Empty => {
+                lang.text("Ни одна сессия не выбрана.", "No session is selected.")
+            }
+            plan::GroupEditError::InvalidTag => lang.text(
+                "Метка не может быть пустой или состоять только из #.",
+                "A tag cannot be empty or consist only of #.",
+            ),
+            plan::GroupEditError::InvalidPort => lang.text(
+                "Порт должен быть числом от 1 до 65535.",
+                "The port must be a number from 1 to 65535.",
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fields(&mut self, folder: &str, tags: &str, port: &str) {
+        self.folder = folder.to_owned();
+        self.tags = tags.to_owned();
+        self.port = port.to_owned();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gateway_candidates(&self) -> usize {
+        self.gateways.len()
+    }
+
+    /// Test hook: pick the jump host at `index` as the patch gateway.
+    #[cfg(test)]
+    pub(crate) fn choose_gateway(&mut self, index: usize) -> bool {
+        let Some((id, _, _)) = self.gateways.get(index) else {
+            return false;
+        };
+        self.gateway = Some(id.clone());
+        true
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, lang: Language) -> Option<Command> {
+        let t = |a, b| lang.text(a, b);
+        ui.heading(format!(
+            "{}: {}",
+            t("Групповая правка", "Group edit"),
+            self.drafts.len()
+        ));
+        let shown = self
+            .names
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.label(shown);
+        if self.names.len() > 6 {
+            ui.small(format!("{} +{}", t("и ещё", "and"), self.names.len() - 6));
+        }
+        ui.small(t(
+            "Пустое поле не меняет значение. Пароли и адреса не затрагиваются.",
+            "An empty field keeps the current value. Passwords and endpoints are untouched.",
+        ));
+        if self.mixed {
+            ui.small(t(
+                "Выбраны разные протоколы: шлюз и порт применяются ко всем выбранным.",
+                "Different protocols are selected: gateway and port apply to every selected entry.",
+            ));
+        }
+        egui::Grid::new("group-edit-fields")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                field(ui, t("Папка", "Folder"), &mut self.folder).on_hover_text(t(
+                    "Пусто — оставить прежнюю",
+                    "Empty keeps the current folder",
+                ));
+                field(ui, t("Добавить метки", "Add tags"), &mut self.tags).on_hover_text(t(
+                    "Через запятую или пробел; добавляются к существующим",
+                    "Comma or space separated; added to the existing tags",
+                ));
+                field(ui, t("Порт", "Port"), &mut self.port).on_hover_text(t(
+                    "Пусто — оставить прежний",
+                    "Empty keeps the current port",
+                ));
+                if !self.gateways.is_empty() {
+                    ui.label(t("Шлюз", "Gateway"));
+                    let direct = t("Не менять", "Leave unchanged");
+                    let current = self
+                        .gateway
+                        .as_ref()
+                        .and_then(|id| {
+                            self.gateways
+                                .iter()
+                                .find(|(gid, _, _)| gid == id)
+                                .map(|(_, _, label)| label.clone())
+                        })
+                        .unwrap_or_else(|| direct.into());
+                    ComboBox::from_id_salt("group-edit-gateway")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.gateway, None, direct);
+                            for (id, _, label) in &self.gateways {
+                                ui.selectable_value(
+                                    &mut self.gateway,
+                                    Some(id.clone()),
+                                    label.as_str(),
+                                );
+                            }
+                        });
+                    ui.end_row();
+                }
+            });
+        if let Some(err) = self.error {
+            warning(ui, Self::error_text(err, lang));
+        }
+        let dirty = !self.folder.trim().is_empty()
+            || !self.tags.trim().is_empty()
+            || !self.port.trim().is_empty()
+            || self.gateway.is_some();
+        if !dirty {
+            ui.small(t(
+                "Заполните хотя бы одно поле.",
+                "Fill in at least one field.",
+            ));
+        }
+        if ui
+            .add_enabled(dirty, Button::new(t("Применить", "Apply")))
+            .clicked()
+        {
+            match self.plan() {
+                Ok(drafts) => return Some(Command::SaveGroup { drafts }),
+                Err(err) => {
+                    self.error = Some(err);
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
 fn password_mode_name(mode: PasswordMode, lang: Language, protocol: Protocol) -> &'static str {
     match mode {
         PasswordMode::Keep => lang.text("Не менять", "Leave unchanged"),
@@ -719,6 +1001,8 @@ pub(crate) enum Dialog {
     About,
     Tools(crate::tools::Tool),
     Profile(ProfileForm),
+    /// Batch edit of the multi-selected connections.
+    GroupEdit(GroupEditForm),
     Accounts,
     Account(AccountForm),
     Settings(Settings),
@@ -757,6 +1041,11 @@ pub(crate) enum Dialog {
         name: Option<String>,
         local: crate::picker::Selection,
     },
+    /// Explicit consent for a content-free session journal of one SSH pane.
+    Journal {
+        pane: u64,
+        consent: bool,
+    },
 }
 
 pub(crate) enum DialogAction {
@@ -768,8 +1057,23 @@ pub(crate) enum DialogAction {
     Close,
     Open(Dialog),
     Send(Command),
+    /// Start recording the pane's session; the consent checkbox was ticked.
+    JournalStart(u64),
+    /// Stop recording and close the journal file.
+    JournalStop(u64),
     Settings(Settings),
     ConnectTelnet(ProfileMeta),
+    /// One edit of the saved tunnel rules; applied by the workspace, which
+    /// persists the list only after the store delivered its record.
+    Forwards(ForwardsEdit),
+}
+
+/// What the tunnel dialog may change in the saved rule list. Nothing here
+/// starts a session: the dialog sends `Command::LocalTunnel` separately.
+pub(crate) enum ForwardsEdit {
+    Add(portico_model::ForwardRule),
+    Remove(String),
+    ToggleAuto(String),
 }
 
 /// Mirrors the profile store's rules for one folder segment so the dialog does
@@ -983,4 +1287,200 @@ pub(crate) fn warning(ui: &mut egui::Ui, text: &str) {
     } else {
         Color32::from_rgb(160, 28, 28)
     }));
+}
+
+#[cfg(test)]
+mod group_edit_tests {
+    use super::*;
+
+    fn meta(
+        id: &str,
+        name: &str,
+        protocol: Protocol,
+        port: u16,
+        has_password: bool,
+    ) -> ProfileMeta {
+        ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
+            gateway: None,
+            tags: Vec::new(),
+            id: id.into(),
+            name: name.into(),
+            folder: "Сеансы".into(),
+            protocol,
+            host: "fixture.invalid".into(),
+            port,
+            username: "fixture".into(),
+            has_password,
+        }
+    }
+
+    #[test]
+    fn empty_selection_is_refused_before_anything_is_built() {
+        let form = GroupEditForm::new(&[], &[]);
+        assert_eq!(form.gateway_candidates(), 0);
+        assert_eq!(form.plan(), Err(plan::GroupEditError::Empty));
+    }
+
+    #[test]
+    fn port_text_outside_one_to_65535_is_an_error_not_a_silent_skip() {
+        let selected = [meta("p1", "Первый", Protocol::Ssh, 22, true)];
+        for text in ["0", "65536", "70000", "-1", "22a", "0x16", "  -"] {
+            let mut form = GroupEditForm::new(&selected, &selected);
+            form.set_fields("", "", text);
+            assert_eq!(
+                form.plan(),
+                Err(plan::GroupEditError::InvalidPort),
+                "port text {text:?} must be refused"
+            );
+        }
+        // The boundaries themselves are accepted, and surrounding blanks are trimmed.
+        for (text, expected) in [("1", 1), ("65535", 65535), ("  2222  ", 2222)] {
+            let mut form = GroupEditForm::new(&selected, &selected);
+            form.set_fields("", "", text);
+            let drafts = form.plan().expect("valid port");
+            assert_eq!(drafts[0].port, expected, "port text {text:?}");
+        }
+    }
+
+    #[test]
+    fn blank_fields_leave_every_draft_byte_identical() {
+        let selected = [
+            meta("p1", "Первый", Protocol::Ssh, 22, true),
+            meta("p2", "Второй", Protocol::Rdp, 3389, false),
+        ];
+        let mut form = GroupEditForm::new(&selected, &selected);
+        form.set_fields("", "", "");
+        let fresh = GroupEditForm::new(&selected, &selected);
+        assert_eq!(form.plan().unwrap().len(), 2);
+        let drafted = form.plan().unwrap();
+        let expected = fresh.plan().unwrap();
+        assert_eq!(drafted, expected);
+        // Nothing in the dialog rewrote the source metadata.
+        assert_eq!(selected[0].folder, "Сеансы");
+        assert!(selected[0].tags.is_empty());
+    }
+
+    #[test]
+    fn plan_applies_the_patch_to_every_selected_profile() {
+        let selected = [
+            meta("p1", "Первый", Protocol::Ssh, 22, true),
+            meta("p2", "Второй", Protocol::Ssh, 2022, true),
+        ];
+        let mut form = GroupEditForm::new(&selected, &selected);
+        form.set_fields(" Сеансы/Лаб ", "#Смена, база", "2200");
+        let drafts = form.plan().expect("valid group patch");
+        assert_eq!(drafts.len(), 2);
+        for (index, draft) in drafts.iter().enumerate() {
+            let source = &selected[index];
+            assert_eq!(draft.id.as_deref(), Some(source.id.as_str()));
+            assert_eq!(draft.name, source.name);
+            assert_eq!(draft.username, source.username);
+            assert_eq!(draft.host, source.host);
+            assert_eq!(draft.folder, "Сеансы/Лаб");
+            assert_eq!(draft.port, 2200);
+            assert_eq!(draft.tags, vec!["смена".to_string(), "база".to_string()]);
+        }
+    }
+
+    #[test]
+    fn gateway_candidates_need_one_protocol_and_a_saved_password() {
+        let ssh = meta("p1", "Первый", Protocol::Ssh, 22, true);
+        let ssh_with_password = meta("p2", "Шлюз", Protocol::Ssh, 22, true);
+        let ssh_without = meta("p3", "Без пароля", Protocol::Ssh, 22, false);
+        let rdp = meta("p4", "RDP", Protocol::Rdp, 3389, true);
+        let telnet = meta("p5", "Telnet", Protocol::Telnet, 23, false);
+
+        let all = [
+            ssh.clone(),
+            ssh_with_password.clone(),
+            ssh_without.clone(),
+            rdp.clone(),
+            telnet.clone(),
+        ];
+        // Uniform SSH: the other SSH profile with a saved password is offered once.
+        let form = GroupEditForm::new(std::slice::from_ref(&ssh), &all);
+        assert_eq!(form.gateway_candidates(), 1);
+        // A mixed selection offers no jump host at all: it would not apply to every entry.
+        let form = GroupEditForm::new(&[ssh.clone(), rdp.clone()], &all);
+        assert_eq!(form.gateway_candidates(), 0);
+        // Telnet has no jump-host field.
+        let form = GroupEditForm::new(&[telnet], &all);
+        assert_eq!(form.gateway_candidates(), 0);
+        // Uniform RDP with a second RDP profile carrying a password: still one candidate.
+        let other_rdp = meta("p6", "RDP-шлюз", Protocol::Rdp, 3389, true);
+        let all_rdp = [rdp.clone(), other_rdp];
+        let form = GroupEditForm::new(std::slice::from_ref(&rdp), &all_rdp);
+        assert_eq!(form.gateway_candidates(), 1);
+        // A selected profile never offers itself.
+        let form = GroupEditForm::new(&[ssh_with_password], &[ssh_without]);
+        assert_eq!(form.gateway_candidates(), 0);
+    }
+
+    #[test]
+    fn a_chosen_gateway_reaches_every_draft() {
+        let selected = [
+            meta("p1", "Первый", Protocol::Rdp, 3389, true),
+            meta("p2", "Второй", Protocol::Rdp, 3390, true),
+        ];
+        let gateway = meta("gw", "Шлюз", Protocol::Rdp, 3389, true);
+        let mut form = GroupEditForm::new(&selected, &[selected.as_slice(), &[gateway]].concat());
+        assert_eq!(form.gateway_candidates(), 1);
+        assert!(form.choose_gateway(0));
+        assert!(!form.choose_gateway(9));
+
+        let drafts = form.plan().expect("gateway patch");
+        assert_eq!(drafts.len(), 2);
+        for draft in &drafts {
+            let applied = draft.gateway.as_deref().expect("gateway applied");
+            assert_eq!(applied.id, "gw");
+            assert_eq!(applied.host, "fixture.invalid");
+        }
+        // The selected metadata keeps no gateway: only the drafts carry the patch.
+        assert!(selected.iter().all(|p| p.gateway.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod template_form_tests {
+    use super::*;
+
+    fn template() -> ProfileMeta {
+        ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
+            gateway: None,
+            tags: vec!["prod".into()],
+            id: "template-1".into(),
+            name: "Образец".into(),
+            folder: "Сеансы".into(),
+            protocol: Protocol::Ssh,
+            host: "fixture.invalid".into(),
+            port: 2222,
+            username: "qa".into(),
+            has_password: true,
+        }
+    }
+
+    #[test]
+    fn template_form_does_not_reuse_the_destination_or_the_password() {
+        let form = ProfileForm::from_template(&template());
+        // No `original` binding: saving creates a new profile instead of
+        // overwriting the template.
+        assert_eq!(form.original, None);
+        assert!(!form.had_password, "the password is never inherited");
+        assert_eq!(form.draft.id, None);
+        assert_eq!(form.draft.name, "");
+        assert_eq!(form.draft.host, "");
+        // The settings are inherited.
+        assert_eq!(form.draft.username, "qa");
+        assert_eq!(form.draft.port, 2222);
+        assert_eq!(form.port, "2222");
+        assert_eq!(form.draft.folder, "Сеансы");
+        assert_eq!(form.draft.tags, vec!["prod".to_string()]);
+        assert_eq!(form.tags_text, "prod");
+    }
 }

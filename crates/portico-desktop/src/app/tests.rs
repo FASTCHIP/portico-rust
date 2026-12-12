@@ -20,6 +20,7 @@ pub(super) fn fixture() -> (PorticoApp, Sender<Event>, Receiver<Command>) {
         port: 22,
         username: "qa".into(),
         has_password: true,
+        tags: Vec::new(),
     };
     let snapshot = Snapshot {
         profiles: vec![ssh],
@@ -118,6 +119,7 @@ fn bounded_ui_key_release_cancels_only_its_rdp_pane_and_window_drop_shuts_down()
             port: 3389,
             username: "qa".into(),
             has_password: false,
+            tags: Vec::new(),
         }],
         ..Default::default()
     }));
@@ -2106,6 +2108,7 @@ fn folder_helpers_count_the_subtree_and_move_the_selection() {
         port: 22,
         username: "qa".into(),
         has_password: false,
+        tags: Vec::new(),
     };
     let folders = vec!["Empty".to_string()];
     let profiles = vec![
@@ -2182,6 +2185,7 @@ fn socks_dialog_controls_only_its_own_pane_proxy() {
     app.dialog = Some(Dialog::Tools(Tool::Tunnel {
         pane,
         port: String::new(),
+        local: String::new(),
     }));
     frame(&mut app, &ctx, 0.3, vec![]);
     let shown = frame(&mut app, &ctx, 0.35, vec![]);
@@ -2214,6 +2218,7 @@ fn socks_dialog_controls_only_its_own_pane_proxy() {
     app.dialog = Some(Dialog::Tools(Tool::Tunnel {
         pane,
         port: String::new(),
+        local: String::new(),
     }));
     frame(&mut app, &ctx, 0.55, vec![]);
     let shown = frame(&mut app, &ctx, 0.6, vec![]);
@@ -2249,6 +2254,7 @@ fn socks_start_is_disabled_before_the_pane_is_connected() {
     app.dialog = Some(Dialog::Tools(Tool::Tunnel {
         pane,
         port: String::new(),
+        local: String::new(),
     }));
     frame(&mut app, &ctx, 0.15, vec![]);
     let shown = frame(&mut app, &ctx, 0.2, vec![]);
@@ -2332,6 +2338,7 @@ fn diagnostics_reports_rdp_numbers_as_unavailable_not_zero() {
             port: 3389,
             username: "qa".into(),
             has_password: false,
+            tags: Vec::new(),
         }],
         ..Default::default()
     }));
@@ -2619,4 +2626,231 @@ fn sftp_arrows_select_rows_and_enter_opens_them() {
         "Enter must open the row through the same path as a double click"
     );
     assert_eq!(app.ws.editors.len(), 1);
+}
+
+#[test]
+fn tree_end_arrow_up_and_home_walk_a_thousand_rows_without_connecting() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    let base = app.ws.snapshot.profiles[0].clone();
+    app.ws.snapshot.profiles = (0..1000)
+        .map(|i| ProfileMeta {
+            id: format!("row-{i:04}"),
+            name: format!("Session {i:04}"),
+            ..base.clone()
+        })
+        .collect();
+    let first = frame(&mut app, &ctx, 0.1, vec![]);
+    assert!(
+        inspect(&first)
+            .0
+            .iter()
+            .filter(|(s, _)| s.starts_with("Session "))
+            .count()
+            < 100
+    );
+    click_at(&mut app, &ctx, 0.2, label(&first, "Session 0000"));
+    assert_eq!(app.ws.selected.as_deref(), Some("row-0000"));
+    while commands.try_recv().is_ok() {}
+
+    frame(&mut app, &ctx, 0.3, plain_key(Key::End));
+    frame(&mut app, &ctx, 0.36, vec![]);
+    let last = frame(&mut app, &ctx, 0.4, vec![]);
+    assert_eq!(app.ws.selected.as_deref(), Some("row-0999"));
+    assert_eq!(app.folder, "Ops/Unix");
+    assert!(
+        has_text(&last, "Session 0999"),
+        "End must scroll to the tail"
+    );
+
+    frame(&mut app, &ctx, 0.5, plain_key(Key::ArrowUp));
+    let previous = frame(&mut app, &ctx, 0.6, vec![]);
+    assert_eq!(app.ws.selected.as_deref(), Some("row-0998"));
+    assert!(has_text(&previous, "Session 0998"));
+
+    frame(&mut app, &ctx, 0.7, plain_key(Key::Home));
+    frame(&mut app, &ctx, 0.76, vec![]);
+    let head = frame(&mut app, &ctx, 0.8, vec![]);
+    assert_eq!(app.ws.selected, None, "Home lands on the first folder row");
+    assert_eq!(app.folder, "Ops");
+    assert!(
+        has_text(&head, "Session 0000"),
+        "Home must scroll back to top"
+    );
+
+    assert!(commands.try_iter().next().is_none());
+}
+
+#[test]
+fn ctrl_k_opens_search_on_home_but_preserves_terminal_input() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    let ctrl_k = |repeat| egui::Event::Key {
+        key: Key::K,
+        modifiers: egui::Modifiers::CTRL,
+        physical_key: Some(Key::K),
+        pressed: true,
+        repeat,
+    };
+    frame(&mut app, &ctx, 0., vec![]);
+    app.sidebar = false;
+    frame(&mut app, &ctx, 0.1, vec![ctrl_k(false)]);
+    assert!(app.sidebar && ctx.memory(|m| m.has_focus(egui::Id::new("session-filter"))));
+    frame(&mut app, &ctx, 0.3, vec![egui::Event::Text("QA".into())]);
+    assert_eq!(app.query, "QA");
+    assert!(commands.try_recv().is_err());
+    app.sidebar = false;
+    frame(&mut app, &ctx, 0.35, vec![ctrl_k(true)]);
+    assert!(!app.sidebar);
+    let mut release = ctrl_k(false);
+    if let egui::Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    frame(&mut app, &ctx, 0.36, vec![release]);
+    app.ws.local();
+    app.sidebar = false;
+    frame(&mut app, &ctx, 0.4, vec![ctrl_k(false)]);
+    assert!(!app.sidebar);
+}
+
+#[test]
+fn closing_a_connected_pane_keeps_the_session_duration() {
+    let (mut app, _events, _commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.pick_profile("ssh-1", true);
+    let pane = app.ws.active.expect("active pane");
+    app.ws.event(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    });
+    app.ws.close(pane);
+    let ms = app
+        .ws
+        .durations
+        .get("ssh-1")
+        .expect("a connected session records its duration");
+    assert!(ms < 60_000, "the fixture closes immediately: {ms} ms");
+}
+
+#[test]
+fn closing_a_pane_that_never_connected_records_no_duration() {
+    let (mut app, _events, _commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.pick_profile("ssh-1", true);
+    let pane = app.ws.active.expect("active pane");
+    app.ws.event(Event::State {
+        pane,
+        stage: Stage::Failed,
+        message: "refused".into(),
+    });
+    app.ws.close(pane);
+    assert_eq!(app.ws.durations.get("ssh-1"), None);
+}
+
+#[test]
+fn saved_forward_rules_autostart_one_rule_per_kind_on_connect() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.pick_profile("ssh-1", true);
+    let pane = app.ws.active.expect("active pane");
+    while commands.try_recv().is_ok() {}
+    // Two local rules and one socks rule are all marked auto-start; the
+    // transport runs one tunnel of each kind, so only the first local rule
+    // may be started.
+    let text = "portico-forward;1\nrule-a local a 1 2201 2201 127.0.0.1\nrule-b local b 1 2202 2202 127.0.0.1\nrule-c socks c 1 1080 0\n";
+    app.ws.event(Event::Forwards(text.to_string()));
+    app.ws.event(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    });
+    let mut locals = vec![];
+    let mut socks = 0;
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            Command::LocalTunnel {
+                pane: p,
+                remote_port,
+                local_port,
+            } => locals.push((p, remote_port, local_port)),
+            Command::SocksTunnel { pane: p, enable } => {
+                assert_eq!(p, pane);
+                assert!(enable);
+                socks += 1;
+            }
+            Command::Resize { .. } | Command::ListDir { .. } => {}
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+    assert_eq!(locals, vec![(pane, Some(2201), Some(2201))]);
+    assert_eq!(socks, 1, "one SOCKS proxy per pane");
+}
+
+#[test]
+fn forward_edits_wait_for_the_stored_list_and_never_rewrite_a_foreign_file() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    while commands.try_recv().is_ok() {}
+    let rule = portico_model::ForwardRule::new(
+        "fwd-1",
+        portico_model::ForwardKind::Local,
+        "db",
+        false,
+        2222,
+        2201,
+        "127.0.0.1",
+    )
+    .expect("valid rule");
+    // No record has been delivered yet: a click must not write an empty list
+    // over the rules this process has never read.
+    app.ws
+        .forwards_edit(crate::forms::ForwardsEdit::Add(rule.clone()));
+    assert!(
+        commands.try_recv().is_err(),
+        "nothing is written before the store delivers its record"
+    );
+    assert!(!app.ws.notice.is_empty());
+
+    app.ws.event(Event::Forwards(String::new()));
+    app.ws.forwards_edit(crate::forms::ForwardsEdit::Add(rule));
+    let saved = match commands.try_recv() {
+        Ok(Command::SaveForwards(text)) => text,
+        other => panic!("expected SaveForwards, got {other:?}"),
+    };
+    assert!(
+        saved.contains("fwd-1 local db 0 2222 2201 127.0.0.1"),
+        "{saved}"
+    );
+
+    // A file this client cannot parse is shown read-only and never rewritten:
+    // adding a rule to it must not produce a save of the (empty) list this
+    // process managed to parse out of a foreign file.
+    app.ws.event(Event::Forwards("hello\n".to_string()));
+    app.ws.forwards_edit(crate::forms::ForwardsEdit::Add(
+        portico_model::ForwardRule::new(
+            "fwd-2",
+            portico_model::ForwardKind::Socks,
+            "proxy",
+            false,
+            1080,
+            0,
+            "",
+        )
+        .expect("valid rule"),
+    ));
+    assert!(
+        commands.try_recv().is_err(),
+        "an unreadable file is never rewritten"
+    );
+    assert!(
+        app.ws.notice.contains("не читается") || app.ws.notice.contains("unreadable"),
+        "the refusal is explained: {}",
+        app.ws.notice
+    );
 }

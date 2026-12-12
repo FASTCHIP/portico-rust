@@ -146,6 +146,7 @@ fn interactive_open_and_replies_are_isolated_bounded_and_redacted() {
             port: 22,
             username: "local".into(),
             has_password: true,
+            tags: Vec::new(),
         },
     };
     let answer = |pane, n: usize| Command::AnswerInteractive {

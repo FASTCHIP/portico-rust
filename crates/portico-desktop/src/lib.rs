@@ -24,7 +24,7 @@ mod terminal;
 mod tools;
 mod ui_fonts;
 mod vt;
-pub use app::{PorticoApp, run};
+pub use app::{PorticoApp, run, run_with};
 
 fn rgb(c: u32) -> eframe::egui::Color32 {
     eframe::egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)

@@ -27,9 +27,9 @@ portico-desktop = { path = "../portico-desktop", optional = true }
 portico-profiles = { path = "../portico-profiles" }
 portico-ssh = { path = "../portico-ssh" }
 portico-terminal = { path = "../portico-terminal" }
-tokio = { version = "=1.54.1", features = ["time", "net", "sync", "macros", "rt-multi-thread", "io-util"] }
+tokio = { version = "=1.54.2", features = ["time", "net", "sync", "macros", "rt-multi-thread", "io-util"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 vt100 = "=0.18.1"

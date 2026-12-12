@@ -5,15 +5,34 @@ use portico_model::{
     interchange::{Operation, ResultEvent},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
+mod forwards;
+mod history;
 mod interactive;
+mod layout;
 mod panes;
+mod selection;
 mod tree;
+pub(crate) use forwards::SavedForwards;
+pub(crate) use history::{Durations, human_duration};
 pub(crate) use panes::{Group, Split};
+pub(crate) use selection::ClickMods;
+
+/// How many last-known session durations the Home view keeps.
+const DURATION_LIMIT: usize = 8;
+
+/// A connection that has not been closed yet: which profile it belongs to and
+/// how long it has been open. Only a session that reached `Connected` is timed,
+/// so a failed attempt never shows up as a "duration".
+struct SessionStart {
+    profile: String,
+    since: Instant,
+    connected: bool,
+}
 
 pub(crate) struct Tab {
     pub id: PaneId,
@@ -24,23 +43,85 @@ pub(crate) struct Tab {
     pub content: Content,
     pub sftp: Sftp,
     pub metrics: Option<portico_model::MetricsState>,
+    /// Content-free session journal; `Some` only after explicit consent.
+    pub journal: Option<portico_model::SessionJournal>,
+    /// This pane's terminal appearance: the saved settings as a base plus the
+    /// deviations the user set for this session only.
+    pub style: portico_terminal::style::SessionStyle,
     interactive: Option<interactive::Login>,
+}
+
+/// Saved settings are the base appearance of every new session. A value the
+/// interface no longer offers is replaced by the default size, never clamped,
+/// so a session never renders a font the user cannot choose.
+fn base_appearance(settings: &Settings) -> portico_terminal::style::Appearance {
+    use portico_terminal::style::{Appearance, FONT_SIZES, Theme};
+    let theme = match settings.theme {
+        portico_model::Theme::Light => Theme::Light,
+        portico_model::Theme::Dark => Theme::Dark,
+        portico_model::Theme::BlackGreen => Theme::BlackGreen,
+    };
+    let font_size = if FONT_SIZES.contains(&settings.font_size) {
+        settings.font_size
+    } else {
+        Appearance::default().font_size
+    };
+    Appearance {
+        font_size,
+        theme,
+        copy_on_select: settings.copy_on_select,
+        ..Appearance::default()
+    }
 }
 
 pub(crate) enum Content {
     Terminal(Box<crate::vt::Terminal>),
     Desktop(crate::rdp_view::Desktop),
+    /// A pane restored from a saved layout: it holds no session and renders a
+    /// placeholder plus an explicit Connect button until the user asks for one.
+    Empty,
 }
 
 impl Tab {
+    /// The appearance a new or restored pane starts from. Restored panes hold no
+    /// session, so they take the current settings as their base.
+    fn new_style(settings: &Settings) -> portico_terminal::style::SessionStyle {
+        portico_terminal::style::SessionStyle::new(base_appearance(settings))
+    }
     pub fn term_mut(&mut self) -> Option<&mut crate::vt::Terminal> {
         match &mut self.content {
             Content::Terminal(term) => Some(term),
-            Content::Desktop(_) => None,
+            Content::Desktop(_) | Content::Empty => None,
         }
     }
     pub fn is_searching(&self) -> bool {
         matches!(&self.content, Content::Terminal(term) if term.find.is_some())
+    }
+
+    /// Starts a content-free journal for this pane.
+    ///
+    /// A file is created only when the user consented and `limit_entries` is
+    /// non-zero; otherwise `Open(None)` leaves the pane without a journal.
+    /// Returns `Ok(false)` when the pane is already recording.
+    pub fn start_journal(
+        &mut self,
+        path: &std::path::Path,
+        consent: bool,
+        limit_entries: usize,
+    ) -> std::io::Result<bool> {
+        if self.journal.is_some() {
+            return Ok(false);
+        }
+        self.journal = portico_model::SessionJournal::open(path, consent, limit_entries)?;
+        Ok(self.journal.is_some())
+    }
+
+    /// Closes the journal, if any, with a normalized reason.
+    pub fn stop_journal(&mut self, reason: &str) {
+        if let Some(journal) = self.journal.as_mut() {
+            journal.stop(reason);
+            self.journal = None;
+        }
     }
 
     pub fn connected_ssh(&self) -> bool {
@@ -109,18 +190,45 @@ pub(crate) struct Workspace {
     pub editors: Vec<crate::editor::Editor>,
     pub exchange: crate::exchange::Exchange,
     pub snapshot: Snapshot,
+    pub book_epoch: u64,
     pub ready: bool,
     pub offline: bool,
     pub tabs: Vec<Tab>,
     pub groups: Vec<Group>,
     pub active: Option<PaneId>,
     pub selected: Option<String>,
+    /// Ordered multi-row selection for the sidebar (Ctrl/Shift click). `selected`
+    /// stays the active row so every single-row action keeps working.
+    pub selection: selection::Selection,
     pub recent: Vec<String>,
+    /// Last-known session duration per profile, shown on Home.
+    pub durations: Durations,
+    /// Saved SSH forward rules from the profile store, edited in the tunnel
+    /// dialog. Nothing is written until the store has delivered its record.
+    pub forwards: SavedForwards,
+    /// Open connections that are still timing, keyed by pane.
+    sessions: HashMap<PaneId, SessionStart>,
     pub notice: String,
     pub challenges: VecDeque<Challenge>,
     pub geometry: (u16, u16),
+    /// Last layout record handed to the backend; skips redundant writes.
+    layout_saved: String,
+    /// Set by every structural change; the UI frame flushes it through `sync_layout`.
+    layout_dirty: bool,
+    /// The backend has reported its stored layout. Until then a write could
+    /// clobber a record we never read, so nothing is persisted.
+    layout_ready: bool,
+    /// The saved arrangement is applied at most once per process.
+    restored: bool,
     next_id: u64,
+    /// Where session journals may be written; `None` disables recording
+    /// entirely (for example when the caller has no private directory).
+    journal_dir: Option<std::path::PathBuf>,
 }
+
+/// Upper bound on journal records for one pane: a runaway session stops itself
+/// instead of filling the disk.
+const JOURNAL_LIMIT: usize = 4096;
 
 impl Workspace {
     pub fn new(tx: impl Into<CommandSink>, rx: Receiver<Event>) -> Self {
@@ -130,18 +238,87 @@ impl Workspace {
             editors: Vec::new(),
             exchange: crate::exchange::Exchange::default(),
             snapshot: Snapshot::default(),
+            book_epoch: 0,
             ready: false,
             offline: false,
             tabs: vec![],
             groups: vec![],
             active: None,
             selected: None,
+            selection: selection::Selection::default(),
             recent: vec![],
+            durations: Durations::default(),
+            forwards: SavedForwards::default(),
+            sessions: HashMap::new(),
             notice: String::new(),
             challenges: VecDeque::new(),
             geometry: (80, 24),
+            layout_saved: String::new(),
+            layout_dirty: false,
+            layout_ready: false,
+            restored: false,
             next_id: 0,
+            journal_dir: None,
         }
+    }
+
+    /// Enables session recording into `dir`. The directory itself is created on
+    /// the first journal, so a workspace without recording consent (or without
+    /// a private profile directory) never touches the filesystem.
+    pub fn set_journal_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.journal_dir = dir;
+    }
+
+    /// Whether this workspace may record a session at all.
+    pub fn can_record(&self) -> bool {
+        self.journal_dir.is_some()
+    }
+
+    /// Starts a content-free journal for `pane`.
+    ///
+    /// Consent is the caller's: this method is only reachable from the
+    /// consent dialog, and the model refuses to create a file without it.
+    /// The file name carries the pane and the Unix time, so an existing
+    /// journal is never overwritten.
+    pub fn start_journal(&mut self, pane: PaneId) -> Result<(), String> {
+        let Some(dir) = self.journal_dir.clone() else {
+            return Err("Журнал недоступен: нет каталога профиля".into());
+        };
+        if !self.tab(pane).is_some_and(|tab| tab.connected_ssh()) {
+            return Err("Журнал доступен только для активного SSH-терминала".into());
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Каталог журнала: {e}"))?;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("pane-{pane}-{secs}.journal"));
+        let Some(tab) = self.tab_mut(pane) else {
+            return Ok(());
+        };
+        match tab.start_journal(&path, true, JOURNAL_LIMIT) {
+            Ok(true) => {
+                if let Some(journal) = tab.journal.as_mut() {
+                    journal.started();
+                }
+                Ok(())
+            }
+            Ok(false) => Err("Запись этой панели уже идёт".into()),
+            Err(e) => Err(format!("Журнал не создан: {e}")),
+        }
+    }
+
+    /// Stops recording for `pane`; the reason is normalized by the model, so
+    /// free text never reaches the file.
+    pub fn stop_journal(&mut self, pane: PaneId, reason: &str) {
+        if let Some(tab) = self.tab_mut(pane) {
+            tab.stop_journal(reason);
+        }
+    }
+
+    /// Whether `pane` is recording right now.
+    pub fn recording(&self, pane: PaneId) -> bool {
+        self.tab(pane).is_some_and(|tab| tab.journal.is_some())
     }
     fn id(&mut self) -> u64 {
         self.next_id = self
@@ -176,9 +353,16 @@ impl Workspace {
         match self.tx.send(command) {
             Ok(()) => {
                 if let Some((pane, len)) = input
-                    && let Some(term) = self.tab_mut(pane).and_then(Tab::term_mut)
+                    && let Some(tab) = self.tab_mut(pane)
                 {
-                    term.count_input(len);
+                    // The journal counts bytes, never their content: `input`
+                    // takes a length only, so terminal text cannot reach it.
+                    if let Some(journal) = tab.journal.as_mut() {
+                        journal.input(len);
+                    }
+                    if let Some(term) = tab.term_mut() {
+                        term.count_input(len);
+                    }
                 }
                 return true;
             }
@@ -323,6 +507,26 @@ impl Workspace {
     }
     pub fn pick(&mut self, id: &str) {
         self.selected = Some(id.to_owned());
+        self.selection.click(&[], id, ClickMods::default());
+    }
+    /// Ctrl/Shift click over the row order drawn this frame. The active id follows
+    /// the click so single-row actions (edit, delete) act on what was pressed.
+    pub fn pick_click(&mut self, visible: &[String], id: &str, mods: ClickMods) {
+        self.selection.click(visible, id, mods);
+        self.selected = self.selection.active().map(str::to_owned);
+    }
+    /// Drop the whole row selection (folder pick, deletion, Escape).
+    pub fn unpick(&mut self) {
+        self.selected = None;
+        self.selection.clear();
+    }
+    /// Saved connections covered by the multi-selection, in selection order.
+    pub fn selected_profiles(&self) -> Vec<&ProfileMeta> {
+        self.selection
+            .ids()
+            .iter()
+            .filter_map(|id| self.snapshot.profiles.iter().find(|p| &p.id == id))
+            .collect()
     }
     pub fn connect(&mut self) {
         if let Some(profile) = self
@@ -360,9 +564,15 @@ impl Workspace {
             return;
         };
         if let Some(p) = &profile {
-            self.recent.retain(|id| id != &p.id);
-            self.recent.insert(0, p.id.clone());
-            self.recent.truncate(8);
+            history::push_recent(&mut self.recent, &p.id, 8);
+            self.sessions.insert(
+                pane,
+                SessionStart {
+                    profile: p.id.clone(),
+                    since: Instant::now(),
+                    connected: false,
+                },
+            );
         }
         self.groups.push(Group {
             id: pane,
@@ -373,13 +583,18 @@ impl Workspace {
             interactive,
         });
         self.set_active(Some(pane));
+        self.layout_dirty = true;
     }
     pub fn set_active(&mut self, next: Option<PaneId>) {
         if self.active != next {
             if let Some(previous) = self.active {
+                if let Some(term) = self.tab_mut(previous).and_then(Tab::term_mut) {
+                    term.mouse.deactivate();
+                }
                 self.release_rdp(previous);
             }
             self.active = next;
+            self.layout_dirty = true;
         }
     }
     pub fn release_rdp(&mut self, pane: PaneId) {
@@ -498,6 +713,8 @@ impl Workspace {
             },
             sftp: Sftp::default(),
             metrics: None,
+            journal: None,
+            style: Tab::new_style(&self.snapshot.settings),
             interactive: interactive.then(interactive::Login::default),
         });
         Some(pane)
@@ -506,7 +723,20 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == pane) else {
             return;
         };
-        let tab = self.tabs.remove(index);
+        let mut tab = self.tabs.remove(index);
+        // A closing pane ends its journal with a normalized reason; the model
+        // writes `X disconnect` and closes the file.
+        tab.stop_journal("disconnect");
+        if let Some(session) = self.sessions.remove(&pane)
+            && session.connected
+        {
+            // Only a session that actually connected has a duration worth showing.
+            self.durations.record(
+                &session.profile,
+                session.since.elapsed().as_millis(),
+                DURATION_LIMIT,
+            );
+        }
         self.challenges.retain(|c| c.pane() != pane);
         if !tab.ended() {
             self.send(Command::Close(pane));
@@ -525,10 +755,79 @@ impl Workspace {
         if self.active == Some(pane) {
             self.set_active(fallback.or_else(|| self.groups.last().map(|g| g.focus)));
         }
+        self.layout_dirty = true;
     }
     pub fn settings(&mut self, settings: Settings) {
         if self.send(Command::SaveSettings(settings.clone())) {
             self.snapshot.settings = settings;
+        }
+    }
+    /// Applies one edit of the saved tunnel rules and persists the new list.
+    ///
+    /// The order matters: an unreadable file is never rewritten, and a record
+    /// the store has not delivered yet is never replaced by an empty list.
+    pub fn forwards_edit(&mut self, edit: crate::forms::ForwardsEdit) {
+        use crate::forms::ForwardsEdit;
+        let language = self.snapshot.settings.language;
+        if !self.forwards.loaded() {
+            self.notice = language
+                .text(
+                    "Хранилище ещё не вернуло список туннелей; изменение не сохранено.",
+                    "The store has not delivered the tunnel list yet; nothing was saved.",
+                )
+                .into();
+            return;
+        }
+        if !self.forwards.readable() {
+            self.notice = language
+                .text(
+                    "Файл сохранённых туннелей не читается: правила не изменяются и не перезаписываются.",
+                    "The saved-tunnel file is unreadable: rules are neither changed nor rewritten.",
+                )
+                .into();
+            return;
+        }
+        let result = match edit {
+            ForwardsEdit::Add(rule) => self.forwards.add(rule).map_err(|message| {
+                format!(
+                    "{}: {message}",
+                    language.text("Правило не сохранено", "Saved rule refused")
+                )
+            }),
+            ForwardsEdit::Remove(id) => {
+                if self.forwards.remove(&id) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{}: {id}",
+                        language.text("Правило не найдено", "Saved rule not found")
+                    ))
+                }
+            }
+            ForwardsEdit::ToggleAuto(id) => {
+                let next = self.forwards.list().get(&id).map(|rule| !rule.auto_start);
+                match next {
+                    Some(on) if self.forwards.set_auto_start(&id, on) => Ok(()),
+                    _ => Err(format!(
+                        "{}: {id}",
+                        language.text("Правило не найдено", "Saved rule not found")
+                    )),
+                }
+            }
+        };
+        if let Err(message) = result {
+            self.notice = message;
+            return;
+        }
+        if let Some(text) = self.forwards.text()
+            && !self.send(Command::SaveForwards(text))
+        {
+            self.notice = language
+                .text(
+                    "Канал к хранилищу закрыт: список туннелей не сохранён.",
+                    "The store channel is closed: the tunnel list was not saved.",
+                )
+                .into();
         }
     }
     pub fn list(&mut self, pane: PaneId, path: String) {
@@ -597,14 +896,38 @@ impl Workspace {
                 }
             }
             Event::Interchange(result) => self.exchange.receive(result),
+            Event::Layout(text) => {
+                self.layout_ready = true;
+                self.restore_layout(&text);
+            }
+            // The saved forward rules arrive once at startup, empty included: a
+            // list this process has not seen is never overwritten by a click.
+            Event::Forwards(text) => self.forwards = SavedForwards::load(&text),
             Event::Snapshot(snapshot) => {
+                self.book_epoch = self.book_epoch.wrapping_add(1);
                 self.snapshot = snapshot;
                 self.ready = true;
+                // Deleted rows leave the multi-selection; a profile that vanished
+                // must never stay in a batch that is about to be saved.
+                let ids: Vec<String> = self
+                    .snapshot
+                    .profiles
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect();
+                self.selection.retain(|id| ids.iter().any(|v| v == id));
                 if self.profile().is_none() {
-                    self.selected = None;
+                    self.unpick();
                 }
                 self.recent
                     .retain(|id| self.snapshot.profiles.iter().any(|p| &p.id == id));
+                let ids: Vec<&str> = self
+                    .snapshot
+                    .profiles
+                    .iter()
+                    .map(|p| p.id.as_str())
+                    .collect();
+                self.durations.retain(|id| ids.contains(&id));
             }
             Event::Metrics { pane, state } => {
                 if let Some(tab) = self
@@ -620,6 +943,7 @@ impl Workspace {
                 stage,
                 message,
             } => {
+                let mut reached_connected = false;
                 if let Some(tab) = self.tab_mut(pane).filter(|tab| {
                     !tab.ended()
                         && (tab.stage != Stage::Connected
@@ -627,6 +951,7 @@ impl Workspace {
                 }) {
                     tab.stage = stage;
                     tab.message = message;
+                    reached_connected = stage == Stage::Connected;
                     if tab.ended() || tab.stage == Stage::Connected {
                         tab.clear_interactive_prompt();
                         self.challenges.retain(|c| c.pane() != pane);
@@ -637,6 +962,19 @@ impl Workspace {
                         if let Content::Desktop(view) = &mut tab.content {
                             *view = Default::default();
                         }
+                    }
+                }
+                if reached_connected && let Some(session) = self.sessions.get_mut(&pane) {
+                    // Timing starts at the first real connection, not at the
+                    // request: a refused attempt teaches nothing about a session.
+                    session.connected = true;
+                }
+                if reached_connected {
+                    // Saved rules marked for auto-start ride this connection.
+                    // The transport runs one local tunnel and one SOCKS proxy
+                    // per pane, so the list yields at most one command each.
+                    for command in self.forwards.autostart(pane) {
+                        self.send(command);
                     }
                 }
             }
@@ -713,6 +1051,9 @@ impl Workspace {
                     .filter(|tab| tab.interactive.is_none() || tab.stage == Stage::Connected)
                 {
                     let live = !tab.ended();
+                    if let Some(journal) = tab.journal.as_mut() {
+                        journal.output(bytes.len());
+                    }
                     let Some(term) = tab.term_mut() else {
                         return;
                     };
@@ -831,6 +1172,63 @@ mod tests {
     use std::sync::mpsc::channel;
 
     #[test]
+    fn session_style_takes_saved_settings_as_its_base_without_clamping() {
+        let mut settings = Settings {
+            font_size: 16,
+            theme: portico_model::Theme::Dark,
+            copy_on_select: false,
+            ..Settings::default()
+        };
+        let base = base_appearance(&settings);
+        assert_eq!(base.font_size, 16);
+        assert_eq!(base.theme, portico_terminal::style::Theme::Dark);
+        assert!(!base.copy_on_select);
+        assert_eq!(base.cursor, portico_terminal::style::CursorShape::Block);
+        // A size the interface no longer offers falls back to the default, and
+        // the setting itself is not rewritten behind the user's back.
+        settings.font_size = 13;
+        assert_eq!(base_appearance(&settings).font_size, 14);
+        assert_eq!(settings.font_size, 13);
+        settings.font_size = 0;
+        assert_eq!(base_appearance(&settings).font_size, 14);
+        // Every offered size is passed through unchanged.
+        for size in portico_terminal::style::FONT_SIZES {
+            settings.font_size = size;
+            assert_eq!(base_appearance(&settings).font_size, size);
+        }
+        settings.theme = portico_model::Theme::BlackGreen;
+        assert_eq!(
+            base_appearance(&settings).theme,
+            portico_terminal::style::Theme::BlackGreen
+        );
+        settings.theme = portico_model::Theme::Light;
+        assert_eq!(
+            base_appearance(&settings).theme,
+            portico_terminal::style::Theme::Light
+        );
+    }
+
+    #[test]
+    fn per_session_style_overrides_leave_the_saved_settings_alone() {
+        let settings = Settings::default();
+        let mut style = Tab::new_style(&settings);
+        assert_eq!(style.resolved().font_size, settings.font_size);
+        style.set_font_size(20).expect("20 is offered");
+        style.set_cursor(portico_terminal::style::CursorShape::Beam);
+        assert_eq!(style.resolved().font_size, 20);
+        assert_eq!(
+            style.resolved().cursor,
+            portico_terminal::style::CursorShape::Beam
+        );
+        // A size outside the offered set is refused, not clamped.
+        assert!(style.set_font_size(13).is_err());
+        assert_eq!(style.resolved().font_size, 20);
+        assert_eq!(Settings::default().font_size, settings.font_size);
+        style.reset();
+        assert_eq!(style.resolved(), base_appearance(&settings));
+    }
+
+    #[test]
     fn lost_list_expires_and_late_ok_does_not_replace_retry() {
         let (command_tx, commands) = channel();
         let (_event_tx, event_rx) = channel();
@@ -848,6 +1246,7 @@ mod tests {
             port: 22,
             username: "qa".into(),
             has_password: false,
+            tags: Vec::new(),
         }));
         let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
             panic!("expected SSH")
@@ -932,6 +1331,7 @@ mod tests {
                     port: 22,
                     username: "qa".into(),
                     has_password: false,
+                    tags: Vec::new(),
                 }],
                 ..Default::default()
             }))
@@ -1020,5 +1420,144 @@ mod tests {
             bytes: b"\x1b[6n".to_vec(),
         });
         assert!(commands.try_recv().is_err());
+    }
+
+    /// Isolated directory under the test TEMP; removed by the caller.
+    fn journal_fixture(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("portico-journal-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn connected_ssh_pane(
+        ws: &mut Workspace,
+        commands: &std::sync::mpsc::Receiver<Command>,
+    ) -> PaneId {
+        ws.open(Some(ProfileMeta {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
+            gateway: None,
+            id: "rec".into(),
+            name: "Recorder".into(),
+            folder: String::new(),
+            protocol: Protocol::Ssh,
+            host: "fixture.invalid".into(),
+            port: 22,
+            username: "qa".into(),
+            has_password: false,
+            tags: Vec::new(),
+        }));
+        let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+            panic!("expected SSH")
+        };
+        ws.event(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        });
+        pane
+    }
+
+    #[test]
+    fn without_consent_no_journal_file_and_no_byte_counts() {
+        let dir = journal_fixture("no-consent");
+        let (command_tx, commands) = channel();
+        let (_event_tx, event_rx) = channel();
+        let mut ws = Workspace::new(command_tx, event_rx);
+        ws.set_journal_dir(Some(dir.clone()));
+        let pane = connected_ssh_pane(&mut ws, &commands);
+
+        // The model itself refuses without consent: no handle, no file.
+        let tab = ws.tab_mut(pane).unwrap();
+        let path = dir.join("refused.journal");
+        assert!(!tab.start_journal(&path, false, 4096).unwrap());
+        assert!(tab.journal.is_none());
+        assert!(!path.exists());
+
+        // A workspace without a directory cannot record either, and a click
+        // that never happened leaves the pane silent.
+        ws.event(Event::Bytes {
+            pane,
+            bytes: b"hello\r\n".to_vec(),
+        });
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(!ws.recording(pane));
+
+        ws.set_journal_dir(None);
+        assert!(ws.start_journal(pane).is_err());
+        assert!(!ws.recording(pane));
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn consented_journal_records_counts_only_and_stops_once() {
+        let dir = journal_fixture("consent");
+        let (command_tx, commands) = channel();
+        let (_event_tx, event_rx) = channel();
+        let mut ws = Workspace::new(command_tx, event_rx);
+        ws.set_journal_dir(Some(dir.clone()));
+        let pane = connected_ssh_pane(&mut ws, &commands);
+        ws.start_journal(pane).unwrap();
+        assert!(ws.recording(pane));
+
+        ws.event(Event::Bytes {
+            pane,
+            bytes: b"secret output\r\n".to_vec(),
+        });
+        ws.send(Command::Input {
+            pane,
+            bytes: b"typed text".to_vec(),
+        });
+
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        assert_eq!(
+            text, "portico-journal;1\nS\nO 15\nI 10\n",
+            "only counts, never content"
+        );
+        assert!(!text.contains("secret"));
+
+        ws.stop_journal(pane, "user");
+        assert!(!ws.recording(pane));
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(text.ends_with("X user\n"));
+        // Records after the stop are impossible: the handle is gone.
+        ws.event(Event::Bytes {
+            pane,
+            bytes: b"late".to_vec(),
+        });
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn closing_a_recording_pane_writes_the_disconnect_marker() {
+        let dir = journal_fixture("close");
+        let (command_tx, commands) = channel();
+        let (_event_tx, event_rx) = channel();
+        let mut ws = Workspace::new(command_tx, event_rx);
+        ws.set_journal_dir(Some(dir.clone()));
+        let pane = connected_ssh_pane(&mut ws, &commands);
+        ws.start_journal(pane).unwrap();
+        ws.event(Event::Bytes {
+            pane,
+            bytes: b"x".to_vec(),
+        });
+        ws.close(pane);
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        assert_eq!(text, "portico-journal;1\nS\nO 1\nX disconnect\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

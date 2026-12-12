@@ -35,6 +35,7 @@ fn default_format_reopens_in_empty_store_with_all_rdp_options() {
             host: "qa.invalid".into(),
             port: 3389,
             username: "qa".into(),
+            tags: Vec::new(),
         },
         PasswordChange::Clear,
     )
@@ -130,4 +131,60 @@ fn recovery_is_private_survives_reopen_and_never_clobbers_or_prunes() {
     let q = h.path().join("empty.txt");
     Store::recover_editor_copy(&empty, &q).unwrap();
     assert_eq!(fs::metadata(q).unwrap().len(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn audit_recovery_quota_counts_only_real_drafts_and_preserves_after_drop() {
+    let h = tempfile::tempdir().unwrap();
+    let dir = h.path().join("profile");
+    let s = Store::open(&dir).unwrap();
+
+    // Create the editor-recovery directory via one legitimate save.
+    let first = s.save_editor_recovery(b"seed").unwrap();
+    let rec_dir = first.parent().unwrap().to_owned();
+
+    // 30 more real drafts → 31 total.
+    for i in 0..30 {
+        s.save_editor_recovery(format!("payload-{i}").as_bytes())
+            .unwrap();
+    }
+
+    // Unrelated files that must NOT count toward the quota.
+    fs::write(rec_dir.join("notes.txt"), b"unrelated").unwrap();
+    fs::write(rec_dir.join("draft-.dpapi"), b"empty-suffix").unwrap(); // empty token
+    fs::create_dir(rec_dir.join("draft-subdir.dpapi")).unwrap(); // directory
+
+    // 32nd save must succeed (quota is 32).
+    let thirty_second = s.save_editor_recovery(b"32nd").unwrap();
+
+    // 33rd save must fail with Limit.
+    assert!(matches!(
+        s.save_editor_recovery(b"33rd"),
+        Err(portico_profiles::Error::Limit)
+    ));
+
+    drop(s);
+
+    // Exactly 32 real drafts are listed; unrelated files are excluded.
+    let list = Store::list_editor_copies(&dir).unwrap();
+    assert_eq!(list.len(), 32);
+    assert!(!list.contains(&rec_dir.join("notes.txt")));
+    assert!(!list.contains(&rec_dir.join("draft-.dpapi")));
+
+    // All 32 files survive the drop (no pruning on reopen).
+    for p in &list {
+        assert!(p.exists(), "draft {} was pruned", p.display());
+    }
+    let actual = fs::canonicalize(&thirty_second).unwrap();
+    assert!(list.iter().any(|p| fs::canonicalize(p).unwrap() == actual));
+    let dest = h.path().join("check.txt");
+    Store::recover_editor_copy(&thirty_second, &dest).unwrap();
+    assert_eq!(fs::read(dest).unwrap(), b"32nd");
+    assert_eq!(fs::read(rec_dir.join("notes.txt")).unwrap(), b"unrelated");
+    assert_eq!(
+        fs::read(rec_dir.join("draft-.dpapi")).unwrap(),
+        b"empty-suffix"
+    );
+    assert!(rec_dir.join("draft-subdir.dpapi").is_dir());
 }

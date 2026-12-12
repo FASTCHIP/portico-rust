@@ -25,6 +25,7 @@ fn draft() -> ProfileDraft {
         host: HOST.into(),
         port: 22,
         username: USER.into(),
+        tags: Vec::new(),
     }
 }
 
@@ -41,6 +42,7 @@ fn edit(profile: &ProfileMeta) -> ProfileDraft {
         host: profile.host.clone(),
         port: profile.port,
         username: profile.username.clone(),
+        tags: Vec::new(),
     }
 }
 
@@ -856,4 +858,324 @@ fn without_verified_backend_refuses_to_persist_even_a_new_secret() {
             .save_profile(edit(&row), PasswordChange::Clear)
             .is_ok()
     );
+}
+
+#[test]
+fn tags_are_normalized_on_save_and_survive_a_restart() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut d = draft();
+    d.tags = vec![
+        "  База  ".into(),
+        "ОТЧЁТ".into(),
+        "отчёт".into(),
+        String::new(),
+        "x".repeat(40),
+    ];
+    let saved = store.save_profile(d, PasswordChange::Clear).unwrap();
+    let long = "x".repeat(24);
+    assert_eq!(
+        saved.tags,
+        vec!["база".to_string(), "отчёт".to_string(), long.clone()]
+    );
+    // The tag list is the only new field and carries no secret.
+    let raw = fs::read_to_string(dir.path().join(DB)).unwrap();
+    assert!(raw.contains("база") && raw.contains(&long));
+    assert!(!raw.contains("Synthetic"));
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        store.snapshot().profiles[0].tags,
+        vec!["база".to_string(), "отчёт".to_string(), long]
+    );
+}
+
+#[test]
+fn seventeen_tags_are_capped_at_sixteen_in_visible_order() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut d = draft();
+    d.tags = (0..17).map(|i| format!("tag{i:02}")).collect();
+    let saved = store.save_profile(d, PasswordChange::Clear).unwrap();
+    assert_eq!(saved.tags.len(), 16);
+    assert_eq!(saved.tags.first().map(String::as_str), Some("tag00"));
+    assert_eq!(saved.tags.last().map(String::as_str), Some("tag15"));
+    let raw = fs::read_to_string(dir.path().join(DB)).unwrap();
+    assert!(!raw.contains("tag16"));
+}
+
+#[test]
+fn a_leading_hash_is_search_syntax_not_part_of_the_stored_tag() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut d = draft();
+    d.tags = vec![
+        "#Смена".into(),
+        "смена".into(),
+        "#".into(),
+        "  #База ".into(),
+    ];
+    let saved = store.save_profile(d, PasswordChange::Clear).unwrap();
+    assert_eq!(saved.tags, vec!["смена".to_string(), "база".to_string()]);
+    let raw = fs::read_to_string(dir.path().join(DB)).unwrap();
+    assert!(!raw.contains("#смена"), "{raw}");
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        store.snapshot().profiles[0].tags,
+        vec!["смена".to_string(), "база".to_string()]
+    );
+}
+
+#[test]
+fn control_character_tag_is_dropped_on_save_not_stored() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut d = draft();
+    d.tags = vec!["de\u{7}mo".into(), "база".into()];
+    let saved = store.save_profile(d, PasswordChange::Clear).unwrap();
+    assert_eq!(saved.tags, vec!["база".to_string()]);
+}
+
+#[test]
+fn hand_edited_tags_are_refused_on_open_without_rewrite() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut d = draft();
+    d.tags = vec!["база".into()];
+    store.save_profile(d, PasswordChange::Clear).unwrap();
+    let path = dir.path().join(DB);
+    let tampered = fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"база\"", "\"de\\u0007mo\"");
+    fs::write(&path, tampered.as_bytes()).unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), tampered);
+}
+
+#[test]
+fn layout_round_trips_atomically_and_survives_restart() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.layout(), "");
+    let record = "portico-layout;0\n2;1;0,1;p1";
+    store.save_layout(record).unwrap();
+    assert_eq!(store.layout(), record);
+    let path = dir.path().join("layout-v1.txt");
+    assert_eq!(fs::read_to_string(&path).unwrap(), record);
+    assert!(fs::read_dir(dir.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("layout-v1.txt.tmp")
+    }));
+    drop(store);
+    let mut reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(reopened.layout(), record);
+    // A second save replaces the record instead of appending to it.
+    reopened.save_layout("portico-layout;0").unwrap();
+    assert_eq!(reopened.layout(), "portico-layout;0");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "portico-layout;0");
+}
+
+#[test]
+fn layout_rejects_control_bytes_and_oversize_records() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let oversize = "a".repeat(4097);
+    for bad in [
+        "portico-layout;0\u{7}",
+        "portico-layout;\t1",
+        oversize.as_str(),
+    ] {
+        assert!(
+            matches!(store.save_layout(bad), Err(Error::InvalidInput("layout"))),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(store.layout(), "");
+    assert!(!dir.path().join("layout-v1.txt").exists());
+    // Exactly 4096 printable bytes is still accepted.
+    let limit = "b".repeat(4096);
+    store.save_layout(&limit).unwrap();
+    assert_eq!(store.layout().len(), 4096);
+}
+
+#[test]
+fn forwards_round_trip_atomically_and_survive_restart() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.forwards(), "");
+    let record =
+        "portico-forward;1\nfwd-1 local my%20rule 1 2222 22 10.0.0.5\nfwd-2 socks proxy 0 1080 0\n";
+    store.save_forwards(record).unwrap();
+    assert_eq!(store.forwards(), record);
+    let path = dir.path().join("forwards-v1.txt");
+    assert_eq!(fs::read_to_string(&path).unwrap(), record);
+    assert!(fs::read_dir(dir.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("forwards-v1.txt.tmp")
+    }));
+    drop(store);
+    let mut reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(reopened.forwards(), record);
+    // A second save replaces the record instead of appending to it.
+    reopened.save_forwards("portico-forward;1\n").unwrap();
+    assert_eq!(reopened.forwards(), "portico-forward;1\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "portico-forward;1\n");
+}
+
+#[test]
+fn forwards_reject_bad_records_and_ignore_foreign_files() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let path = dir.path().join("forwards-v1.txt");
+    let oversize = "a".repeat(8193);
+    for bad in [
+        "portico-forward;1\nfwd-1 local a\u{7}b 1 2222 22 host\n",
+        "portico-forward;1\nfwd-1 local a\tb 1 2222 22 host\n",
+        oversize.as_str(),
+    ] {
+        assert!(
+            matches!(
+                store.save_forwards(bad),
+                Err(Error::InvalidInput("forwards"))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(store.forwards(), "");
+    assert!(!path.exists());
+    // A foreign file written straight to disk reads back as empty and stays on disk.
+    fs::write(&path, [0xffu8, 0x00, 0x07]).unwrap();
+    assert_eq!(store.forwards(), "");
+    assert_eq!(fs::read(&path).unwrap(), vec![0xffu8, 0x00, 0x07]);
+    // Exactly 8192 printable bytes is still accepted.
+    let limit = "b".repeat(8192);
+    store.save_forwards(&limit).unwrap();
+    assert_eq!(store.forwards().len(), 8192);
+}
+
+/// Save a batch of new profiles through the group-edit path.
+fn new_named(name: &str, port: u16) -> ProfileDraft {
+    let mut d = draft();
+    d.name = name.into();
+    d.port = port;
+    d.id = None;
+    d
+}
+
+#[test]
+fn an_empty_batch_is_refused_before_any_write() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .save_profile(new_named("Существующий", 22), PasswordChange::Clear)
+        .unwrap();
+    let before = fs::read(dir.path().join(DB)).unwrap();
+
+    let err = store.save_profiles(Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput("empty batch")), "{err:?}");
+    assert_eq!(fs::read(dir.path().join(DB)).unwrap(), before);
+    assert_eq!(store.snapshot().profiles.len(), 1);
+}
+
+#[test]
+fn a_batch_creates_every_profile_once_and_survives_a_restart() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let metas = store
+        .save_profiles(vec![
+            new_named("Первый", 22),
+            new_named("Второй", 2222),
+            new_named("Третий", 2223),
+        ])
+        .unwrap();
+    assert_eq!(metas.len(), 3);
+    let ids: Vec<&str> = metas.iter().map(|m| m.id.as_str()).collect();
+    for (index, id) in ids.iter().enumerate() {
+        assert!(!id.is_empty(), "draft {index} must get a generated id");
+        assert!(
+            !ids[..index].contains(id),
+            "draft {index} reused an earlier id"
+        );
+    }
+    assert_eq!(store.snapshot().profiles.len(), 3);
+
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    let snap = store.snapshot();
+    let names: Vec<&str> = snap.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["Первый", "Второй", "Третий"]);
+    let ports: Vec<u16> = snap.profiles.iter().map(|p| p.port).collect();
+    assert_eq!(ports, vec![22, 2222, 2223]);
+    // No secret reached the file through the batch path.
+    let raw = fs::read_to_string(dir.path().join(DB)).unwrap();
+    assert!(!raw.contains("Synthetic"));
+}
+
+#[test]
+fn a_batch_updates_existing_profiles_in_place_without_duplicates() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let first = store
+        .save_profile(new_named("Первый", 22), PasswordChange::Clear)
+        .unwrap();
+    let second = store
+        .save_profile(new_named("Второй", 2222), PasswordChange::Clear)
+        .unwrap();
+
+    let mut a = edit(&first);
+    a.folder = "Сеансы/Новая".into();
+    a.tags = vec!["#Смена".into()];
+    let mut b = edit(&second);
+    b.folder = "Сеансы/Новая".into();
+    b.tags = vec!["#Смена".into()];
+    let metas = store.save_profiles(vec![a, b]).unwrap();
+    assert_eq!(metas.len(), 2);
+    assert_eq!(store.snapshot().profiles.len(), 2);
+    assert_eq!(metas[0].id, first.id);
+    assert_eq!(metas[1].id, second.id);
+
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    for profile in &store.snapshot().profiles {
+        assert_eq!(profile.folder, "Сеансы/Новая");
+        assert_eq!(profile.tags, vec!["смена".to_string()]);
+        // Endpoints are untouched by a folder/tag-only group edit.
+        assert_eq!(profile.host, HOST);
+        assert_eq!(profile.username, USER);
+    }
+    assert_eq!(store.snapshot().profiles.len(), 2);
+}
+
+#[test]
+fn a_failing_draft_leaves_the_whole_batch_and_the_file_untouched() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let existing = store
+        .save_profile(new_named("Существующий", 22), PasswordChange::Clear)
+        .unwrap();
+    let before = fs::read(dir.path().join(DB)).unwrap();
+
+    // The second draft has port 0: nothing from the batch may be written.
+    let err = store
+        .save_profiles(vec![new_named("Годный", 2222), new_named("Плохой", 0)])
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput("endpoint")), "{err:?}");
+    assert_eq!(fs::read(dir.path().join(DB)).unwrap(), before);
+    assert_eq!(store.snapshot().profiles.len(), 1);
+    assert_eq!(store.snapshot().profiles[0].id, existing.id);
+
+    // The same holds when the failing draft comes first: no partial prefix.
+    let err = store
+        .save_profiles(vec![new_named("Плохой", 0), new_named("Годный", 2222)])
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput("endpoint")), "{err:?}");
+    assert_eq!(fs::read(dir.path().join(DB)).unwrap(), before);
+    assert_eq!(store.snapshot().profiles.len(), 1);
 }

@@ -37,6 +37,7 @@ fn main() -> Result<()> {
             host: "127.0.0.1".into(),
             port,
             username: "jump-user".into(),
+            tags: Vec::new(),
         },
         PasswordChange::New(SecretText::new("local-jump-only".into())),
     )?;

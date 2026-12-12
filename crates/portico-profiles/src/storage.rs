@@ -121,3 +121,32 @@ pub(crate) fn replace<T: Serialize>(
     let _ = File::open(root).and_then(|dir| dir.sync_all());
     Ok(bytes.0)
 }
+
+/// Atomically replaces a small text file inside `root` without JSON framing, so the
+/// record stays readable. Same temp-file rename as `replace`; never truncates in place.
+pub(crate) fn replace_bytes(
+    root: &Path,
+    file: impl AsRef<Path>,
+    bytes: &[u8],
+    exists: bool,
+) -> Result<()> {
+    if bytes.len() > MAX_FILE {
+        return Err(Error::Limit);
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".portico-")
+        .tempfile_in(root)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    let target = root.join(file);
+    let committed = if exists {
+        temp.persist(&target)
+    } else {
+        temp.persist_noclobber(&target)
+    }
+    .map_err(|e| e.error)?;
+    drop(committed);
+    #[cfg(unix)]
+    let _ = File::open(root).and_then(|dir| dir.sync_all());
+    Ok(())
+}

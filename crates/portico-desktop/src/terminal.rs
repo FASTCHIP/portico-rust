@@ -2,6 +2,7 @@ pub(crate) mod mouse;
 use crate::vt::Terminal;
 use eframe::egui::{self, Align2, Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use portico_model::palette::Palette;
+use portico_terminal::style::{Appearance, CursorBlink, CursorShape};
 
 pub(crate) struct TerminalAction {
     pub geometry: (u16, u16),
@@ -14,12 +15,12 @@ impl Terminal {
         &mut self,
         ui: &mut egui::Ui,
         palette: Palette,
-        font_size: u8,
-        ssh: Option<(portico_model::Language, bool)>,
+        appearance: Appearance,
+        ssh: Option<(portico_model::Language, bool, &str)>,
         interactive: bool,
         focus_on_open: bool,
     ) -> TerminalAction {
-        let size = self.mouse.size(font_size);
+        let size = self.mouse.size(appearance.font_size);
         let font = FontId::monospace(f32::from(size));
         let (w, h) = ui.fonts_mut(|f| {
             (
@@ -98,21 +99,23 @@ impl Terminal {
         }
         self.apply_scroll();
         let mut mouse = std::mem::take(&mut self.mouse);
-        let using_dialog = if let Some((language, copy_on_select)) = ssh.filter(|_| interactive) {
-            mouse.handle(
-                &response,
-                rect,
-                (w, h),
-                self,
-                language,
-                copy_on_select,
-                font_size,
-                &mut input,
-            )
-        } else {
-            mouse.deactivate();
-            false
-        };
+        let using_dialog =
+            if let Some((language, copy_on_select, destination)) = ssh.filter(|_| interactive) {
+                mouse.handle(
+                    &response,
+                    rect,
+                    (w, h),
+                    self,
+                    language,
+                    destination,
+                    copy_on_select,
+                    appearance.font_size,
+                    &mut input,
+                )
+            } else {
+                mouse.deactivate();
+                false
+            };
         self.mouse = mouse;
         if interactive && response.has_focus() && !using_dialog {
             let mode = self.screen().application_cursor();
@@ -120,6 +123,14 @@ impl Terminal {
             ui.input(|i| {
                 for event in &i.events {
                     if let Event::Paste(text) = event
+                        && let Some((language, ..)) = ssh
+                    {
+                        self.mouse
+                            .paste(text.clone(), bracketed, language, &mut input);
+                        if self.mouse.awaiting_confirmation() {
+                            break;
+                        }
+                    } else if let Event::Paste(text) = event
                         && bracketed
                     {
                         input.extend_from_slice(b"\x1b[200~");
@@ -180,20 +191,62 @@ impl Terminal {
                 }
             }
         }
-        if interactive && !screen.hide_cursor() && self.scroll == 0 {
+        if interactive
+            && !screen.hide_cursor()
+            && self.scroll == 0
+            && blink_visible(appearance.blink, ui.input(|i| i.time))
+        {
             let (row, col) = screen.cursor_position();
             let pos = rect.min + Vec2::new(f32::from(col) * w, f32::from(row) * h);
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(pos.x, pos.y + h - 2.0), Vec2::new(w, 2.0)),
-                0.0,
-                crate::rgb(palette.text),
-            );
+            let (area, filled) = cursor_geometry(appearance.cursor, pos, w, h);
+            let colour = crate::rgb(palette.text);
+            if filled {
+                // A block must not hide the glyph under it, so it is drawn as a
+                // light wash; beam and underline are solid strokes.
+                painter.rect_filled(
+                    area,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), 90),
+                );
+            } else {
+                painter.rect_filled(area, 0.0, colour);
+            }
+            if appearance.blink == CursorBlink::On {
+                // A blink has to be redrawn even when nothing else changes.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
         }
         TerminalAction {
             clicked: response.clicked() || response.clicked_by(egui::PointerButton::Secondary),
             geometry: (cols, rows),
             input,
         }
+    }
+}
+
+/// Where the cursor is painted for a shape, and whether it is a translucent
+/// block rather than a solid stroke. Zero-based cell coordinates; the caller
+/// adds the cell origin.
+fn cursor_geometry(shape: CursorShape, pos: Pos2, w: f32, h: f32) -> (Rect, bool) {
+    let w = w.max(1.0);
+    let h = h.max(1.0);
+    match shape {
+        CursorShape::Block => (Rect::from_min_size(pos, Vec2::new(w, h)), true),
+        CursorShape::Beam => (Rect::from_min_size(pos, Vec2::new(2.0f32.min(w), h)), false),
+        CursorShape::Underline => (
+            Rect::from_min_size(Pos2::new(pos.x, pos.y + h - 2.0), Vec2::new(w, 2.0)),
+            false,
+        ),
+    }
+}
+
+/// Blink phase: off is always visible, on is visible for the first half of
+/// every second, so the phase is deterministic and testable without a clock.
+fn blink_visible(blink: CursorBlink, time_s: f64) -> bool {
+    match blink {
+        CursorBlink::Off => true,
+        CursorBlink::On => (time_s * 2.0).rem_euclid(2.0) < 1.0,
     }
 }
 
@@ -325,6 +378,35 @@ fn ansi(color: vt100::Color, default: u32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_shapes_paint_different_areas_and_only_the_block_fills() {
+        let pos = Pos2::new(10.0, 20.0);
+        let (block, block_filled) = cursor_geometry(CursorShape::Block, pos, 8.0, 16.0);
+        let (beam, beam_filled) = cursor_geometry(CursorShape::Beam, pos, 8.0, 16.0);
+        let (underline, underline_filled) = cursor_geometry(CursorShape::Underline, pos, 8.0, 16.0);
+        assert!(block_filled, "the block is a translucent fill");
+        assert!(!beam_filled && !underline_filled, "strokes are solid");
+        assert_eq!((block.width(), block.height()), (8.0, 16.0));
+        assert_eq!(beam.width(), 2.0);
+        assert_eq!(underline.height(), 2.0);
+        // The underline sits on the bottom edge of the same cell.
+        assert_eq!(underline.max.y, block.max.y);
+        assert_ne!(block, beam);
+        assert_ne!(beam, underline);
+    }
+
+    #[test]
+    fn blink_off_is_steady_and_on_flips_each_half_second() {
+        assert!(blink_visible(CursorBlink::Off, 0.0));
+        assert!(blink_visible(CursorBlink::Off, 123.4));
+        let visible = |t: f64| blink_visible(CursorBlink::On, t);
+        assert!(visible(0.0));
+        assert!(visible(0.4));
+        assert!(!visible(0.5), "second half is dark");
+        assert!(!visible(0.9));
+        assert!(visible(1.0), "the phase repeats every second");
+    }
 
     #[test]
     fn text_ctrl_and_application_cursor_encode_to_bytes() {

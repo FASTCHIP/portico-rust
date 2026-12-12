@@ -74,14 +74,22 @@ impl Bus {
 pub(crate) enum FileOp {
     /// Start or stop the read-only host metrics poll of this pane.
     Watch(bool),
-    Tunnel(Option<u16>),
+    /// Start or stop the local tunnel of this pane. `local` is the preferred
+    /// loopback port; a busy port is refused, never replaced.
+    Tunnel {
+        remote_port: Option<u16>,
+        local_port: Option<u16>,
+    },
     /// Start or stop the loopback SOCKS5 proxy of this pane.
     Socks(bool),
     OpenText {
         doc: u64,
         path: String,
     },
-    CheckText(u64),
+    CheckText {
+        doc: u64,
+        text: SecretText,
+    },
     SaveText {
         doc: u64,
         text: SecretText,
@@ -114,7 +122,7 @@ impl FileOp {
                 state: portico_model::MetricsState::Ended,
             },
             Self::OpenText { doc, .. }
-            | Self::CheckText(doc)
+            | Self::CheckText { doc, .. }
             | Self::SaveText { doc, .. }
             | Self::ForgetText(doc) => Event::Editor {
                 pane,

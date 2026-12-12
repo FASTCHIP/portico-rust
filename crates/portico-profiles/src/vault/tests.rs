@@ -42,6 +42,7 @@ fn populate(path: &Path) {
                 host: HOST.into(),
                 port: 22,
                 username: USER.into(),
+                tags: Vec::new(),
             },
             PasswordChange::New(secret()),
         )

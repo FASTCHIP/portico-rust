@@ -1,15 +1,28 @@
 //! Bounded editor operations. A preflight is never a write lock; a save is a
 //! private staging copy plus a server-side POSIX rename, never a truncation.
+use super::encoding::{Decoded, Encoding};
 use super::*;
 use std::{sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 const MAX_TEXT: u64 = 256 * 1024;
+// Save versions kept in memory for one open document; nothing is persisted.
+const MAX_VERSIONS: usize = 32;
+fn seed_history(text: &str) -> History {
+    let mut history = History::new(MAX_VERSIONS, MAX_TEXT as usize);
+    history.record(text);
+    history
+}
 // Save only documents this editor can reopen and validate on the same connection.
 const REPLACE_MAX: u64 = MAX_TEXT;
-fn valid_text(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+/// Editable text carries no control characters except line endings and tabs;
+/// CP1251 has no code point for its one undefined byte (0x98), so that byte
+/// round-trips as U+0098 and is accepted only for documents decoded as CP1251.
+fn valid_text(text: &str, encoding: Encoding) -> bool {
+    text.chars().all(|c| {
+        !c.is_control()
+            || matches!(c, '\r' | '\n' | '\t')
+            || (encoding == Encoding::Cp1251 && c == '\u{98}')
+    })
 }
 pub(super) struct Readback {
     attrs: Attrs,
@@ -31,6 +44,8 @@ pub struct TextSnapshot {
     remote: String,
     attrs: Attrs,
     text: Zeroizing<String>,
+    encoding: Encoding,
+    history: History,
 }
 impl TextSnapshot {
     pub fn text(&self) -> &str {
@@ -38,6 +53,29 @@ impl TextSnapshot {
     }
     pub fn path(&self) -> &str {
         &self.remote
+    }
+    /// Stored save versions of this document, newest last (client side only).
+    pub fn versions(&self) -> usize {
+        self.history.len()
+    }
+    /// Index of the version a save would start from, `None` when empty.
+    pub fn version(&self) -> Option<usize> {
+        self.history.position()
+    }
+    /// Move back one saved version; the snapshot's own text is NOT changed, so a
+    /// caller has to opt into the returned text explicitly.
+    pub fn undo(&mut self) -> Option<&str> {
+        self.history.undo()
+    }
+    pub fn redo(&mut self) -> Option<&str> {
+        self.history.redo()
+    }
+    pub fn restore(&mut self, index: usize) -> Option<&str> {
+        self.history.restore(index)
+    }
+    /// The exact bytes a save would write back for the current text.
+    fn encoded(&self) -> Option<Vec<u8>> {
+        self.encoding.encode(&self.text)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,24 +129,35 @@ fn parent(remote: &str) -> Result<&str> {
     Ok(if dir.is_empty() { "/" } else { dir })
 }
 impl TransferSession {
-    /// Retains UTF-8 BOM, CRLF and final newline exactly as transferred.
+    /// Retains UTF-8 BOM, CRLF and final newline exactly as transferred; a file
+    /// that is not valid UTF-8 is opened as CP1251 and written back as CP1251.
     pub async fn open_text(&mut self, remote: &str) -> Result<TextSnapshot> {
         let remote = editor_path(remote)?.to_owned();
-        let mut read = self
+        let read = self
             .dispatch(|tx| Job::EditorRead(remote.clone(), tx))
             .await?;
-        let text = std::str::from_utf8(&read.bytes).map_err(|_| Error::NotText)?;
-        if !valid_text(text) {
+        let Decoded { text, encoding } = encoding::decode(&read.bytes);
+        if !valid_text(&text, encoding) {
             return Err(Error::NotText);
         }
-        let text =
-            String::from_utf8(std::mem::take(&mut *read.bytes)).map_err(|_| Error::NotText)?;
         Ok(TextSnapshot {
             scope: self.editor_scope.clone(),
             remote,
             attrs: read.attrs,
+            history: seed_history(&text),
             text: Zeroizing::new(text),
+            encoding,
         })
+    }
+    /// Read the current server version of the same document as a fresh snapshot,
+    /// leaving `source` (and its save baseline) untouched. A conflict view uses it
+    /// to show the base text, the local edit and the server text side by side.
+    pub async fn reread(&mut self, source: &TextSnapshot) -> Result<TextSnapshot> {
+        if !Arc::ptr_eq(&self.editor_scope, &source.scope) {
+            return Err(Error::WrongEditSession);
+        }
+        let remote = source.remote.clone();
+        self.open_text(&remote).await
     }
     /// Check the original path/bytes/metadata. Errors (e.g. permission denied)
     /// are not evidence of a match. Concurrent writers can still act afterwards.
@@ -127,7 +176,7 @@ impl TransferSession {
         };
         Ok(
             if check_stamp(&read.attrs, &source.attrs).is_ok()
-                && read.bytes.as_slice() == source.text.as_bytes()
+                && source.encoded().is_some_and(|b| read.bytes.as_slice() == b)
             {
                 SourceState::Unchanged
             } else {
@@ -143,22 +192,25 @@ impl TransferSession {
         if !Arc::ptr_eq(&self.editor_scope, &source.scope) {
             return Err(Error::WrongEditSession);
         }
-        if text.len() as u64 > REPLACE_MAX {
+        let base = source.encoded().ok_or(Error::NotText)?;
+        let bytes = source.encoding.encode(text).ok_or(Error::NotText)?;
+        if bytes.len() as u64 > REPLACE_MAX {
             return Err(Error::Limit("editor save bytes"));
         }
-        if !valid_text(text) {
+        if !valid_text(text, source.encoding) {
             return Err(Error::NotText);
         }
         let request = SaveRequest {
             remote: source.remote.clone(),
             expect: source.attrs.clone(),
-            base: digest(source.text.as_bytes()),
-            bytes: Zeroizing::new(text.as_bytes().to_vec()),
+            base: digest(&base),
+            bytes: Zeroizing::new(bytes),
         };
         let outcome = self
             .dispatch(|reply| Job::EditorSave(Box::new(request), reply))
             .await?;
         source.attrs = outcome.attrs;
+        source.history.record(text);
         source.text = Zeroizing::new(text.to_owned());
         Ok(outcome.bytes)
     }

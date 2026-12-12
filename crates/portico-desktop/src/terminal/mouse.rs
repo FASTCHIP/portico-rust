@@ -5,8 +5,43 @@ use portico_model::Language;
 use zeroize::Zeroizing;
 type Cell = (u16, u16);
 const MAX: usize = 1024 * 1024 - 12;
+fn line_count(text: &str) -> usize {
+    let mut breaks = 0usize;
+    let mut after_cr = false;
+    for c in text.chars() {
+        match c {
+            '\r' => {
+                breaks += 1;
+                after_cr = true;
+            }
+            '\n' if after_cr => after_cr = false,
+            '\n' => {
+                breaks += 1;
+                after_cr = false;
+            }
+            _ => after_cr = false,
+        }
+    }
+    breaks + usize::from(!text.is_empty())
+}
+
+fn preview(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut result: String = chars
+        .by_ref()
+        .take(160)
+        .flat_map(char::escape_debug)
+        .collect();
+    if chars.next().is_some() {
+        result.push('…');
+    }
+    result
+}
+
 #[derive(Default)]
 pub(crate) struct SshMouse {
+    reveal: bool,
+    lines: usize,
     delta: i16,
     wheel: f32,
     range: Option<(Cell, Cell)>,
@@ -24,6 +59,7 @@ impl SshMouse {
     pub fn deactivate(&mut self) {
         self.range = None;
         self.held = false;
+        self.reveal = false;
         self.pending = None;
         self.notice = None;
         self.wheel = 0.;
@@ -61,7 +97,16 @@ impl SshMouse {
         let s = screen.contents_between(first.0, first.1, last.0, end.min(screen.size().1.get()));
         (!s.is_empty()).then_some(s)
     }
-    fn paste(&mut self, text: String, bracketed: bool, lang: Language, out: &mut Vec<u8>) {
+    pub(super) fn awaiting_confirmation(&self) -> bool {
+        self.pending.is_some() || self.notice.is_some()
+    }
+    pub(super) fn paste(
+        &mut self,
+        text: String,
+        bracketed: bool,
+        lang: Language,
+        out: &mut Vec<u8>,
+    ) {
         let text = Zeroizing::new(text);
         if text.is_empty() {
             return;
@@ -76,6 +121,8 @@ impl SshMouse {
                 "Text is too large or contains control characters.",
             ));
         } else if text.contains(['\n', '\r', '\t']) {
+            self.reveal = false;
+            self.lines = line_count(&text);
             self.pending = Some(text);
         } else {
             encode(&text, bracketed, out);
@@ -89,6 +136,7 @@ impl SshMouse {
         cell_size: (f32, f32),
         term: &Terminal,
         lang: Language,
+        destination: &str,
         copy_on_select: bool,
         base: u8,
         out: &mut Vec<u8>,
@@ -104,13 +152,25 @@ impl SshMouse {
             self.deactivate();
             return false;
         }
-        if self.pending.is_some() || self.notice.is_some() {
+        if self.awaiting_confirmation() {
             let mut yes = false;
             let mut cancel = false;
             let modal = egui::Modal::new(r.id.with("ssh-paste-confirm")).show(ctx, |ui| {
                 if let Some(n) = self.notice {
                     ui.label(n);
-                } else {
+                } else if let Some(text) = &self.pending {
+                    ui.set_max_width(360.0);
+                    ui.strong(format!("SSH · {}", preview(destination)));
+                    ui.label(format!("{}: {}", lang.text("Строк", "Lines"), self.lines));
+                    ui.checkbox(
+                        &mut self.reveal,
+                        lang.text("Показать начало текста", "Show preview"),
+                    );
+                    if self.reveal {
+                        egui::ScrollArea::vertical().max_height(72.).show(ui, |ui| {
+                            ui.add(egui::Label::new(preview(text)).wrap().selectable(false));
+                        });
+                    }
                     ui.label(lang.text(
                         "В буфере переносы строк или табуляция. Вставить в этот SSH-терминал?",
                         "Clipboard contains line breaks or tabs. Paste into this SSH terminal?",
@@ -129,6 +189,7 @@ impl SshMouse {
                 if yes && let Some(s) = self.pending.take() {
                     encode(&s, term.screen().bracketed_paste(), out);
                 }
+                self.reveal = false;
                 self.pending = None;
                 self.notice = None;
                 r.request_focus();

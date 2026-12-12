@@ -18,7 +18,33 @@ use tokio::{
 };
 
 mod editor;
+mod encoding;
+mod history;
+mod merge;
 pub use editor::{SourceState, TextSnapshot};
+pub use history::History;
+pub use merge::{Block, MergeError};
+/// Conflicts with the lines each side holds, for a three-column save view.
+/// Refused above `merge::MAX_LINES` lines on any side instead of a partial answer.
+pub fn text_blocks(
+    base: &str,
+    local: &str,
+    remote: &str,
+) -> std::result::Result<Vec<Block>, MergeError> {
+    merge::blocks(base, local, remote)
+}
+/// Base line ranges that both the local edit and the current server text changed,
+/// for a three-version view of a save conflict. Refused above `merge::MAX_LINES`
+/// lines on any side instead of returning a partial answer.
+pub fn text_conflicts(
+    base: &str,
+    local: &str,
+    remote: &str,
+) -> std::result::Result<Vec<(usize, usize)>, MergeError> {
+    let local_hunks = merge::hunks(base, local)?;
+    let remote_hunks = merge::hunks(base, remote)?;
+    Ok(merge::conflicts(&local_hunks, &remote_hunks))
+}
 const CHUNK: usize = 32 * 1024;
 const MAX_FILE_BYTES: u64 = 1 << 40;
 

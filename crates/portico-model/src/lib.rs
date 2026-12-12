@@ -1,6 +1,10 @@
 //! Shared display projections and user-initiated commands. No credential reading, sockets or UI here.
 use serde::{Deserialize, Serialize};
+mod forward;
+mod journal;
 mod session_icon;
+pub use forward::{ForwardError, ForwardKind, ForwardList, ForwardRule};
+pub use journal::SessionJournal;
 pub use session_icon::SessionIcon;
 use std::fmt;
 use std::path::PathBuf;
@@ -130,6 +134,8 @@ pub struct ProfileDraft {
     pub rdp_options: rdp::Options,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Box<GatewayRef>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 
     pub id: Option<String>,
     pub name: String,
@@ -150,6 +156,8 @@ pub struct ProfileMeta {
     pub rdp_options: rdp::Options,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Box<GatewayRef>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 
     pub id: String,
     pub name: String,
@@ -290,9 +298,12 @@ pub enum Command {
         doc: u64,
         path: String,
     },
+    /// Re-read the source and compare it with the draft the user holds, so a
+    /// refusal can show what the server has. The text never appears in logs.
     CheckText {
         pane: PaneId,
         doc: u64,
+        text: SecretText,
     },
     /// Write the draft back over the source. The text never appears in logs.
     SaveText {
@@ -321,9 +332,18 @@ pub enum Command {
     },
     Interchange(interchange::Operation),
     SaveSettings(Settings),
+    /// Persist the workspace pane layout record. Never contains profile data beyond ids.
+    SaveLayout(String),
+    /// Persist the saved SSH forward rules; the text is the model's own record.
+    SaveForwards(String),
     SaveProfile {
         draft: ProfileDraft,
         password: PasswordChange,
+    },
+    /// Save several edited drafts in one all-or-nothing store transaction.
+    /// Used by the group-edit dialog; passwords are kept, never replaced.
+    SaveGroup {
+        drafts: Vec<ProfileDraft>,
     },
     DeleteProfile(String),
     AddFolder(String),
@@ -430,6 +450,9 @@ pub enum Command {
     LocalTunnel {
         pane: PaneId,
         remote_port: Option<u16>,
+        /// Preferred loopback port. `None` lets the client pick a free one; a
+        /// busy port is reported, never silently replaced by another port.
+        local_port: Option<u16>,
     },
     /// Starts or stops a loopback SOCKS5 proxy on `pane`'s existing SSH session.
     SocksTunnel {
@@ -461,10 +484,29 @@ pub enum Command {
         is_dir: bool,
     },
 }
+/// One conflict of a three-version save view: the base range both sides
+/// changed plus the lines each side holds for it. Index pairs are half-open
+/// ranges of `str::lines()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictBlock {
+    pub base: (u32, u32),
+    pub local: (u32, u32),
+    pub remote: (u32, u32),
+}
+/// The server text a save refused over, with the conflicts against the draft.
+/// `truncated` means the texts were too large to compare: no partial list is
+/// ever sent, so an empty `blocks` with `truncated` set is "unknown", not "none".
+#[derive(Debug)]
+pub struct ConflictView {
+    pub remote: SecretText,
+    pub blocks: Vec<ConflictBlock>,
+    pub truncated: bool,
+}
 pub enum EditorReply {
     Opened(SecretText),
     Checked {
         unchanged: bool,
+        conflict: Option<Box<ConflictView>>,
     },
     RecoveryReady {
         path: PathBuf,
@@ -500,6 +542,11 @@ pub enum Event {
     },
     Interchange(interchange::ResultEvent),
     Snapshot(Snapshot),
+    /// Persisted pane layout record, delivered once at startup before any session exists.
+    Layout(String),
+    /// Persisted saved forward rules, delivered once at startup. Empty is
+    /// delivered too, so the UI knows the store was read.
+    Forwards(String),
     Notice(String),
     State {
         pane: PaneId,
@@ -576,7 +623,10 @@ impl fmt::Debug for Command {
             Self::DeleteMacro(_) => "DeleteMacro",
             Self::PlayMacro { .. } => "PlayMacro",
             Self::SaveSettings(_) => "SaveSettings",
+            Self::SaveLayout(_) => "SaveLayout",
+            Self::SaveForwards(_) => "SaveForwards",
             Self::SaveProfile { .. } => "SaveProfile",
+            Self::SaveGroup { .. } => "SaveGroup",
             Self::DeleteProfile(_) => "DeleteProfile",
             Self::AddFolder(_) => "AddFolder",
             Self::RenameFolder { .. } => "RenameFolder",
@@ -621,6 +671,8 @@ impl fmt::Debug for Event {
         f.write_str(match self {
             Self::Interchange(_) => "Interchange",
             Self::Snapshot(_) => "Snapshot",
+            Self::Layout(_) => "Layout",
+            Self::Forwards(_) => "Forwards",
             Self::Notice(_) => "Notice",
             Self::State { .. } => "State",
             Self::Jump { .. } => "Jump",

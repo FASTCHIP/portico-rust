@@ -38,6 +38,7 @@ fn main() -> Result<()> {
             host: "127.0.0.1".into(),
             port,
             username: "synthetic".into(),
+            tags: Vec::new(),
         },
         PasswordChange::FromAccount(account.id),
     )?;

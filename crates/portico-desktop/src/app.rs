@@ -1,11 +1,16 @@
 mod dialogs;
 mod interactive;
+#[cfg(test)]
+mod lane_tests;
 mod pane_ui;
 mod relief;
 mod sidebar;
 mod splitter;
+pub(crate) mod tags;
+pub(crate) use tags::parse_tags;
 #[cfg(test)]
 mod tree_drag_tests;
+mod visible;
 use relief::raised;
 
 use crate::{
@@ -55,6 +60,19 @@ impl CommandSink {
 
 /// Start the native window on the caller's UI thread. The host supplies the initial snapshot.
 pub fn run(command_tx: impl Into<CommandSink>, event_rx: Receiver<Event>) -> eframe::Result<()> {
+    run_with(command_tx, event_rx, None)
+}
+
+/// Starts the workspace with an optional directory for session journals.
+///
+/// The host passes its private profile directory; without one the Journal
+/// button still opens the consent dialog but recording stays unavailable, so a
+/// caller that only has a command sink never writes files.
+pub fn run_with(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+) -> eframe::Result<()> {
     let command_tx = command_tx.into();
     eframe::run_native(
         "Portico",
@@ -66,7 +84,13 @@ pub fn run(command_tx: impl Into<CommandSink>, event_rx: Receiver<Event>) -> efr
             renderer: eframe::Renderer::Glow,
             ..Default::default()
         },
-        Box::new(move |_| Ok(Box::new(PorticoApp::new(command_tx, event_rx)))),
+        Box::new(move |_| {
+            Ok(Box::new(PorticoApp::new_with_journal(
+                command_tx,
+                event_rx,
+                journal_dir.clone(),
+            )))
+        }),
     )
 }
 
@@ -79,6 +103,7 @@ pub struct PorticoApp {
     observed_ssh: Option<PaneId>,
     watching: Option<PaneId>,
     query: String,
+    book_index: sidebar::TreeIndex,
     folded: HashSet<String>,
     folder: String,
     dialog: Option<Dialog>,
@@ -88,17 +113,33 @@ pub struct PorticoApp {
     shown_interactive: Option<(PaneId, u64)>,
     focus_terminal: bool,
     link_sizes: BTreeMap<PaneId, (u16, u16)>,
+    /// A Ctrl/Shift row click waits for the frame's full row order before the
+    /// range is resolved, so a Shift-click covers exactly the drawn rows.
+    pending_click: Option<(String, crate::state::ClickMods)>,
 }
 impl PorticoApp {
     pub fn new(command_tx: impl Into<CommandSink>, event_rx: Receiver<Event>) -> Self {
+        Self::new_with_journal(command_tx, event_rx, None)
+    }
+
+    /// Builds the window and hands the host's private journal directory to the
+    /// workspace; `None` keeps session recording unavailable.
+    pub fn new_with_journal(
+        command_tx: impl Into<CommandSink>,
+        event_rx: Receiver<Event>,
+        journal_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        let mut ws = Workspace::new(command_tx, event_rx);
+        ws.set_journal_dir(journal_dir);
         Self {
-            ws: Workspace::new(command_tx, event_rx),
+            ws,
             sidebar: true,
             sidebar_drag: None,
             files: false,
             observed_ssh: None,
             watching: None,
             query: String::new(),
+            book_index: Default::default(),
             folded: HashSet::new(),
             folder: String::new(),
             dialog: None,
@@ -108,11 +149,14 @@ impl PorticoApp {
             shown_interactive: None,
             focus_terminal: false,
             link_sizes: BTreeMap::new(),
+            pending_click: None,
         }
     }
     /// Render a frame into an egui root UI (also usable by renderer-independent tests).
     pub fn show(&mut self, ui: &mut Ui) {
         self.ws.poll();
+        // Persist the arrangement only when it changed; no-op on a quiet frame.
+        self.ws.sync_layout();
         for ed in &mut self.ws.editors {
             ed.guard_hidden_close(ui.ctx());
         }
@@ -164,6 +208,16 @@ impl PorticoApp {
             })
         {
             self.open_find();
+        }
+        // Never intercept readline Ctrl+K, remote RDP input, authentication or editor prompts.
+        if !blocked && self.ws.active.is_none() && last_interactive.is_none() && interactive.is_none()
+            && ui.input_mut(|i| {
+                let pressed=i.events.iter().any(|e| matches!(e,egui::Event::Key { key:Key::K,pressed:true,repeat:false,modifiers,.. } if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd));
+                pressed && i.consume_key(egui::Modifiers::CTRL, Key::K)
+            }) {
+            self.sidebar = true;
+            self.files = false;
+            ui.memory_mut(|m|m.request_focus(egui::Id::new("session-filter")));
         }
         ui.scope(|ui| {
             if blocked {
@@ -275,16 +329,20 @@ impl PorticoApp {
                         }
                     }
                     act => {
-                        if matches!(act, crate::editor::Action::Check)
-                            && !self.ws.send(Command::CheckText {
-                                pane: ed.pane,
-                                doc: ed.doc,
-                            })
-                        {
-                            ed.receive(
-                                portico_model::EditorReply::Failed(self.ws.notice.clone()),
-                                lang,
-                            );
+                        if matches!(act, crate::editor::Action::Check) {
+                            let sent = ed.body().is_some_and(|text| {
+                                self.ws.send(Command::CheckText {
+                                    pane: ed.pane,
+                                    doc: ed.doc,
+                                    text,
+                                })
+                            });
+                            if !sent {
+                                ed.receive(
+                                    portico_model::EditorReply::Failed(self.ws.notice.clone()),
+                                    lang,
+                                );
+                            }
                         }
                         if matches!(act, crate::editor::Action::Save) {
                             let sent = ed.body().is_some_and(|text| {
@@ -596,6 +654,14 @@ impl PorticoApp {
         blocked: bool,
         active: bool,
     ) -> bool {
+        let restored = self
+            .ws
+            .tab(id)
+            .is_some_and(|tab| matches!(tab.content, crate::state::Content::Empty));
+        if restored {
+            self.restored_pane(ui, id, s, blocked);
+            return false;
+        }
         let Some(tab) = self.ws.tab_mut(id) else {
             return false;
         };
@@ -613,9 +679,18 @@ impl PorticoApp {
             });
             ui.separator();
         }
-        let ssh = tab
-            .connected_ssh()
-            .then_some((s.language, s.copy_on_select));
+        let destination = tab.connected_ssh().then(|| tab.title.clone());
+        let style_menu = connected && active;
+        if style_menu {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.menu_button("Aa", |ui| session_style_menu(ui, tab, s.language));
+            });
+        }
+        let appearance = tab.style.resolved();
+        let ssh = destination
+            .as_deref()
+            .map(|name| (s.language, appearance.copy_on_select, name));
         let focus = self.focus_terminal && connected && !blocked && active;
         if focus {
             self.focus_terminal = false;
@@ -624,8 +699,8 @@ impl PorticoApp {
             .push_id(id, |ui| {
                 tab.term_mut().expect("terminal pane").show(
                     ui,
-                    s.theme.palette(),
-                    s.font_size,
+                    session_palette(appearance.theme),
+                    appearance,
                     ssh,
                     active && connected && !blocked,
                     focus,
@@ -652,6 +727,40 @@ impl PorticoApp {
             });
         }
         action.clicked
+    }
+    /// A restored pane holds no session. It shows what would be opened and offers the
+    /// only path to a connection, so a restart never dials a host by itself.
+    fn restored_pane(&mut self, ui: &mut Ui, id: PaneId, s: &Settings, blocked: bool) {
+        let lang = s.language;
+        let t = |a, b| lang.text(a, b);
+        let (title, protocol) = match self.ws.tab(id) {
+            Some(tab) => (tab.title.clone(), tab.protocol),
+            None => (String::new(), None),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(t("Панель восстановлена", "Restored pane"));
+            if let Some(protocol) = protocol {
+                ui.small(crate::forms::protocol_name(protocol));
+            }
+        });
+        if !title.is_empty() {
+            ui.label(&title);
+        }
+        ui.small(t(
+            "Сеанс не открыт: подключение начинается только по нажатию.",
+            "No session is open: the connection starts only when you click.",
+        ));
+        ui.separator();
+        let enabled = !self.ws.offline && !blocked;
+        if ui
+            .add_enabled(enabled, Button::new(t("Подключиться", "Connect")))
+            .clicked()
+        {
+            self.ws.focus(id);
+            self.ws.connect_pane(id);
+            self.focus_terminal = true;
+            ui.ctx().request_repaint();
+        }
     }
     fn home(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
         let t = |a, b| lang.text(a, b);
@@ -730,23 +839,24 @@ impl PorticoApp {
                             "Create a session with ‘New session’",
                         ));
                     }
-                    for row in self.ws.snapshot.profiles.clone() {
+                    visible::rows(ui, self.ws.snapshot.profiles.len(), None, |ui, index| {
+                        let row = self.ws.snapshot.profiles[index].clone();
                         self.home_row(ui, &row, lang);
-                    }
+                    });
                 });
         });
     }
     fn home_row(&mut self, ui: &mut Ui, p: &ProfileMeta, lang: Language) {
+        let mut label = format!("{}    {}@{}:{}", p.name, p.username, p.host, p.port);
+        if let Some(ms) = self.ws.durations.get(&p.id) {
+            // Last-known session length, from the moment the session connected.
+            label.push_str("    ");
+            label.push_str(&crate::state::human_duration(ms, lang));
+        }
         if ui
             .add_enabled(
                 !self.ws.offline,
-                crate::session_icons::row(
-                    ui,
-                    p.icon,
-                    p.protocol,
-                    &format!("{}    {}@{}:{}", p.name, p.username, p.host, p.port),
-                )
-                .frame(false),
+                crate::session_icons::row(ui, p.icon, p.protocol, &label).frame(false),
             )
             .on_disabled_hover_text(lang.text("Служба отключена", "Backend disconnected"))
             .clicked()
@@ -807,6 +917,18 @@ impl PorticoApp {
                     ui.label(Self::title(tab, lang));
                     ui.small(stage_name(lang, tab.stage));
                     if tab.connected_ssh() && let crate::state::Content::Terminal(term)=&tab.content {ui.small(format!("{}: {} {} · {}: {} {}",t("Вывод","Output"),term.received_bytes,t("Б","B"),t("Ввод","Input"),term.sent_bytes,t("Б","B"))).on_hover_text(t("Локальные счётчики байтов этой панели терминала: вывод получен от сервера, ввод отправлен в канал SSH. Без SFTP и туннелей; это не скорость сети и не нагрузка сервера.","Local byte counters of this terminal pane: output received from the server, input handed to the SSH channel. Excludes SFTP and tunnels; not network speed or server load."));}
+                    if tab.connected_ssh() {
+                        // Recording is opt-in: this button only opens the consent dialog.
+                        let recording = tab.journal.is_some();
+                        let label = if recording {
+                            t("● журнал", "● journal")
+                        } else {
+                            t("Журнал", "Journal")
+                        };
+                        if ui.small_button(label).on_hover_text(t("Журнал сеанса: только факты, без содержимого терминала. Отдельный файл в каталоге профиля.","Session journal: facts only, no terminal content. A separate file inside the profile directory.")).clicked() {
+                            self.dialog = Some(Dialog::Journal { pane: tab.id, consent: false });
+                        }
+                    }
                 } else {
                     ui.label(if self.ws.ready {
                         "Portico"
@@ -875,6 +997,80 @@ fn tab_button(ui: &mut Ui, label: &str, active: bool, theme: Theme) -> egui::Res
     }
     response
 }
+/// Per-session theme: terminal colours follow the pane, so one session can be
+/// dark on a light application without changing the saved settings.
+fn session_palette(theme: portico_terminal::style::Theme) -> Palette {
+    use portico_terminal::style::Theme as T;
+    match theme {
+        T::Light => portico_model::palette::LIGHT,
+        T::Dark => portico_model::palette::DARK,
+        T::BlackGreen => portico_model::palette::BLACK_GREEN,
+    }
+}
+
+/// The per-session style menu. Every item writes only to this pane's
+/// `SessionStyle`; the saved settings stay untouched.
+fn session_style_menu(ui: &mut Ui, tab: &mut Tab, l: Language) {
+    use portico_terminal::style::{CursorBlink, CursorShape, FONT_SIZES, Theme as T};
+    let appearance = tab.style.resolved();
+    ui.label(l.text("Размер шрифта", "Font size"));
+    ui.horizontal(|ui| {
+        for size in FONT_SIZES {
+            if ui
+                .selectable_label(appearance.font_size == size, size.to_string())
+                .clicked()
+            {
+                let _ = tab.style.set_font_size(size);
+                ui.close();
+            }
+        }
+    });
+    ui.separator();
+    ui.label(l.text("Курсор", "Cursor"));
+    for (shape, ru, en) in [
+        (CursorShape::Block, "Блок", "Block"),
+        (CursorShape::Beam, "Луч", "Beam"),
+        (CursorShape::Underline, "Подчёркивание", "Underline"),
+    ] {
+        if ui
+            .selectable_label(appearance.cursor == shape, l.text(ru, en))
+            .clicked()
+        {
+            tab.style.set_cursor(shape);
+            ui.close();
+        }
+    }
+    ui.separator();
+    ui.label(l.text("Мигание", "Blink"));
+    for (blink, ru, en) in [
+        (CursorBlink::On, "Включено", "On"),
+        (CursorBlink::Off, "Выключено", "Off"),
+    ] {
+        if ui
+            .selectable_label(appearance.blink == blink, l.text(ru, en))
+            .clicked()
+        {
+            tab.style.set_blink(blink);
+            ui.close();
+        }
+    }
+    ui.separator();
+    ui.label(l.text("Тема сессии", "Session theme"));
+    for (theme, ru, en) in [
+        (T::Light, "Светлая", "Light"),
+        (T::Dark, "Тёмная", "Dark"),
+        (T::BlackGreen, "Чёрно-зелёная", "Black-green"),
+    ] {
+        if ui
+            .selectable_label(appearance.theme == theme, l.text(ru, en))
+            .clicked()
+        {
+            tab.style.set_theme(theme);
+            ui.close();
+        }
+    }
+}
+
 fn panel<R>(ui: &mut Ui, fill: u32, border: u32, pad: i8, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(rgb(fill))

@@ -2,11 +2,10 @@
 
 **Это headless QA, не функция Desktop и не отдельная поставка клиента.**
 `portico-rdp-auth-proof` на Rust/IronRDP компилирует тот же исходник TLS gate из
-`crates/portico-rdp`. Нужен отдельный `Cargo.lock`: в общем workspace у
-`ironrdp-connector 0.12.0` → `picky 7.0.0-rc.26` требуется `pkcs1 =0.8.0-rc.4`,
-несовместимый с `pkcs1 ^0.8` у `russh 0.65.4`. Основной workspace сохраняет
-свои SSH/RSA и TLS-зависимости; его `portico-rdp` пока предоставляет только
-negotiation/TLS. Публичный TLS API не изменён.
+`crates/portico-rdp`. Для этого стенда сохранены отдельные рабочая область и `Cargo.lock`.
+Выполните `python tools/prepare-rdp-deps.py --download`, затем
+`python tools/prepare-rdp-deps.py --check` из корня проекта до сборки стенда.
+Он использует те же подготовленные `ironrdp-connector` и `iso7816`, что и основной клиент.
 
 ## Что именно проверяется
 

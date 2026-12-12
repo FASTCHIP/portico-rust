@@ -115,6 +115,9 @@ pub(crate) struct SessionFields {
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// Free-form labels for filtering; normalized on save, never secret.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -145,6 +148,47 @@ impl From<ProtocolKey> for Protocol {
     }
 }
 
+/// Tags as stored: lower-cased, de-duplicated in order, at most 16 of them,
+/// each at most 24 chars. Mirrors the UI parser so a draft and a reloaded
+/// profile show the same labels.
+pub(crate) const MAX_TAGS: usize = 16;
+pub(crate) const MAX_TAG_CHARS: usize = 24;
+
+pub(crate) fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            continue;
+        }
+        // A leading `#` is the search shorthand, not part of the stored tag, so
+        // "смена" and "#Смена" are the same tag. `chars().take()` can only stop
+        // on a UTF-8 boundary.
+        let lowered = trimmed.to_lowercase();
+        let without_hash = lowered.strip_prefix('#').unwrap_or(lowered.as_str());
+        let tag: String = without_hash.chars().take(MAX_TAG_CHARS).collect();
+        if tag.is_empty() || out.contains(&tag) {
+            continue;
+        }
+        out.push(tag);
+        if out.len() == MAX_TAGS {
+            break;
+        }
+    }
+    out
+}
+
+fn check_tags(tags: &[String]) -> Result<()> {
+    if tags.len() > MAX_TAGS
+        || tags.iter().any(|t| {
+            t.is_empty() || t.chars().count() > MAX_TAG_CHARS || t.chars().any(char::is_control)
+        })
+    {
+        return Err(Error::InvalidInput("tags"));
+    }
+    Ok(())
+}
+
 impl SessionFields {
     pub fn import_identity(&self) -> Self {
         Self {
@@ -165,6 +209,7 @@ impl SessionFields {
             host: draft.host.trim().into(),
             port: draft.port,
             username: draft.username,
+            tags: normalize_tags(&draft.tags),
         };
         fields.validate()?;
         Ok(fields)
@@ -176,7 +221,9 @@ impl SessionFields {
             return Err(Error::InvalidInput("folder"));
         }
         check_host(&self.host, self.port)?;
-        check_username(&self.username, false)
+        check_username(&self.username, false)?;
+        // Reject instead of silently rewriting: a stored file is already normalized.
+        check_tags(&self.tags)
     }
 
     pub fn matches(&self, protocol: Protocol, host: &str, port: u16, username: &str) -> bool {
@@ -228,6 +275,7 @@ impl Profile {
             resolution: f.resolution,
             rdp_options: f.rdp_options,
             gateway: self.gateway.clone(),
+            tags: f.tags.clone(),
             id: self.id.clone(),
             name: f.name.clone(),
             folder: f.folder.clone(),
@@ -468,4 +516,108 @@ pub(crate) fn folder_set(db: &Database) -> BTreeSet<&str> {
         }
     }
     folders
+}
+
+#[cfg(test)]
+mod tags_tests {
+    use super::*;
+
+    fn legacy_json() -> serde_json::Value {
+        serde_json::json!({
+            "name": "web",
+            "folder": "servers",
+            "protocol": "ssh",
+            "host": "example.invalid",
+            "port": 22,
+            "username": "alice",
+        })
+    }
+
+    fn fields(tags: &[&str]) -> SessionFields {
+        SessionFields {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: Default::default(),
+            name: "web".into(),
+            folder: "servers".into(),
+            protocol: ProtocolKey::Ssh,
+            host: "example.invalid".into(),
+            port: 22,
+            username: "alice".into(),
+            tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn legacy_json_without_tags_loads_empty() {
+        let f: SessionFields = serde_json::from_value(legacy_json()).expect("legacy profile");
+        assert!(f.tags.is_empty());
+        assert!(f.validate().is_ok());
+    }
+
+    #[test]
+    fn cyrillic_tags_round_trip_and_empty_ones_are_not_written() {
+        let mut value = legacy_json();
+        value["tags"] = serde_json::json!(["сервер", "backup"]);
+        let f: SessionFields = serde_json::from_value(value).expect("tags");
+        assert_eq!(f.tags, vec!["сервер".to_string(), "backup".to_string()]);
+        let text = serde_json::to_string(&f).expect("serialize");
+        assert!(text.contains("сервер"));
+        assert_eq!(
+            serde_json::from_str::<SessionFields>(&text).expect("reload"),
+            f
+        );
+
+        let text = serde_json::to_string(&fields(&[])).expect("serialize");
+        assert!(
+            !text.contains("tags"),
+            "empty tags must not be written: {text}"
+        );
+    }
+
+    #[test]
+    fn normalize_trims_lowercases_truncates_dedupes_and_caps() {
+        let long = "б".repeat(30);
+        let raw: Vec<String> = vec![
+            "  База ".into(),
+            "база".into(),
+            long.clone(),
+            "a\u{7}b".into(),
+            String::new(),
+        ];
+        let out = normalize_tags(&raw);
+        assert_eq!(out[0], "база");
+        assert_eq!(out[1].chars().count(), MAX_TAG_CHARS);
+        assert_eq!(out.len(), 2, "{out:?}");
+
+        let many: Vec<String> = (0..20).map(|i| format!("t{i}")).collect();
+        assert_eq!(normalize_tags(&many).len(), MAX_TAGS);
+    }
+
+    #[test]
+    fn validate_rejects_out_of_bounds_tags() {
+        let seventeen: Vec<String> = (0..17).map(|i| format!("t{i}")).collect();
+        let too_long = vec!["я".repeat(MAX_TAG_CHARS + 1)];
+        for tags in [
+            seventeen,
+            too_long,
+            vec!["a\u{7}b".to_string()],
+            vec![String::new()],
+        ] {
+            assert!(
+                matches!(
+                    fields_ref(&tags).validate(),
+                    Err(Error::InvalidInput("tags"))
+                ),
+                "{tags:?}"
+            );
+        }
+        assert!(fields(&["ok"]).validate().is_ok());
+    }
+
+    fn fields_ref(tags: &[String]) -> SessionFields {
+        let mut f = fields(&[]);
+        f.tags = tags.to_vec();
+        f
+    }
 }

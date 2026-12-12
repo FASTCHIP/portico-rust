@@ -1,6 +1,8 @@
 use super::*;
 mod drag;
+mod index;
 use eframe::egui::{Align, Align2, FontId, Pos2, Rect, StrokeKind};
+pub(super) use index::TreeIndex;
 
 /// Drag payload for moving a saved connection or a whole folder in the tree.
 #[derive(Clone)]
@@ -61,11 +63,11 @@ impl PorticoApp {
         let t = |a, b| lang.text(a, b);
         ui.add_space(4.0);
         let heading = ui.strong(t("Сессии пользователя", "User sessions")).rect;
-        let (paths, roots) = folder_paths(&self.ws.snapshot.folders, &self.ws.snapshot.profiles);
+        let mut collapse = false;
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .id_salt("session-filter")
+                    .id(egui::Id::new("session-filter"))
                     .hint_text(t("Фильтр сессий…", "Filter sessions…"))
                     .desired_width((ui.available_width() - 62.0).max(35.0)),
             );
@@ -73,46 +75,23 @@ impl PorticoApp {
                 self.folded.clear();
             }
             if square(ui, "−", t("Свернуть все", "Collapse all"), true).clicked() {
-                self.folded.clone_from(&paths);
+                collapse = true;
             }
         });
         ui.separator();
         let query = self.query.trim().to_lowercase();
-        let mut list = BTreeMap::new();
-        for path in paths {
-            list.insert(path, vec![]);
+        let mut index = std::mem::take(&mut self.book_index);
+        index.refresh(
+            self.ws.book_epoch,
+            &self.ws.snapshot.folders,
+            &self.ws.snapshot.profiles,
+            query,
+        );
+        if collapse {
+            self.folded.clone_from(&index.paths);
         }
-        let mut root_profiles = vec![];
-        for profile in &self.ws.snapshot.profiles {
-            if !query.is_empty()
-                && ![
-                    match profile.protocol {
-                        Protocol::Ssh => "ssh",
-                        Protocol::Rdp => "rdp",
-                        Protocol::Telnet => "telnet",
-                    },
-                    &profile.name,
-                    &profile.host,
-                    &profile.folder,
-                    &profile.username,
-                ]
-                .iter()
-                .any(|s| s.to_lowercase().contains(&query))
-            {
-                continue;
-            }
-            if let Some(group) = list.get_mut(&profile.folder) {
-                group.push(profile.clone());
-            } else {
-                root_profiles.push(profile.clone());
-            }
-        }
-        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for key in list.keys() {
-            if let Some((parent, _)) = key.rsplit_once('/') {
-                children.entry(parent.into()).or_default().push(key.clone());
-            }
-        }
+        let list = &index.list;
+        let root_profiles = &index.root_profiles;
         let mut nav: TreeNav = Vec::new();
         let scroll = ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -121,17 +100,15 @@ impl PorticoApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let rows = TreeRows {
-                    query: &query,
-                    profiles: &list,
-                    children: &children,
+                    query: &index.query,
+                    profiles: list,
+                    children: &index.children,
                     lang,
                 };
-                for f in roots {
-                    self.folder_row(ui, &f, 0, &rows, &mut nav);
+                for f in &index.roots {
+                    self.folder_row(ui, f, 0, &rows, &mut nav);
                 }
-                for profile in &root_profiles {
-                    self.profile_row(ui, profile, 0, lang, &mut nav);
-                }
+                self.profile_group(ui, root_profiles, 0, lang, &mut nav);
                 if root_profiles.is_empty() && list.values().all(Vec::is_empty) {
                     ui.label(
                         RichText::new(t("Нет подходящих сессий", "No matching sessions"))
@@ -141,9 +118,39 @@ impl PorticoApp {
                 // Rows are all laid out now: arrow keys can walk this exact list.
                 self.tree_keys(ui, &nav);
             });
+        self.book_index = index;
         self.tree_drag(ui, lang, p, &nav, heading, scroll);
         self.tree_keys(ui, &nav);
+        // Ctrl/Shift click: the range is resolved against the rows drawn this
+        // frame, in draw order, once every row is known.
+        if let Some((id, mods)) = self.pending_click.take() {
+            let visible: Vec<String> = nav
+                .iter()
+                .filter_map(|(_, _, item)| match item {
+                    TreeItem::Profile { id, .. } => Some(id.clone()),
+                    TreeItem::Folder(_) => None,
+                })
+                .collect();
+            self.ws.pick_click(&visible, &id, mods);
+        }
         ui.separator();
+        if self.ws.selection.len() >= 2 {
+            let label = format!(
+                "{} ({})",
+                t("Групповая правка", "Group edit"),
+                self.ws.selection.len()
+            );
+            if ui
+                .add_enabled(self.ws.ready && !self.ws.offline, Button::new(label))
+                .on_hover_text(t(
+                    "Изменить папку, метки, порт или шлюз у выделенных сессий",
+                    "Change folder, tags, port or gateway of the selected sessions",
+                ))
+                .clicked()
+            {
+                self.open_group_edit();
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -209,6 +216,21 @@ impl PorticoApp {
             self.ws.snapshot.profiles.len()
         ));
     }
+    /// Open the batch editor for the current multi-selection. Needs at least two
+    /// rows: a single connection has the full editor already.
+    fn open_group_edit(&mut self) {
+        if self.ws.selection.is_empty() {
+            return;
+        }
+        let selected: Vec<ProfileMeta> = self.ws.selected_profiles().into_iter().cloned().collect();
+        if selected.len() < 2 {
+            return;
+        }
+        self.dialog = Some(Dialog::GroupEdit(crate::forms::GroupEditForm::new(
+            &selected,
+            &self.ws.snapshot.profiles,
+        )));
+    }
     /// Move one connection to `folder` (empty = root). A no-op drop sends
     /// nothing; a name already present in the target folder is refused here
     /// with a readable message and the store enforces the same rule.
@@ -254,7 +276,7 @@ impl PorticoApp {
             id: id.into(),
             folder: folder.into(),
         }) {
-            self.ws.selected = Some(id.into());
+            self.ws.pick(id);
             self.folded.remove(folder);
             self.folder = folder.into();
         }
@@ -379,12 +401,16 @@ impl PorticoApp {
             return;
         };
         let (id, rect, item) = &nav[target];
-        ui.scroll_to_rect(*rect, Some(Align::Center));
+        ui.scroll_to_rect_animation(
+            *rect,
+            Some(Align::Center),
+            egui::style::ScrollAnimation::none(),
+        );
         keep(ui, *id);
         match item {
             TreeItem::Folder(path) => {
                 self.folder.clone_from(path);
-                self.ws.selected = None;
+                self.ws.unpick();
             }
             TreeItem::Profile { id, folder } => {
                 self.folder.clone_from(folder);
@@ -515,7 +541,7 @@ impl PorticoApp {
                         response.request_focus();
                     }
                     self.folder = path.into();
-                    self.ws.selected = None;
+                    self.ws.unpick();
                 }
             })
         });
@@ -526,11 +552,27 @@ impl PorticoApp {
                 }
             }
             if let Some(profiles) = profiles.get(path) {
-                for p in profiles {
-                    self.profile_row(ui, p, depth + 1, lang, nav);
-                }
+                self.profile_group(ui, profiles, depth + 1, lang, nav);
             }
         }
+    }
+    fn profile_group(
+        &mut self,
+        ui: &mut Ui,
+        indices: &[usize],
+        depth: usize,
+        lang: Language,
+        nav: &mut TreeNav,
+    ) {
+        let selected = self.ws.selected.as_ref().and_then(|id| {
+            indices
+                .iter()
+                .position(|&i| self.ws.snapshot.profiles[i].id == *id)
+        });
+        visible::rows(ui, indices.len(), selected, |ui, i| {
+            let p = self.ws.snapshot.profiles[indices[i]].clone();
+            self.profile_row(ui, &p, depth, lang, nav);
+        });
     }
     fn profile_row(
         &mut self,
@@ -556,7 +598,8 @@ impl PorticoApp {
                     p.host,
                     p.port
                 );
-                let response=ui.add(crate::session_icons::row(ui,p.icon,p.protocol,&p.name).selected(self.ws.selected.as_ref()==Some(&p.id)).frame_when_inactive(self.ws.selected.as_ref()==Some(&p.id)).sense(Sense::click_and_drag())).on_hover_text(target);
+                let is_selected = self.ws.selection.contains(&p.id);
+                let response=ui.add(crate::session_icons::row(ui,p.icon,p.protocol,&p.name).selected(is_selected).frame_when_inactive(is_selected).sense(Sense::click_and_drag())).on_hover_text(target);
                 response.dnd_set_drag_payload(DragNode::Profile(p.id.clone()));
                 nav.push((
                     response.id,
@@ -576,7 +619,17 @@ impl PorticoApp {
                 if response.double_clicked() || enter || response.clicked() {
                     response.request_focus();
                     self.folder.clone_from(&p.folder);
-                    self.pick_profile(&p.id, response.double_clicked() || enter);
+                    let mods = ui.input(|i| crate::state::ClickMods {
+                        toggle: i.modifiers.command || i.modifiers.ctrl,
+                        extend: i.modifiers.shift,
+                    });
+                    if (mods.toggle || mods.extend) && !response.double_clicked() && !enter {
+                        // The full drawn row order is only known once the tree is
+                        // laid out; resolve the range at the end of this frame.
+                        self.pending_click = Some((p.id.clone(), mods));
+                    } else {
+                        self.pick_profile(&p.id, response.double_clicked() || enter);
+                    }
                 }
                 response.context_menu(|ui| {
                     if ui
@@ -612,6 +665,18 @@ impl PorticoApp {
                         .clicked()
                     {
                         self.ws.send(Command::DuplicateProfile(p.id.clone()));
+                        ui.close();
+                    }
+                    // A template copies the settings, not the destination: the
+                    // new profile starts with an empty name, host and password.
+                    if ui
+                        .add_enabled(
+                            !self.ws.offline,
+                            Button::new(lang.text("Создать по образцу", "New from template")),
+                        )
+                        .clicked()
+                    {
+                        self.dialog = Some(Dialog::Profile(ProfileForm::from_template(p)));
                         ui.close();
                     }
                     if ui
@@ -1067,7 +1132,7 @@ fn file_rows(
 }
 struct TreeRows<'a> {
     query: &'a str,
-    profiles: &'a BTreeMap<String, Vec<ProfileMeta>>,
+    profiles: &'a BTreeMap<String, Vec<usize>>,
     children: &'a BTreeMap<String, Vec<String>>,
     lang: Language,
 }

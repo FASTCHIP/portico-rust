@@ -398,6 +398,15 @@ class RevisionWiring(unittest.TestCase):
     def test_default_revision_is_r4(self):
         self.assertEqual(self.args().expected_revision, 'preview-r4')
 
+    def test_desktop_preview_revision(self):
+        for revision in ('desktop-preview.4', 'desktop-preview.4-dev'):
+            self.assertEqual(VER.revision_number(revision), 5)
+            with self.assertRaises(SystemExit):
+                VER.prepare(VER.parser(), self.args(revision=revision, **self.six()))
+        for bad in ('desktop-preview.0', 'desktop-preview.04', 'desktop-preview.4x', 'desktop-preview4'):
+            with self.assertRaises(ValueError):
+                VER.revision_number(bad)
+
     def test_revision_numbers(self):
         self.assertEqual(VER.revision_number('preview-r4'), 4)
         self.assertEqual(VER.revision_number('preview-r10'), 10)

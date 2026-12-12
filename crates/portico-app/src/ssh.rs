@@ -481,6 +481,19 @@ async fn authenticate_leg(
         .await;
     result.map_err(|e| provider_error.unwrap_or_else(|| from_ssh(lane, e)))
 }
+/// Widen the transport's line ranges for the shared model. One place, so a
+/// swapped side cannot hide in the glue.
+fn conflict_blocks(blocks: &[portico_ssh::Block]) -> Vec<portico_model::ConflictBlock> {
+    let range = |(start, end): (usize, usize)| (start as u32, end as u32);
+    blocks
+        .iter()
+        .map(|b| portico_model::ConflictBlock {
+            base: range(b.base),
+            local: range(b.local),
+            remote: range(b.remote),
+        })
+        .collect()
+}
 fn net_size(size: TerminalSize) -> portico_ssh::TerminalSize {
     portico_ssh::TerminalSize::cells(size.cols().into(), size.rows().into())
 }
@@ -493,7 +506,9 @@ async fn file_operation(
 ) -> Result<Event> {
     let pane = lane.id;
     match op {
-        FileOp::Watch(_) | FileOp::Tunnel(_) | FileOp::Socks(_) => bail!("Not an SFTP operation"),
+        FileOp::Watch(_) | FileOp::Tunnel { .. } | FileOp::Socks(_) => {
+            bail!("Not an SFTP operation")
+        }
         FileOp::OpenText { doc, path } => {
             if editor.contains_key(doc) || editor.len() >= portico_model::MAX_EDITOR_DOCUMENTS {
                 bail!("Duplicate document or editor limit reached");
@@ -510,17 +525,42 @@ async fn file_operation(
                 reply: portico_model::EditorReply::Opened(text),
             })
         }
-        FileOp::CheckText(doc) => {
+        FileOp::CheckText { doc, text } => {
             let snap = editor.get(doc).context("Editor document no longer open")?;
             let unchanged = channel
                 .check_text(snap)
                 .await
                 .map_err(|e| from_ssh(lane, e))?
                 == portico_ssh::SourceState::Unchanged;
+            if unchanged {
+                return Ok(Event::Editor {
+                    pane,
+                    doc: *doc,
+                    reply: portico_model::EditorReply::Checked {
+                        unchanged: true,
+                        conflict: None,
+                    },
+                });
+            }
+            // The save is refused anyway; this extra read only shows the user
+            // what the server holds, so a failure here still means "changed".
+            let current = channel.reread(snap).await.map_err(|e| from_ssh(lane, e))?;
+            let (blocks, truncated) =
+                match portico_ssh::text_blocks(snap.text(), text.expose(), current.text()) {
+                    Ok(blocks) => (conflict_blocks(&blocks), false),
+                    Err(portico_ssh::MergeError::TooLarge) => (Vec::new(), true),
+                };
             Ok(Event::Editor {
                 pane,
                 doc: *doc,
-                reply: portico_model::EditorReply::Checked { unchanged },
+                reply: portico_model::EditorReply::Checked {
+                    unchanged: false,
+                    conflict: Some(Box::new(portico_model::ConflictView {
+                        remote: portico_model::SecretText::new(current.text().to_owned()),
+                        blocks,
+                        truncated,
+                    })),
+                },
             })
         }
         FileOp::SaveText { doc, text } => {
@@ -760,11 +800,18 @@ async fn files(
         let _ = tokio::time::timeout(Duration::from_secs(22), ch.close()).await;
     }
 }
+/// Binds the tunnel listener on loopback only: the requested port when the user
+/// saved one, otherwise any free port.
+async fn local_tunnel_listener(preferred: Option<u16>) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, preferred.unwrap_or(0))).await
+}
+
 async fn tunnel_command(
     lane: &Lane,
     session: &Arc<Session>,
     tunnel: &mut tokio::task::JoinSet<()>,
     port: Option<u16>,
+    local: Option<u16>,
 ) -> Result<()> {
     let Some(port) = port else {
         tunnel.shutdown().await;
@@ -786,14 +833,37 @@ async fn tunnel_command(
             })
             .await;
     }
-    let Ok(sock) = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await else {
+    if local == Some(0) {
         return lane
             .publish(Event::Transfer {
                 pane: lane.id,
-                message: lane.text(
+                message: lane.text("Проверьте локальный порт", "Check the local port"),
+            })
+            .await;
+    }
+    // A requested loopback port is honoured or refused; silently moving to a
+    // different port would make the saved rule point somewhere else.
+    let Ok(sock) = local_tunnel_listener(local).await else {
+        let message = match local {
+            Some(local) => format!(
+                "{}{local}{}",
+                lane.text("Локальный порт занят: ", "Local port is already in use: "),
+                lane.text(
+                    ". Закройте программу, которая его слушает, или сохраните другое правило.",
+                    ". Close the program listening there or save another rule."
+                )
+            ),
+            None => lane
+                .text(
                     "Не удалось открыть локальный порт",
                     "Could not open local port",
-                ),
+                )
+                .to_string(),
+        };
+        return lane
+            .publish(Event::Transfer {
+                pane: lane.id,
+                message,
             })
             .await;
     };
@@ -893,7 +963,7 @@ async fn terminal_loop(
     let outcome=async{lane.connected().await?;
     loop {
         tokio::select! {biased;_=cancelled(&mut stop)=>break,command=ops.recv()=>match command{
-         None=>break,Some(Op::Rdp(_))=>bail!("Incorrect input type"),Some(Op::Input(bytes))=>for part in bytes.chunks(64*1024){tokio::select!{biased;_=cancelled(&mut stop)=>return Ok(String::new()),out=pty.write(part)=>out.map_err(|e|from_ssh(lane,e))?}},Some(Op::Resize(s))=>{pty.resize(net_size(s)).await.map_err(|e|from_ssh(lane,e))?;},Some(Op::File(FileOp::Watch(enable)))=>{metrics.send_replace(enable);},Some(Op::File(FileOp::Tunnel(port)))=>tunnel_command(lane,session,&mut tunnel,port).await?,Some(Op::File(FileOp::Socks(enable)))=>socks_command(lane,session,&mut socks,enable).await?,
+         None=>break,Some(Op::Rdp(_))=>bail!("Incorrect input type"),Some(Op::Input(bytes))=>for part in bytes.chunks(64*1024){tokio::select!{biased;_=cancelled(&mut stop)=>return Ok(String::new()),out=pty.write(part)=>out.map_err(|e|from_ssh(lane,e))?}},Some(Op::Resize(s))=>{pty.resize(net_size(s)).await.map_err(|e|from_ssh(lane,e))?;},Some(Op::File(FileOp::Watch(enable)))=>{metrics.send_replace(enable);},Some(Op::File(FileOp::Tunnel{remote_port,local_port}))=>tunnel_command(lane,session,&mut tunnel,remote_port,local_port).await?,Some(Op::File(FileOp::Socks(enable)))=>socks_command(lane,session,&mut socks,enable).await?,
          Some(Op::File(op))=>if let Err(err)=jobs.try_send(op){let op=err.into_inner();lane.publish(op.error(lane.id,lane.text("Очередь SFTP занята","SFTP queue is busy"))).await?;}},
         event=pty.read()=>match event{PtyEvent::Output(bytes)|PtyEvent::Extended{bytes,..}=>lane.publish(Event::Bytes{pane:lane.id,bytes}).await?,PtyEvent::ExitStatus(s)=>exit=Some(s),PtyEvent::Eof|PtyEvent::Closed=>break}
         }
@@ -940,4 +1010,60 @@ pub(crate) async fn run(
         let _ = s.close().await;
     }
     end
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn conflict_blocks_keep_each_side_in_its_own_field() {
+        let from_transport = [
+            portico_ssh::Block {
+                base: (1, 3),
+                local: (2, 4),
+                remote: (5, 6),
+            },
+            portico_ssh::Block {
+                base: (9, 9),
+                local: (7, 7),
+                remote: (8, 10),
+            },
+        ];
+        let got = conflict_blocks(&from_transport);
+        assert_eq!(
+            got,
+            vec![
+                portico_model::ConflictBlock {
+                    base: (1, 3),
+                    local: (2, 4),
+                    remote: (5, 6)
+                },
+                portico_model::ConflictBlock {
+                    base: (9, 9),
+                    local: (7, 7),
+                    remote: (8, 10)
+                },
+            ]
+        );
+        assert_eq!(got[0].local, (2, 4), "local must not swap with remote");
+    }
+
+    #[tokio::test]
+    async fn requested_loopback_port_is_honoured_or_refused() {
+        let first = local_tunnel_listener(Some(0)).await.expect("free port");
+        let port = first.local_addr().expect("bound address").port();
+        assert_ne!(port, 0, "the client asks the system for a free port");
+        let a = first.local_addr().expect("bound address");
+        assert!(a.ip().is_loopback(), "{a}");
+        // The same port a second time: refused, not silently replaced.
+        assert!(
+            local_tunnel_listener(Some(port)).await.is_err(),
+            "a busy loopback port must be refused"
+        );
+        // The saved rule's own port request is what gets bound when it is free.
+        drop(first);
+        let again = local_tunnel_listener(Some(port))
+            .await
+            .expect("the same port after release");
+        assert_eq!(again.local_addr().expect("bound address").port(), port);
+    }
 }

@@ -29,6 +29,7 @@ fn main() -> eframe::Result<()> {
                     port: 22,
                     username: "qa".into(),
                     has_password: false,
+                    tags: Vec::new(),
                 },
                 ProfileMeta {
                     icon: None,
@@ -43,6 +44,7 @@ fn main() -> eframe::Result<()> {
                     port: 23,
                     username: "fixture-not-sent".into(),
                     has_password: true,
+                    tags: Vec::new(),
                 },
             ],
             ..Snapshot::default()

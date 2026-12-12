@@ -23,6 +23,7 @@ fn workspace(tx: impl Into<CommandSink>, events: Receiver<Event>) -> Workspace {
         port: 2222,
         username: "local-metadata".into(),
         has_password: true,
+        tags: Vec::new(),
     });
     ws.pick("test");
     ws

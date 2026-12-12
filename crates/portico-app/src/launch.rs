@@ -35,43 +35,54 @@ fn default_home() -> Result<PathBuf> {
         Ok(base.join("portico-rust/profile"))
     }
 }
+fn validate_local_absolute(path: &Path, label: &str) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("Absolute path required for {label}");
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {}
+            _ => bail!("Local disk path required for {label} (no UNC or device paths)"),
+        }
+    }
+    Ok(())
+}
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> {
     let mut args = args.into_iter();
     match (args.next(), args.next(), args.next()) {
+        // --recover-draft <src> <dst>
         (Some(a), Some(s), Some(d)) if a == "--recover-draft" && args.next().is_none() => {
             let (s, d) = (PathBuf::from(s), PathBuf::from(d));
-            if !s.is_absolute() || !d.is_absolute() {
-                bail!("Absolute paths required");
-            }
+            validate_local_absolute(&s, "source draft")?;
+            validate_local_absolute(&d, "destination file")?;
             Ok(Action::Recover(s, d))
         }
-        (Some(a), Some(p), None) if a == "--list-drafts" && Path::new(&p).is_absolute() => {
-            Ok(Action::List(p.into()))
+        // --list-drafts <profile-dir>
+        (Some(a), Some(p), None) if a == "--list-drafts" => {
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "profile directory")?;
+            Ok(Action::List(p))
         }
+        // --delete-draft <file> --confirm
         (Some(a), Some(p), Some(c))
-            if a == "--delete-draft"
-                && c == "--confirm"
-                && args.next().is_none()
-                && Path::new(&p).is_absolute() =>
+            if a == "--delete-draft" && c == "--confirm" && args.next().is_none() =>
         {
-            Ok(Action::Delete(p.into()))
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "draft file")?;
+            Ok(Action::Delete(p))
         }
+        // no args → default home
         (None, None, None) => Ok(Action::Run(default_home()?)),
+        // --version / --help
         (Some(a), None, None) if a == "--version" => Ok(Action::Version),
         (Some(a), None, None) if a == "--help" || a == "-h" => Ok(Action::Help),
+        // --profile-dir <dir>
         (Some(a), Some(p), None) if a == "--profile-dir" => {
             let p = PathBuf::from(p);
-            if !p.is_absolute() {
-                bail!("An absolute local --profile-dir is required");
-            }
-            #[cfg(windows)]
-            {
-                use std::path::{Component, Prefix};
-                if !matches!(p.components().next(),Some(Component::Prefix(x)) if matches!(x.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
-                {
-                    bail!("A local disk --profile-dir is required");
-                }
-            }
+            validate_local_absolute(&p, "profile directory")?;
             Ok(Action::Run(p))
         }
         _ => bail!("Invalid arguments. {USAGE}"),
@@ -164,7 +175,7 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let view = portico_desktop::run(tx, rx);
+            let view = portico_desktop::run_with(tx, rx, Some(path.join("journals")));
             let result = backend.join();
             if let Err(err) = view {
                 eprintln!("Portico window: {err}");
@@ -181,6 +192,35 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn audit_paths_require_absolute_disk_syntax_before_io() {
+        let local = r"C:\qa\file.dpapi";
+        for p in [
+            r"\\example.invalid\share\draft.dpapi",
+            r"\\?\UNC\example.invalid\share\a",
+            r"\\.\pipe\fixture",
+            r"Z:relative",
+            r"relative",
+        ] {
+            for args in [
+                vec!["--profile-dir", p],
+                vec!["--list-drafts", p],
+                vec!["--delete-draft", p, "--confirm"],
+                vec!["--recover-draft", p, local],
+                vec!["--recover-draft", local, p],
+            ] {
+                assert!(parse(args.into_iter().map(OsString::from)).is_err());
+            }
+        }
+        for p in [local, r"\\?\C:\qa\draft.dpapi"] {
+            assert!(matches!(
+                parse(["--recover-draft".into(), p.into(), local.into()]),
+                Ok(Action::Recover(..))
+            ));
+        }
+    }
     #[test]
     fn no_unknown_or_implicit_argument() {
         assert!(parse(["--profile-dir".into(), "relative-folder".into()]).is_err());

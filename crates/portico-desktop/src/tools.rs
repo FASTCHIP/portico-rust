@@ -1,11 +1,11 @@
 //! Explicit commands and user-authored macros. No terminal stream feeds a draft.
 use crate::{
-    forms::{Dialog, DialogAction, field},
+    forms::{Dialog, DialogAction, ForwardsEdit, field},
     state::{Split, Workspace},
 };
 use eframe::egui::{self, Button, Ui};
 use portico_model::{
-    Command, Language, PaneId, SecretText, Stage,
+    Command, ForwardKind, ForwardRule, Language, PaneId, SecretText, Stage,
     manual_macro::{MAX_BODY, MAX_STEPS, MacroMeta, valid_step},
 };
 use zeroize::Zeroizing;
@@ -19,6 +19,8 @@ pub(crate) enum Tool {
     Tunnel {
         pane: PaneId,
         port: String,
+        /// Preferred loopback port of a saved rule; empty means "a free port".
+        local: String,
     },
     Line {
         pane: PaneId,
@@ -190,6 +192,12 @@ impl Tool {
                         "These values are not replaced by zero and not taken from the quality profile.",
                     ));
                 }
+                crate::state::Content::Empty => {
+                    ui.label(t(
+                        "Панель восстановлена из сохранённой раскладки; сеанс не открыт.",
+                        "Pane restored from the saved layout; no session is open.",
+                    ));
+                }
             }
             return DialogAction::Stay;
         }
@@ -217,7 +225,9 @@ impl Tool {
         match self {
             Self::Layout { .. } => unreachable!(),
             Self::Diagnostics { .. } => unreachable!(),
-            Self::Tunnel { port, .. } => {
+            Self::Tunnel { port, local, .. } => {
+                let mut edit: Option<ForwardsEdit> = None;
+                let mut start: Option<Command> = None;
                 ui.heading(t("Локальный SSH-туннель", "Local SSH tunnel"));
                 ui.label(t("Доступен локальным программам этого компьютера. Назначение — только 127.0.0.1 на выбранном SSH-сервере. Один клиент одновременно.","Available to programs on this computer. Destination is 127.0.0.1 on the selected SSH server only. One client at a time."));
                 if let Some((l, r)) = tab.sftp.tunnel_ports {
@@ -229,6 +239,7 @@ impl Tool {
                         return DialogAction::Send(Command::LocalTunnel {
                             pane,
                             remote_port: None,
+                            local_port: None,
                         });
                     }
                 } else {
@@ -246,7 +257,91 @@ impl Tool {
                         return DialogAction::Send(Command::LocalTunnel {
                             pane,
                             remote_port: p,
+                            local_port: None,
                         });
+                    }
+                }
+                ui.separator();
+                ui.heading(t("Сохранённые правила", "Saved rules"));
+                if !ws.forwards.loaded() {
+                    ui.small(t(
+                        "Хранилище ещё не вернуло список: изменения недоступны.",
+                        "The store has not delivered the list yet: edits are unavailable.",
+                    ));
+                } else if !ws.forwards.readable() {
+                    ui.strong(t(
+                        "Файл сохранённых правил не читается. Список показан пустым и не перезаписывается.",
+                        "The saved-rules file is unreadable. The list is shown empty and is never rewritten.",
+                    ));
+                } else {
+                    if ws.forwards.list().is_empty() {
+                        ui.small(t(
+                            "Сохранённых правил нет. Правило запоминает локальный порт и порт на сервере.",
+                            "No saved rules. A rule remembers the loopback port and the server port.",
+                        ));
+                    }
+                    for rule in ws.forwards.list().iter() {
+                        ui.push_id(&rule.id, |ui| {
+                            ui.horizontal(|ui| {
+                                let address = match rule.kind {
+                                    ForwardKind::Local => {
+                                        format!(
+                                            "127.0.0.1:{} → 127.0.0.1:{}",
+                                            rule.local_port, rule.remote_port
+                                        )
+                                    }
+                                    ForwardKind::Socks => "SOCKS5 127.0.0.1".to_string(),
+                                };
+                                ui.label(format!("{} · {address}", rule.name));
+                                let mut auto = rule.auto_start;
+                                if ui
+                                    .checkbox(&mut auto, t("Автозапуск", "Auto-start"))
+                                    .changed()
+                                {
+                                    edit = Some(ForwardsEdit::ToggleAuto(rule.id.clone()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        live && tab.connected_ssh(),
+                                        Button::new(t("Запустить", "Start")),
+                                    )
+                                    .clicked()
+                                {
+                                    start = ws.forwards.start(&rule.id, pane);
+                                }
+                                if ui.button(t("Удалить", "Delete")).clicked() {
+                                    edit = Some(ForwardsEdit::Remove(rule.id.clone()));
+                                }
+                            });
+                        });
+                    }
+                    egui::Grid::new("tunnel-save-rule").show(ui, |ui| {
+                        field(ui, t("Локальный порт правила", "Rule loopback port"), local);
+                        field(ui, t("Порт на сервере", "Port on server"), port);
+                    });
+                    let lp = local.parse::<u16>().ok().filter(|x| *x != 0);
+                    let rp = port.parse::<u16>().ok().filter(|x| *x != 0);
+                    if ui
+                        .add_enabled(
+                            lp.is_some() && rp.is_some(),
+                            Button::new(t("Сохранить правило", "Save rule")),
+                        )
+                        .clicked()
+                        && let (Some(lp), Some(rp)) = (lp, rp)
+                    {
+                        let name = format!("{lp}->{rp}");
+                        let id = ws.forwards.suggest_id(&name);
+                        edit = ForwardRule::new(
+                            &id,
+                            ForwardKind::Local,
+                            &name,
+                            false,
+                            lp,
+                            rp,
+                            "127.0.0.1",
+                        )
+                        .ok()
+                        .map(ForwardsEdit::Add);
                     }
                 }
                 ui.separator();
@@ -271,6 +366,14 @@ impl Tool {
                     .clicked()
                 {
                     return DialogAction::Send(Command::SocksTunnel { pane, enable: true });
+                }
+                // A start request outranks a list edit in the same frame: the
+                // rule list is written by the store, the command is not.
+                if let Some(command) = start {
+                    return DialogAction::Send(command);
+                }
+                if let Some(edit) = edit {
+                    return DialogAction::Forwards(edit);
                 }
             }
 

@@ -349,8 +349,8 @@ def cantarell_evidence(index,members,manifest):
 
 def release_evidence(revision,args,exe_hash):
     """Select the mandatory window evidence for the declared release line."""
-    assert isinstance(revision,str) and re.fullmatch(r'preview-r[1-9][0-9]*',revision),'invalid release revision'
-    number=int(revision.removeprefix('preview-r'));gates={}
+    assert isinstance(revision,str) and re.fullmatch(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)',revision),'invalid release revision'
+    number=5 if revision.startswith('desktop-preview.') else int(revision.removeprefix('preview-r'));gates={}
     if number>=5:assert getattr(args,'appearance_ui',None) and getattr(args,'interactive_ui',None),'preview-r5 requires --appearance-ui and --interactive-ui'
     if number>=3:terminal_evidence(getattr(args,'terminal_ui',None),getattr(args,'ssh_layout_ui',None),exe_hash);gates['terminal']=True
     if number>=4:rdp_evidence(getattr(args,'rdp_ui',None),exe_hash);gates['rdp']=True
@@ -371,7 +371,7 @@ def main():
     special=[d for d in dlls if any(x in d for x in ('vcruntime','msvcp','freerdp','libssl','libcrypto','node.','electron','ssl-','crypto-','winpr','ironrdp.'))];assert not special,('unsatisfied/private imports',special)
     win=Path(os.environ['SystemRoot']);unresolved=[d for d in dlls if not d.startswith(('api-ms-win-','ext-ms-win-')) and not (win/'System32'/d).is_file()];assert not unresolved,unresolved
     package=tomllib.loads((ROOT/'Cargo.toml').read_text('utf-8'))['workspace']['package'];ver=package['version'];rev=(ROOT/'PREVIEW_BUILD').read_text('ascii').strip()
-    assert re.fullmatch(r'preview-r[1-9][0-9]*',rev) and a.dest.name==f'Portico-Rust-{ver}-win64-{rev}.zip','artifact name disagrees with release identity'
+    assert re.fullmatch(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)',rev) and a.dest.name==f'Portico-Rust-{ver}-win64-{rev}.zip','artifact name disagrees with release identity'
     gates=release_evidence(rev,a,sha(app))
     label=f'Portico Rust {ver} ({rev})'
     assert subprocess.run([str(a.exe),'--version'],cwd=a.exe.parent,env={'SystemRoot':str(win),'PATH':str(win/'System32')},capture_output=True,timeout=8,check=True).stdout.decode().strip()==label

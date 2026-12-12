@@ -59,6 +59,7 @@ impl PorticoApp {
                 self.dialog = Some(Dialog::Tools(Tool::Tunnel {
                     pane: active,
                     port: String::new(),
+                    local: String::new(),
                 }));
             }
             if ui
@@ -141,6 +142,15 @@ impl PorticoApp {
     fn rdp_area(&mut self, ui: &mut Ui, pane: PaneId, lang: Language, blocked: bool) {
         let t = |a, b| lang.text(a, b);
         let can_reconnect = !self.ws.offline && !blocked;
+        if self
+            .ws
+            .tab(pane)
+            .is_some_and(|tab| matches!(tab.content, crate::state::Content::Empty))
+        {
+            let settings = self.ws.snapshot.settings.clone();
+            self.restored_pane(ui, pane, &settings, blocked);
+            return;
+        }
         let Some(tab) = self.ws.tab_mut(pane) else {
             return;
         };

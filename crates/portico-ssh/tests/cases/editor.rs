@@ -1,5 +1,5 @@
 use super::*;
-use portico_ssh::SourceState;
+use portico_ssh::{SourceState, text_conflicts};
 async fn start_flags(extra: &[&str]) -> (Fixture, portico_ssh::Session) {
     let mut args = vec!["--text-editor"];
     args.extend_from_slice(extra);
@@ -79,9 +79,13 @@ async fn reject_nontext_links_oversize_and_incomplete_reads() {
         assert!(ch.open_text(path).await.is_err());
     }
     assert_eq!(stats(&mut s), [0, 0, 0]);
-    for path in ["/bad.txt", "/nul.txt"] {
-        assert!(matches!(ch.open_text(path).await, Err(Error::NotText)));
-    }
+    // A byte that is not valid UTF-8 is now a cp1251 document, not an error;
+    // only real control bytes (NUL) still make a file non-text.
+    assert!(matches!(
+        ch.open_text("/nul.txt").await,
+        Err(Error::NotText)
+    ));
+    assert_eq!(ch.open_text("/bad.txt").await.unwrap().text(), "я");
     assert!(ch.open_text("/faults/read.bin").await.is_err());
     assert!(ch.open_text("/empty.txt").await.unwrap().text().is_empty());
     assert_eq!(stats(&mut s), [4, 4, 0]);
@@ -306,5 +310,107 @@ async fn save_refuses_setuid_oversize_and_foreign_snapshots() {
         Err(Error::WrongEditSession)
     ));
     other.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// A file that is not valid UTF-8 opens as cp1251, is written back as cp1251
+/// and is checked byte for byte. The one undefined cp1251 byte (0x98) survives
+/// as U+0098, and text outside the cp1251 repertoire is refused instead of
+/// being silently replaced.
+#[tokio::test]
+async fn cp1251_document_roundtrips_byte_exactly() {
+    let (_s, session) = start().await;
+    let mut ch = session.open_sftp(Default::default()).await.unwrap();
+    let mut snap = ch.open_text("/bad.txt").await.unwrap();
+    assert_eq!(snap.text(), "я");
+    assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Unchanged);
+    // "тест" is four bytes in cp1251, eight in UTF-8; CRLF adds two.
+    assert_eq!(ch.save_text(&mut snap, "тест\r\n").await.unwrap(), 6);
+    assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Unchanged);
+    assert_eq!(ch.open_text("/bad.txt").await.unwrap().text(), "тест\r\n");
+    assert_eq!(ch.save_text(&mut snap, "\u{98}\n").await.unwrap(), 2);
+    assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Unchanged);
+    assert_eq!(ch.open_text("/bad.txt").await.unwrap().text(), "\u{98}\n");
+    assert!(matches!(
+        ch.save_text(&mut snap, "тест \u{1f642}").await,
+        Err(Error::NotText)
+    ));
+    ch.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// A conflict keeps the file, and the same connection can read the current server
+/// version without touching the save baseline, so base, local and remote text can
+/// be compared. Both sides changed the same base line here.
+#[tokio::test]
+async fn conflict_view_reads_base_local_and_remote_without_writing() {
+    let (mut s, session) = start().await;
+    let mut ch = session.open_sftp(Default::default()).await.unwrap();
+    let mut snap = ch.open_text("/edit.conf").await.unwrap();
+    let base = snap.text().to_owned();
+    let local = "имя=локально\r\n";
+    s.command(b"edit-content\n");
+    assert!(matches!(
+        ch.save_text(&mut snap, local).await,
+        Err(Error::Conflict)
+    ));
+    // Nothing was staged; the original was only opened to verify its bytes.
+    let st = save_stats(&mut s);
+    assert_eq!(st[..5], [0, 0, 0, 0, 0], "no staging work at all");
+    assert_eq!(st[5], 1, "only the byte verification opened the original");
+    assert_eq!(stats(&mut s)[2], 0, "the original is never written");
+    assert_eq!(content(&mut s), hex("\u{feff}имя=B\r\n".as_bytes()));
+    assert_eq!(
+        snap.text(),
+        base,
+        "a refused save must not rebase the snapshot"
+    );
+    // The remote version is readable and separate from the save baseline.
+    let remote = ch.reread(&snap).await.unwrap();
+    assert_eq!(remote.text(), "\u{feff}имя=B\r\n");
+    assert_eq!(remote.path(), snap.path());
+    assert_eq!(remote.versions(), 1);
+    assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Changed);
+    // The three versions agree on exactly one changed base line.
+    assert_eq!(
+        text_conflicts(&base, local, remote.text()),
+        Ok(vec![(0, 1)])
+    );
+    // A save of the local text against a fresh baseline is still refused: the
+    // conflict view never authorises the write.
+    assert_eq!(content(&mut s), hex("\u{feff}имя=B\r\n".as_bytes()));
+    assert_eq!(
+        ch.check_text(&remote).await.unwrap(),
+        SourceState::Unchanged
+    );
+    ch.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// Saved versions are kept in memory per document: undo/redo/restore move the
+/// cursor, never the file, and the count is bounded.
+#[tokio::test]
+async fn editor_history_navigates_saved_versions_without_writing() {
+    let (mut s, session) = start().await;
+    let mut ch = session.open_sftp(Default::default()).await.unwrap();
+    let mut snap = ch.open_text("/edit.conf").await.unwrap();
+    let original = snap.text().to_owned();
+    assert_eq!(snap.versions(), 1);
+    assert_eq!(snap.version(), Some(0));
+    assert_eq!(ch.save_text(&mut snap, "one\n").await.unwrap(), 4);
+    assert_eq!(ch.save_text(&mut snap, "two\n").await.unwrap(), 4);
+    assert_eq!(snap.versions(), 3);
+    assert_eq!(snap.version(), Some(2));
+    assert_eq!(snap.undo(), Some("one\n"));
+    assert_eq!(snap.version(), Some(1));
+    assert_eq!(snap.undo(), Some(original.as_str()));
+    assert_eq!(snap.undo(), None, "the first version is a floor");
+    assert_eq!(snap.redo(), Some("one\n"));
+    assert_eq!(snap.restore(2), Some("two\n"));
+    assert_eq!(snap.restore(9), None, "no version may be invented");
+    // Navigation is client state only: the server still has the last save.
+    assert_eq!(content(&mut s), hex(b"two\n"));
+    assert_eq!(snap.text(), "two\n");
+    ch.close().await.unwrap();
     session.close().await.unwrap();
 }

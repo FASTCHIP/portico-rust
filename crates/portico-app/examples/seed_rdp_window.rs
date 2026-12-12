@@ -67,6 +67,7 @@ fn main() -> Result<()> {
                 host: "127.0.0.1".into(),
                 port,
                 username: user.clone(),
+                tags: Vec::new(),
             },
             password,
         )?;

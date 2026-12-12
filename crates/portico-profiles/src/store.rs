@@ -17,6 +17,12 @@ mod recovery;
 
 const DB_FILE: &str = "profiles-v1.json";
 const PINS_FILE: &str = "ssh-pins-v1.json";
+/// Workspace pane layout: a tiny printable record, not part of the profile database.
+const LAYOUT_FILE: &str = "layout-v1.txt";
+const MAX_LAYOUT: usize = 4096;
+/// Saved SSH forward rules; the model owns the format, the store only keeps bytes.
+const FORWARDS_FILE: &str = "forwards-v1.txt";
+const MAX_FORWARDS: usize = 8192;
 
 /// Exclusive process lock for a dedicated store directory, not an OS privilege boundary.
 /// Never expose the store or its transport-only method directly to UI/IPC.
@@ -167,10 +173,25 @@ impl Store {
         password: PasswordChange,
     ) -> Result<ProfileMeta> {
         self.check_unchanged()?;
+        let mut next = self.db.clone();
+        let meta = Self::apply_draft(&mut next, draft, password)?;
+        self.commit(next)?;
+        Ok(meta)
+    }
+
+    /// Apply one draft to `db` without writing: the single place that validates a
+    /// profile identity and seals or keeps its credential. Reads the previous row
+    /// from `db`, so a batch can chain several drafts against one working copy
+    /// without cloning the whole database per draft.
+    fn apply_draft(
+        db: &mut Database,
+        draft: ProfileDraft,
+        password: PasswordChange,
+    ) -> Result<ProfileMeta> {
         let index = draft
             .id
             .as_deref()
-            .map(|id| profile_index(&self.db, id))
+            .map(|id| profile_index(db, id))
             .transpose()?;
         let id = draft.id.clone().unwrap_or_else(new_id);
         let gateway = draft.gateway.clone();
@@ -179,7 +200,7 @@ impl Store {
             PasswordChange::Clear => None,
             PasswordChange::Keep => {
                 let mut retained = None;
-                if let Some(old) = index.map(|i| &self.db.profiles[i])
+                if let Some(old) = index.and_then(|i| db.profiles.get(i))
                     && let Some(password) = &old.password
                 {
                     if old.gateway != gateway
@@ -207,7 +228,7 @@ impl Store {
                 if !fields.supports_book() {
                     return Err(Error::InvalidInput("account protocol"));
                 }
-                let account = &self.db.accounts[account_index(&self.db, &account_id)?];
+                let account = &db.accounts[account_index(db, &account_id)?];
                 if account.meta.username != fields.username {
                     return Err(Error::AccountMismatch);
                 }
@@ -224,14 +245,31 @@ impl Store {
             password: credential,
         };
         let meta = row.meta();
-        let mut next = self.db.clone();
         if let Some(index) = index {
-            next.profiles[index] = row;
+            db.profiles[index] = row;
         } else {
-            next.profiles.push(row);
+            db.profiles.push(row);
+        }
+        Ok(meta)
+    }
+
+    /// Save several drafts in one write. Validation of every draft happens on a
+    /// working copy first; a failure leaves the file and the live database
+    /// untouched, so a group edit is all-or-nothing. Passwords are kept, never
+    /// replaced: a draft whose endpoint changed is refused instead of silently
+    /// dropping its saved credential.
+    pub fn save_profiles(&mut self, drafts: Vec<ProfileDraft>) -> Result<Vec<ProfileMeta>> {
+        if drafts.is_empty() {
+            return Err(Error::InvalidInput("empty batch"));
+        }
+        self.check_unchanged()?;
+        let mut next = self.db.clone();
+        let mut metas = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            metas.push(Self::apply_draft(&mut next, draft, PasswordChange::Keep)?);
         }
         self.commit(next)?;
-        Ok(meta)
+        Ok(metas)
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<()> {
@@ -448,6 +486,55 @@ impl Store {
         self.commit(next)
     }
 
+    /// The persisted pane layout record, or an empty string when absent/unreadable.
+    /// A foreign, oversized or non-UTF-8 file is treated as "no layout", never repaired.
+    pub fn layout(&self) -> String {
+        match storage::read_raw(&self.root.join(LAYOUT_FILE)) {
+            Ok(Some(bytes)) if bytes.len() <= MAX_LAYOUT => match String::from_utf8(bytes) {
+                Ok(text) if layout_text_ok(&text) => text,
+                _ => String::new(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// Stores the layout record verbatim. Rejects anything that is not plain printable
+    /// text, so a malformed record can never reach the disk through this path.
+    pub fn save_layout(&mut self, text: &str) -> Result<()> {
+        if !layout_text_ok(text) {
+            return Err(Error::InvalidInput("layout"));
+        }
+        self.check_unchanged()?;
+        let exists = self.root.join(LAYOUT_FILE).is_file();
+        storage::replace_bytes(&self.root, LAYOUT_FILE, text.as_bytes(), exists)
+    }
+
+    /// The persisted saved-forward-rules record, or an empty string when
+    /// absent/unreadable. A foreign, oversized or non-UTF-8 file is treated as
+    /// "no saved rules", never repaired: the model refuses a bad file instead of
+    /// dropping half of it.
+    pub fn forwards(&self) -> String {
+        match storage::read_raw(&self.root.join(FORWARDS_FILE)) {
+            Ok(Some(bytes)) if bytes.len() <= MAX_FORWARDS => match String::from_utf8(bytes) {
+                Ok(text) if forwards_text_ok(&text) => text,
+                _ => String::new(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// Stores the saved-forward-rules record verbatim. Rejects anything that is
+    /// not plain printable ASCII or a newline, so a malformed record can never
+    /// reach the disk through this path.
+    pub fn save_forwards(&mut self, text: &str) -> Result<()> {
+        if !forwards_text_ok(text) {
+            return Err(Error::InvalidInput("forwards"));
+        }
+        self.check_unchanged()?;
+        let exists = self.root.join(FORWARDS_FILE).is_file();
+        storage::replace_bytes(&self.root, FORWARDS_FILE, text.as_bytes(), exists)
+    }
+
     pub fn export_metadata(&self) -> Result<MetadataExport> {
         if self.db.profiles.iter().any(|p| p.gateway.is_some()) {
             return Err(Error::InvalidInput(
@@ -589,6 +676,18 @@ impl Store {
         self.raw_db = Some(raw);
         Ok(())
     }
+}
+
+/// The layout record is machine-written plain text: bounded, printable or newline only.
+/// Anything else is refused on write and ignored on read, so no binary reaches the file.
+fn layout_text_ok(text: &str) -> bool {
+    text.len() <= MAX_LAYOUT && text.chars().all(|c| c == '\n' || (' '..='~').contains(&c))
+}
+
+/// The forward record follows the same rule: bounded, printable ASCII or a
+/// newline. The model parses it strictly on the way in; the store never does.
+fn forwards_text_ok(text: &str) -> bool {
+    text.len() <= MAX_FORWARDS && text.chars().all(|c| c == '\n' || (' '..='~').contains(&c))
 }
 
 /// "name (copy)", then "name (copy 2)"…, never colliding with a row of the same folder.
