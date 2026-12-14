@@ -226,6 +226,46 @@ fn shutdown_skips_pending_work_and_disconnect_is_not_busy() {
 }
 
 #[test]
+fn a_resize_request_stays_addressed_to_its_own_pane() {
+    let (tx, rx) = channel(3);
+    tx.send(open(1)).unwrap();
+    tx.send(open(2)).unwrap();
+    tx.send(Command::RdpResize {
+        pane: 2,
+        width: 1024,
+        height: 768,
+    })
+    .unwrap();
+    assert!(matches!(
+        next(&rx),
+        Some(Delivery::Command(Command::OpenLocal { pane: 1, .. }))
+    ));
+    assert!(matches!(
+        next(&rx),
+        Some(Delivery::Command(Command::OpenLocal { pane: 2, .. }))
+    ));
+    match next(&rx) {
+        Some(Delivery::Command(Command::RdpResize {
+            pane,
+            width,
+            height,
+        })) => assert_eq!((pane, width, height), (2, 1024, 768)),
+        _ => panic!("expected the resize request for pane 2"),
+    }
+    assert_eq!(
+        format!(
+            "{:?}",
+            Command::RdpResize {
+                pane: 2,
+                width: 800,
+                height: 600,
+            }
+        ),
+        "RdpResize"
+    );
+}
+
+#[test]
 fn number_of_reserved_close_slots_is_bounded_even_if_consumer_never_retires() {
     let (tx, rx) = channel(1);
     for pane in 1..=(MAX_PANES + 1) as PaneId {

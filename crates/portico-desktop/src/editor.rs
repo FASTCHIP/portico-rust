@@ -2,7 +2,7 @@
 //! user-selected, previously nonexistent LOCAL file can be published here.
 use crate::picker::Selection;
 use eframe::egui;
-use portico_model::{EditorReply, Language, PaneId, SecretText};
+use portico_model::{EditorEncoding, EditorReply, Language, PaneId, SecretText};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -10,8 +10,12 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod find_replace;
+mod gutter;
 mod history;
+mod marks;
 mod merge_view;
+mod regex;
+mod search_bar;
 mod syntax;
 const MAX: usize = 256 * 1024;
 /// Bounded draft history: at most this many versions, each at most `MAX` bytes.
@@ -53,6 +57,14 @@ impl Draft {
 /// draft use the same line structure: CRLF becomes LF and the BOM is dropped.
 fn normalized(text: &str) -> Zeroizing<String> {
     Draft::from_text(text).body
+}
+/// Display name of a document encoding. The same spelling is used in both
+/// languages, so it is never translated.
+fn encoding_name(encoding: EditorEncoding) -> &'static str {
+    match encoding {
+        EditorEncoding::Utf8 => "UTF-8",
+        EditorEncoding::Cp1251 => "Windows-1251",
+    }
 }
 fn save_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::path::Component;
@@ -96,6 +108,8 @@ pub(crate) struct Editor {
     pub(crate) path: String,
     draft: Option<Draft>,
     pending: bool,
+    /// A check's conflict ranges refer to the draft as sent, not later edits.
+    check_stale: bool,
     dirty: bool,
     remote_saving: bool,
     recovery: Option<PathBuf>,
@@ -106,12 +120,22 @@ pub(crate) struct Editor {
     writing: Option<Receiver<io::Result<PathBuf>>>,
     mode: syntax::Mode,
     picked_mode: bool,
+    /// Encoding the draft would be written back as; starts as the encoding the
+    /// file was opened with and can be changed in the editor.
+    encoding: EditorEncoding,
+    /// Encoding the server file had when it was opened, for the transcode hint.
+    opened_encoding: EditorEncoding,
     /// The text as opened from the server, for the base column of a conflict.
     opened: Option<Zeroizing<String>>,
     /// Three-version view of the last refused save, cleared by any new check.
     merge: Option<merge_view::MergeView>,
     /// Bounded versions of this draft; `None` until the first version is kept.
     history: Option<history::DraftHistory>,
+    /// Lines that differ from the version this draft was opened from.
+    marks: marks::EditMarks,
+    /// Paint the line-number gutter next to the text; off shows plain text.
+    numbers: bool,
+    search: search_bar::Search,
 }
 impl Editor {
     pub fn new(pane: PaneId, doc: u64, path: String) -> Self {
@@ -124,6 +148,7 @@ impl Editor {
             path,
             draft: None,
             pending: true,
+            check_stale: false,
             dirty: false,
             remote_saving: false,
             recovery: None,
@@ -134,9 +159,14 @@ impl Editor {
             writing: None,
             mode: syntax::Mode::Text,
             picked_mode: false,
+            encoding: EditorEncoding::Utf8,
+            opened_encoding: EditorEncoding::Utf8,
             opened: None,
             merge: None,
             history: None,
+            marks: marks::EditMarks::default(),
+            numbers: true,
+            search: search_bar::Search::default(),
         }
     }
     /// Keep the current draft as a version; the history is created on first use.
@@ -148,7 +178,59 @@ impl Editor {
         let kept = self
             .history
             .get_or_insert_with(|| history::DraftHistory::new(HISTORY_VERSIONS, MAX));
-        kept.record(&draft.body, reason);
+        if kept.record(&draft.body, reason) {
+            self.search.forget_undo();
+        }
+    }
+    fn draft_changed(&mut self) {
+        self.check_stale = self.pending && !self.remote_saving;
+        self.merge = None;
+        self.dirty = true;
+        self.discard = false;
+    }
+    fn current_version_kept(&self) -> bool {
+        matches!((&self.draft, &self.history), (Some(draft), Some(kept))
+            if kept.current_text() == Some(draft.body.as_str()))
+    }
+    /// Recompute the edit marks of the draft against the opened version; called
+    /// only when the text or the base changed, never on every frame.
+    fn refresh_marks(&mut self) {
+        let fresh = match (self.opened.as_deref(), self.draft.as_ref()) {
+            (Some(base), Some(draft)) => marks::EditMarks::between(base, &draft.body),
+            _ => marks::EditMarks::default(),
+        };
+        self.marks = fresh;
+    }
+    /// One status line naming the changed lines, bounded to six ranges.
+    fn marks_line(&self, l: Language, count: usize) -> String {
+        let ranges = self.marks.ranges();
+        let mut shown: Vec<String> = ranges
+            .iter()
+            .take(6)
+            .map(|&(a, b)| {
+                if a == b {
+                    a.to_string()
+                } else {
+                    format!("{a}–{b}")
+                }
+            })
+            .collect();
+        if count > shown.len() {
+            shown.push(format!(
+                "+{} {}",
+                count - shown.len(),
+                l.text("ещё", "more")
+            ));
+        }
+        // Ranges are inclusive and disjoint. The suffix counts hidden ranges,
+        // but the total includes every marked line, even in those ranges.
+        let lines: u64 = ranges.iter().map(|&(a, b)| u64::from(b - a) + 1).sum();
+        format!(
+            "{} {} · {}",
+            l.text("Отмеченные строки:", "Marked lines:"),
+            lines,
+            shown.join(", ")
+        )
     }
     /// Syntax mode in effect, for window tests and status.
     #[cfg(test)]
@@ -160,6 +242,11 @@ impl Editor {
         self.draft
             .as_ref()
             .map(|d| SecretText::new(d.encode().to_string()))
+    }
+    /// Encoding the next save writes. Named once here so the command and the UI
+    /// cannot disagree about what the file will contain.
+    pub fn save_encoding(&self) -> EditorEncoding {
+        self.encoding
     }
     pub fn bring_back(&mut self) {
         self.hidden = false;
@@ -179,14 +266,27 @@ impl Editor {
             return;
         }
         match reply {
-            EditorReply::Opened(s) if self.draft.is_none() => {
+            EditorReply::Opened { text, encoding } if self.draft.is_none() => {
                 if !self.picked_mode {
-                    self.mode = syntax::detect(&self.path, s.expose());
+                    self.mode = syntax::detect(&self.path, text.expose());
                 }
-                self.opened = Some(normalized(s.expose()));
-                self.draft = Some(Draft::from_text(s.expose()));
+                self.encoding = encoding;
+                self.opened_encoding = encoding;
+                self.opened = Some(normalized(text.expose()));
+                self.draft = Some(Draft::from_text(text.expose()));
                 self.notice.clear();
                 self.remember(history::Reason::Opened);
+            }
+            // A check result is not an acknowledgement of a write in flight.
+            EditorReply::Checked { .. } if self.remote_saving => return,
+            EditorReply::Checked { .. } if self.check_stale => {
+                self.merge = None;
+                self.notice = l
+                    .text(
+                        "Черновик изменён — повторите проверку.",
+                        "Draft changed — please re-check.",
+                    )
+                    .into();
             }
             EditorReply::Checked {
                 unchanged,
@@ -202,20 +302,8 @@ impl Editor {
                         .into();
                 } else {
                     let truncated = conflict.as_ref().is_some_and(|c| c.truncated);
-                    self.notice = if truncated {
-                        l.text(
-                            "Конфликт: файл изменён или удалён. Слишком много строк для сравнения, сохраните локальную копию.",
-                            "Conflict: source changed or was deleted. Too many lines to compare, save a local copy.",
-                        )
-                    } else {
-                        l.text(
-                            "Конфликт: файл изменён или удалён. Сравните три версии ниже.",
-                            "Conflict: source changed or was deleted. Compare the three versions below.",
-                        )
-                    }
-                    .into();
                     self.merge = match (conflict, self.opened.as_deref(), self.draft.as_ref()) {
-                        (Some(view), Some(base), Some(draft)) if !view.truncated => {
+                        (Some(view), Some(base), Some(draft)) if !truncated => {
                             merge_view::MergeView::new(
                                 base,
                                 &draft.body,
@@ -225,6 +313,23 @@ impl Editor {
                         }
                         _ => None,
                     };
+                    self.notice = if truncated {
+                        l.text(
+                            "Конфликт: файл изменён или удалён. Слишком много строк для сравнения, сохраните локальную копию.",
+                            "Conflict: source changed or was deleted. Too many lines to compare, save a local copy.",
+                        )
+                    } else if self.merge.is_some() {
+                        l.text(
+                            "Конфликт: файл изменён или удалён.",
+                            "Conflict: source changed or was deleted.",
+                        )
+                    } else {
+                        l.text(
+                            "Конфликт: файл изменён или удалён. Сравнение недоступно. Сохраните локальную копию.",
+                            "Conflict: source changed or was deleted. Comparison unavailable. Save a local copy.",
+                        )
+                    }
+                    .into();
                 }
             }
             EditorReply::RecoveryReady { path } if self.remote_saving => {
@@ -239,6 +344,13 @@ impl Editor {
                 }
                 self.dirty = false;
                 self.discard = false;
+                // The server file now holds the bytes we wrote, so the encoding
+                // the next save starts from is the one this save used.
+                self.opened_encoding = self.encoding;
+                // The transport advances its comparison snapshot on the same
+                // acknowledgement. Keep the normalized base in sync with it.
+                self.opened = self.draft.as_ref().map(|draft| draft.body.clone());
+                self.merge = None;
                 self.notice = format!(
                     "{}: {bytes} {}",
                     l.text("Записано на сервер", "Written to server"),
@@ -250,7 +362,9 @@ impl Editor {
             _ => return,
         }
         self.pending = false;
+        self.check_stale = false;
         self.remote_saving = false;
+        self.refresh_marks();
     }
     pub fn show(&mut self, ctx: &egui::Context, l: Language, connected: bool) -> Action {
         let t = |a, b| l.text(a, b);
@@ -261,6 +375,15 @@ impl Editor {
             self.notice = t(
                 "Соединение прервано. Проверьте файл перед повторной записью.",
                 "Disconnected. Check the file before saving again.",
+            )
+            .into();
+        } else if !connected && self.pending && self.draft.is_some() {
+            // A read-only check no longer owns the draft's editing controls.
+            self.pending = false;
+            self.check_stale = false;
+            self.notice = t(
+                "Соединение прервано. Проверка файла не завершена.",
+                "Disconnected. File check interrupted.",
             )
             .into();
         }
@@ -365,16 +488,29 @@ impl Editor {
     /// Move the chosen sides of the conflict view into the draft and drop the
     /// view. True when a view was applied; the server file is never touched.
     pub fn apply_merge(&mut self) -> bool {
-        let Some(merged) = self.merge.as_ref().map(merge_view::MergeView::merged) else {
+        if self.remote_saving || self.writing.is_some() {
+            return false;
+        }
+        let (Some(view), Some(draft)) = (&mut self.merge, &mut self.draft) else {
             return false;
         };
-        let Some(draft) = self.draft.as_mut() else {
-            return false;
+        let merged = Zeroizing::new(view.merged());
+        // Each input can fit independently while their combination does not.
+        let bom = if draft.bom { 3 } else { 0 };
+        let extra_cr = if draft.crlf {
+            merged.matches('\n').count()
+        } else {
+            0
         };
-        draft.body = Zeroizing::new(merged);
-        self.dirty = true;
-        self.merge = None;
+        if merged.len() + bom + extra_cr > MAX {
+            view.over_limit = true;
+            return false;
+        }
+        draft.body = merged;
+        self.search.invalidate();
+        self.draft_changed();
         self.remember(history::Reason::MergeApplied);
+        self.refresh_marks();
         true
     }
     fn controls(
@@ -465,7 +601,34 @@ impl Editor {
                 })
                 .response
                 .labelled_by(label);
+            ui.checkbox(&mut self.numbers, t("Номера строк", "Line numbers"));
+            ui.separator();
+            ui.label(t("Кодировка:", "Encoding:"));
+            if writing {
+                ui.disable();
+            }
+            for enc in [EditorEncoding::Utf8, EditorEncoding::Cp1251] {
+                if ui
+                    .selectable_label(self.encoding == enc, encoding_name(enc))
+                    .clicked()
+                {
+                    self.encoding = enc;
+                }
+            }
         });
+        if self.encoding != self.opened_encoding {
+            ui.label(format!(
+                "{} {} → {}",
+                t(
+                    "Следующая запись перекодирует файл:",
+                    "The next write transcodes the file:"
+                ),
+                encoding_name(self.opened_encoding),
+                encoding_name(self.encoding)
+            ));
+        }
+        let body_id = egui::Id::new(("sftp-document-body", self.pane, self.doc));
+        self.search_ui(ui, l, body_id, writing, native);
         ui.small(t(
             "Ctrl+S записывает файл на сервер; локальная копия — отдельной кнопкой.",
             "Ctrl+S writes the file to the server; a local copy has its own button.",
@@ -493,6 +656,10 @@ impl Editor {
         if let Some(view) = self.merge.as_mut() {
             let (taken, total) = view.summary();
             ui.separator();
+            ui.label(t(
+                "Сравните три версии ниже.",
+                "Compare the three versions below.",
+            ));
             ui.label(
                 egui::RichText::new(format!(
                     "{} {taken} / {total}",
@@ -574,13 +741,22 @@ impl Editor {
                     }
                 });
             if ui
-                .button(t(
-                    "Применить выбранное к черновику",
-                    "Apply the chosen sides to the draft",
-                ))
+                .add_enabled(
+                    !writing,
+                    egui::Button::new(t(
+                        "Применить выбранное к черновику",
+                        "Apply the chosen sides to the draft",
+                    )),
+                )
                 .clicked()
             {
                 apply_merge = true;
+            }
+            if view.over_limit {
+                ui.colored_label(ui.visuals().error_fg_color, t(
+                    "Результат превышает лимит 256 КиБ. Черновик не изменён. Выберите другие блоки.",
+                    "The result exceeds the limit of 256 KiB. Draft unchanged. Choose different blocks.",
+                ));
             }
         }
         if hide_merge {
@@ -605,6 +781,9 @@ impl Editor {
             ui.collapsing(
                 t("История черновика", "Draft history"),
                 |ui| {
+                    if writing {
+                        ui.disable();
+                    }
                     ui.horizontal_wrapped(|ui| {
                         let can_undo = current.is_some_and(|pos| pos > 0);
                         if ui
@@ -664,10 +843,35 @@ impl Editor {
                 },
             );
         }
-        if keep_version {
+        let navigating = undo_history || redo_history || restore_from_history.is_some();
+        // Never shift the indexes of rows being restored, or move the draft
+        // while a save is awaiting acknowledgement. Compare text only on demand:
+        // dirty is relative to the server, not to the current history entry.
+        let moved = if writing {
+            None
+        } else if keep_version {
             self.remember(history::Reason::Manual);
-        }
-        let moved = if undo_history {
+            self.store_notice = if self.current_version_kept() {
+                t(
+                    "Версия есть в истории черновика.",
+                    "Version kept in draft history.",
+                )
+            } else {
+                t(
+                    "Версия не помещается в историю.",
+                    "Version exceeds the history limit.",
+                )
+            }
+            .into();
+            None
+        } else if navigating && !self.current_version_kept() {
+            self.store_notice = t(
+                "Сначала нажмите «Запомнить версию», чтобы не потерять правки.",
+                "Click “Keep this version” first to avoid losing your edits.",
+            )
+            .into();
+            None
+        } else if undo_history {
             self.history.as_mut().and_then(history::DraftHistory::undo)
         } else if redo_history {
             self.history.as_mut().and_then(history::DraftHistory::redo)
@@ -678,22 +882,31 @@ impl Editor {
         }
         .map(str::to_owned);
         if let Some(text) = moved {
+            self.search.invalidate();
             if let Some(draft) = self.draft.as_mut() {
                 draft.body = Zeroizing::new(text);
             }
-            self.dirty = true;
-            self.merge = None;
+            self.draft_changed();
+            self.refresh_marks();
             self.store_notice = t(
                 "Текст взят из истории черновика. Файл на сервере не изменён.",
                 "Text taken from the draft history. The server file is unchanged.",
             )
             .into();
         }
+        if let Some(count) = self.marks.summary() {
+            ui.label(egui::RichText::new(self.marks_line(l, count)).small());
+        }
+        let mut marks_changed = false;
         if let Some(d) = &mut self.draft {
             let enabled = !writing;
             let lab = ui.label(t("Текст файла", "File text")).id;
             let data = &mut *d.body;
+            let reveal = self.search.selection(&ctx, body_id, data);
+            let selected = self.search.hit();
             let mut changed = false;
+            let marks = &self.marks;
+            let mark_bg = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
             egui::ScrollArea::vertical()
                 .max_height(if native {
                     (ctx.content_rect().height() - 330.).max(120.)
@@ -704,27 +917,63 @@ impl Editor {
                 .show(ui, |ui| {
                     let mode = self.mode;
                     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                        ui.fonts_mut(|f| f.layout_job(syntax::job(ui, mode, buf.as_str(), wrap)))
+                        let mut job = syntax::job(ui, mode, buf.as_str(), wrap);
+                        syntax::paint_lines(&mut job, marks, mark_bg);
+                        search_bar::paint(&mut job, selected);
+                        ui.fonts_mut(|f| f.layout_job(job))
                     };
-                    let resp = ui
-                        .add_enabled(
-                            enabled,
-                            egui::TextEdit::multiline(data)
-                                .lock_focus(true)
-                                .desired_rows(if native {
-                                    ((ctx.content_rect().height() - 330.)
-                                        / ui.text_style_height(&egui::TextStyle::Monospace))
-                                    .clamp(7., 100.) as usize
-                                } else if large {
-                                    24
-                                } else {
-                                    6
-                                })
-                                .desired_width(f32::INFINITY)
-                                .char_limit(MAX)
-                                .layouter(&mut layouter),
-                        )
-                        .labelled_by(lab);
+                    let resp = {
+                        let numbers = self.numbers;
+                        let total = gutter::line_count(data);
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+                        let lead = if numbers && char_w.is_finite() && char_w > 0.0 {
+                            (char_w * gutter::gutter_chars(total, 0) as f32 + 8.0)
+                                .clamp(8.0, 118.0)
+                                .round() as i8
+                        } else {
+                            4
+                        };
+                        let edit = egui::TextEdit::multiline(data)
+                            .id(body_id)
+                            .lock_focus(true)
+                            .desired_rows(if native {
+                                ((ctx.content_rect().height() - 330.)
+                                    / ui.text_style_height(&egui::TextStyle::Monospace))
+                                .clamp(7., 100.) as usize
+                            } else if large {
+                                24
+                            } else {
+                                6
+                            })
+                            .desired_width(f32::INFINITY)
+                            .char_limit(MAX)
+                            .margin(egui::Margin {
+                                left: lead,
+                                right: 4,
+                                top: 2,
+                                bottom: 2,
+                            })
+                            .layouter(&mut layouter);
+                        let out = ui.add_enabled_ui(enabled, |ui| edit.show(ui)).inner;
+                        if let Some(cursor) = reveal {
+                            let rect = out
+                                .galley
+                                .pos_from_cursor(cursor)
+                                .translate(out.galley_pos.to_vec2());
+                            ui.scroll_to_rect(rect.expand(3.), Some(egui::Align::Center));
+                        }
+                        if numbers && lead > 4 {
+                            gutter::paint(
+                                ui,
+                                out.galley_pos,
+                                &out.galley,
+                                out.text_clip_rect,
+                                total,
+                            );
+                        }
+                        out.response.response.labelled_by(lab)
+                    };
                     changed = resp.changed();
                     if enabled {
                         use egui::accesskit::{Action, ActionData};
@@ -751,9 +1000,10 @@ impl Editor {
                     }
                 });
             if changed {
-                self.dirty = true;
-                self.discard = false;
+                self.search.invalidate();
+                self.draft_changed();
                 self.store_notice.clear();
+                marks_changed = true;
             }
             if ui
                 .add_enabled(
@@ -789,7 +1039,10 @@ impl Editor {
                     egui::Button::new(t("Сохранить локальную копию", "Save local copy")),
                 )
                 .clicked();
-            if save && enabled {
+            if save
+                && enabled
+                && let Some(d) = &self.draft
+            {
                 if let Some(path) = self.picker.path() {
                     let bytes = d.encode();
                     let (tx, rx) = mpsc::channel();
@@ -800,6 +1053,7 @@ impl Editor {
                         })
                         .is_ok()
                     {
+                        self.discard = false;
                         self.writing = Some(rx);
                     } else {
                         self.store_notice =
@@ -810,6 +1064,9 @@ impl Editor {
                         t("Выберите новый локальный файл.", "Choose a new local file.").into();
                 }
             }
+        }
+        if marks_changed {
+            self.refresh_marks();
         }
         if !self.store_notice.is_empty() {
             ui.label(&self.store_notice);
@@ -847,5 +1104,9 @@ impl Editor {
         action
     }
 }
+#[cfg(test)]
+mod encoding_tests;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;

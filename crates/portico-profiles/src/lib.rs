@@ -9,6 +9,11 @@ mod vault;
 pub use data::MetadataExport;
 pub use store::Store;
 
+/// The volume name an explicitly granted folder is offered under. One fixed
+/// letter, chosen here and not in the window or the session, so a grant can never
+/// name a drive that this machine actually has.
+pub const RDP_SHARE_DOS_NAME: &str = "P:";
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +30,8 @@ pub enum Error {
     InvalidInput(&'static str),
     #[error("store size limit exceeded")]
     Limit,
+    #[error("editor draft exceeds the recovery size limit")]
+    DraftTooLarge,
     #[error("record not found")]
     NotFound,
     #[error("name already exists")]

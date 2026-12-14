@@ -162,15 +162,19 @@ pub(crate) fn normalize_tags(tags: &[String]) -> Vec<String> {
             continue;
         }
         // A leading `#` is the search shorthand, not part of the stored tag, so
-        // "смена" and "#Смена" are the same tag. `chars().take()` can only stop
-        // on a UTF-8 boundary.
+        // "смена" and "#Смена" are the same tag. Older profiles and imports
+        // carry `##Тест` and `# #Второй`, where a space follows the hash, so
+        // the shorthand and the spaces after it are all dropped. `chars().take()`
+        // can only stop on a UTF-8 boundary and may leave a trailing space,
+        // which is not part of a tag either.
         let lowered = trimmed.to_lowercase();
-        let without_hash = lowered.strip_prefix('#').unwrap_or(lowered.as_str());
+        let without_hash = lowered.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
         let tag: String = without_hash.chars().take(MAX_TAG_CHARS).collect();
-        if tag.is_empty() || out.contains(&tag) {
+        let tag = tag.trim_end();
+        if tag.is_empty() || out.iter().any(|existing| existing == tag) {
             continue;
         }
-        out.push(tag);
+        out.push(tag.to_string());
         if out.len() == MAX_TAGS {
             break;
         }
@@ -453,16 +457,13 @@ pub(crate) fn check_username(username: &str, required: bool) -> Result<()> {
 }
 
 pub(crate) fn check_host(host: &str, port: u16) -> Result<()> {
-    if port == 0
-        || host.is_empty()
-        || host.len() > 255
-        || !host.bytes().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'[' | b']' | b'-')
-        })
-    {
-        return Err(Error::InvalidInput("endpoint"));
+    // One rule for both directions: the record parser drops rows the store
+    // could not have written, so the shape lives in the model.
+    if portico_model::pins::host_ok(host, port) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput("endpoint"))
     }
-    Ok(())
 }
 
 pub(crate) fn check_segment(segment: &str) -> Result<()> {
@@ -592,6 +593,28 @@ mod tags_tests {
 
         let many: Vec<String> = (0..20).map(|i| format!("t{i}")).collect();
         assert_eq!(normalize_tags(&many).len(), MAX_TAGS);
+    }
+
+    #[test]
+    fn normalize_strips_repeated_hashes_and_trailing_space_after_truncation() {
+        // `#` — шорткат поиска, а не часть метки: `##Тест` и `# #Второй`
+        // приходят из старых профилей и из импорта, где пробел стоит после
+        // хеша. Обрезка до `MAX_TAG_CHARS` может оставить хвостовой пробел,
+        // но он не часть метки.
+        let truncated = format!("{} b", "a".repeat(MAX_TAG_CHARS - 1));
+        let raw: Vec<String> = vec!["##Тест".into(), "# #Второй".into(), truncated];
+        let out = normalize_tags(&raw);
+        assert_eq!(
+            out,
+            vec![
+                "тест".to_string(),
+                "второй".to_string(),
+                "a".repeat(MAX_TAG_CHARS - 1),
+            ],
+            "{out:?}"
+        );
+        // Повторная нормализация уже сохранённых меток ничего не меняет.
+        assert_eq!(normalize_tags(&out), out);
     }
 
     #[test]

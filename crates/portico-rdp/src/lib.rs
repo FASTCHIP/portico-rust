@@ -9,12 +9,14 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
+pub mod credssp;
 #[cfg(feature = "desktop-session")]
 pub mod peer;
 #[cfg(feature = "desktop-session")]
 pub mod session;
 mod tls;
 
+pub use credssp::{CredsspError, Identity, LogonFailure, Outcome, Protocol, credssp_loopback};
 pub use tls::{VerifiedTls, with_verified_loopback_tls};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -48,6 +50,7 @@ pub enum Error {
     UnsupportedKey,
     CertificateRejected(rustls::Error),
     Tls(rustls::Error),
+    Credssp(CredsspError),
 }
 
 impl fmt::Display for Error {
@@ -67,6 +70,7 @@ impl fmt::Display for Error {
                 write!(f, "TLS server certificate verification failed: {e}")
             }
             Self::Tls(e) => write!(f, "TLS: {e}"),
+            Self::Credssp(e) => write!(f, "CredSSP: {e}"),
         }
     }
 }

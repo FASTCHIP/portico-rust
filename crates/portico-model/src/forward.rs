@@ -16,6 +16,8 @@ use std::fmt;
 
 /// Hard cap on saved rules; one too many is a refusal, never a truncation.
 pub const MAX_RULES: usize = 64;
+/// Byte budget of the complete file, including header, escapes and newlines.
+pub const MAX_FORWARD_RECORD: usize = 8192;
 
 const HEADER: &str = "portico-forward;1";
 const ID_MAX: usize = 32;

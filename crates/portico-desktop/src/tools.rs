@@ -263,15 +263,17 @@ impl Tool {
                 }
                 ui.separator();
                 ui.heading(t("Сохранённые правила", "Saved rules"));
-                if !ws.forwards.loaded() {
+                if ws.forwards_pending {
+                    ui.small(t("Сохранение правил…", "Saving rules…"));
+                } else if !ws.forwards.loaded() {
                     ui.small(t(
                         "Хранилище ещё не вернуло список: изменения недоступны.",
                         "The store has not delivered the list yet: edits are unavailable.",
                     ));
                 } else if !ws.forwards.readable() {
                     ui.strong(t(
-                        "Файл сохранённых правил не читается. Список показан пустым и не перезаписывается.",
-                        "The saved-rules file is unreadable. The list is shown empty and is never rewritten.",
+                        "Файл правил изменился или не читается. Изменения и автозапуск отключены. Проверьте файл и перезапустите приложение.",
+                        "The rules file changed or is unreadable. Editing and auto-start are disabled. Check the file and restart the app.",
                     ));
                 } else {
                     if ws.forwards.list().is_empty() {
@@ -280,41 +282,46 @@ impl Tool {
                             "No saved rules. A rule remembers the loopback port and the server port.",
                         ));
                     }
-                    for rule in ws.forwards.list().iter() {
-                        ui.push_id(&rule.id, |ui| {
-                            ui.horizontal(|ui| {
-                                let address = match rule.kind {
-                                    ForwardKind::Local => {
-                                        format!(
-                                            "127.0.0.1:{} → 127.0.0.1:{}",
-                                            rule.local_port, rule.remote_port
-                                        )
-                                    }
-                                    ForwardKind::Socks => "SOCKS5 127.0.0.1".to_string(),
-                                };
-                                ui.label(format!("{} · {address}", rule.name));
-                                let mut auto = rule.auto_start;
-                                if ui
-                                    .checkbox(&mut auto, t("Автозапуск", "Auto-start"))
-                                    .changed()
-                                {
-                                    edit = Some(ForwardsEdit::ToggleAuto(rule.id.clone()));
-                                }
-                                if ui
-                                    .add_enabled(
-                                        live && tab.connected_ssh(),
-                                        Button::new(t("Запустить", "Start")),
-                                    )
-                                    .clicked()
-                                {
-                                    start = ws.forwards.start(&rule.id, pane);
-                                }
-                                if ui.button(t("Удалить", "Delete")).clicked() {
-                                    edit = Some(ForwardsEdit::Remove(rule.id.clone()));
-                                }
-                            });
+                    egui::ScrollArea::vertical()
+                        .id_salt(("tunnel-saved-rules", pane))
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for rule in ws.forwards.list().iter() {
+                                ui.push_id(&rule.id, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let address = match rule.kind {
+                                            ForwardKind::Local => {
+                                                format!(
+                                                    "127.0.0.1:{} → 127.0.0.1:{}",
+                                                    rule.local_port, rule.remote_port
+                                                )
+                                            }
+                                            ForwardKind::Socks => "SOCKS5 127.0.0.1".to_string(),
+                                        };
+                                        ui.label(format!("{} · {address}", rule.name));
+                                        let mut auto = rule.auto_start;
+                                        if ui
+                                            .checkbox(&mut auto, t("Автозапуск", "Auto-start"))
+                                            .changed()
+                                        {
+                                            edit = Some(ForwardsEdit::ToggleAuto(rule.id.clone()));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                live && tab.connected_ssh(),
+                                                Button::new(t("Запустить", "Start")),
+                                            )
+                                            .clicked()
+                                        {
+                                            start = ws.forwards.start(&rule.id, pane);
+                                        }
+                                        if ui.button(t("Удалить", "Delete")).clicked() {
+                                            edit = Some(ForwardsEdit::Remove(rule.id.clone()));
+                                        }
+                                    });
+                                });
+                            }
                         });
-                    }
                     egui::Grid::new("tunnel-save-rule").show(ui, |ui| {
                         field(ui, t("Локальный порт правила", "Rule loopback port"), local);
                         field(ui, t("Порт на сервере", "Port on server"), port);

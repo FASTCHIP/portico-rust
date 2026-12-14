@@ -137,15 +137,16 @@ pub(crate) fn normalize_tags(tags: &[String]) -> Vec<String> {
             continue;
         }
         let lowered = trimmed.to_lowercase();
-        let without_hash = lowered.strip_prefix('#').unwrap_or(lowered.as_str());
+        let without_hash = lowered.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
         if without_hash.is_empty() {
             continue;
         }
         let tag: String = without_hash.chars().take(MAX_TAG_LEN).collect();
-        if tag.is_empty() || out.contains(&tag) {
+        let tag = tag.trim_end();
+        if tag.is_empty() || out.iter().any(|existing| existing == tag) {
             continue;
         }
-        out.push(tag);
+        out.push(tag.to_string());
         if out.len() == MAX_TAGS {
             break;
         }
@@ -391,6 +392,35 @@ mod tests {
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].chars().count(), MAX_TAG_LEN);
         assert!(tags[0].chars().all(|c| c == 'б'));
+    }
+
+    #[test]
+    fn repeated_hashes_and_trailing_space_do_not_survive_group_edit() {
+        let patch = GroupPatch {
+            tags_add: vec!["##Смена".to_string(), "# #Отчёт".to_string()],
+            ..GroupPatch::default()
+        };
+        let out = apply_group(&[draft("a", Protocol::Ssh, 22)], &patch).expect("valid patch");
+        assert_eq!(
+            out[0].tags,
+            vec!["смена".to_string(), "отчёт".to_string()],
+            "повторный хеш и пробел после него не часть метки"
+        );
+
+        let truncated = "a".repeat(MAX_TAG_LEN - 1);
+        let long = apply_group(
+            &[draft("a", Protocol::Ssh, 22)],
+            &GroupPatch {
+                tags_add: vec![format!("{truncated} b")],
+                ..GroupPatch::default()
+            },
+        )
+        .expect("valid patch");
+        assert_eq!(
+            long[0].tags,
+            vec![truncated],
+            "обрезка не оставляет хвостовой пробел"
+        );
     }
 
     #[test]

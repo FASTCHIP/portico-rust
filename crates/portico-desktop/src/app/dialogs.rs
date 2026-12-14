@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    forms::{AccountForm, DialogAction, field, folder_segment_ok, settings_ui, warning},
+    forms::{AccountForm, DialogAction, TrustForm, field, folder_segment_ok, settings_ui, warning},
     state::Challenge,
 };
 
@@ -12,11 +12,55 @@ impl PorticoApp {
         let t = |a, b| lang.text(a, b);
         let result = egui::Modal::new(egui::Id::new("portico-dialog")).show(ctx, |ui| {
             ui.set_min_width(350.0);
+            let folder_editable = |ui: &mut egui::Ui| {
+                let editable = self.ws.ready && !self.ws.offline;
+                if !editable {
+                    warning(
+                        ui,
+                        t(
+                            "Список подключений сейчас недоступен.",
+                            "The session list is unavailable right now.",
+                        ),
+                    );
+                }
+                editable
+            };
             let action = match &mut dialog {
                 Dialog::Profile(form) => {
                     ui.heading(t("Параметры сессии", "Session details"));
-                    form.ui(ui, lang, &self.ws.snapshot.accounts,&self.ws.snapshot.profiles)
-                        .map_or(DialogAction::Stay, DialogAction::Send)
+                    // The grant page reads the store once when it opens; the
+                    // backend answers with `Event::RdpShare`.
+                    if let Some(profile) = form.share_pending() {
+                        if self.ws.share.waiting_for(&profile) {
+                            // Reopening during an accepted request defers the
+                            // read. A full queue, in contrast, needs user retry.
+                            form.share_retry(&profile);
+                        } else if !self.ws.share_load(profile) {
+                            form.share_read_refused();
+                        }
+                    }
+                    form.ui(
+                        ui,
+                        lang,
+                        &self.ws.snapshot.accounts,
+                        &self.ws.snapshot.profiles,
+                        &self.ws.share,
+                        &self.ws.drive,
+                    )
+                    .map_or(DialogAction::Stay, |command| match command {
+                        // The grant write goes through the workspace, which marks
+                        // the answer as pending before it leaves: the page shows
+                        // "reading" until the store's own value comes back.
+                        Command::SetRdpShare { profile, root, .. } => {
+                            form.share_write_dispatched(self.ws.share_set(profile, root));
+                            DialogAction::Stay
+                        }
+                        Command::ClearRdpShare { profile, .. } => {
+                            form.share_write_dispatched(self.ws.share_clear(profile));
+                            DialogAction::Stay
+                        }
+                        command => DialogAction::Send(command),
+                    })
                 }
                 Dialog::Account(form) => {
                     ui.heading(t("Учётная запись", "Account"));
@@ -97,8 +141,9 @@ impl PorticoApp {
                             path,
                         )
                     });
+                    let editable = folder_editable(ui);
                     if ui
-                        .add_enabled(!path.trim().is_empty(), Button::new(t("Создать", "Create")))
+                        .add_enabled(editable && !path.trim().is_empty(), Button::new(t("Создать", "Create")))
                         .clicked()
                     {
                         DialogAction::Send(Command::AddFolder(path.trim().into()))
@@ -127,16 +172,7 @@ impl PorticoApp {
                         "Вложенные папки и сессии переместятся вместе с папкой. Имя не может содержать «/».",
                         "Child folders and sessions move with it. The name cannot contain “/”.",
                     ));
-                    let editable = self.ws.ready && !self.ws.offline;
-                    if !editable {
-                        warning(
-                            ui,
-                            t(
-                                "Список подключений сейчас недоступен.",
-                                "The session list is unavailable right now.",
-                            ),
-                        );
-                    }
+                    let editable = folder_editable(ui);
                     let target=super::sidebar::folder_after_rename(path,path,name.trim());
                     let collides=target!=*path && self.ws.snapshot.folders.iter().map(String::as_str).chain(self.ws.snapshot.profiles.iter().map(|p|p.folder.as_str())).any(|p|super::sidebar::folder_within(p,&target));
                     if collides{warning(ui,t("Папка с таким именем уже существует.","A folder with that name already exists."));}
@@ -178,16 +214,7 @@ impl PorticoApp {
                             "Portico cannot restore deleted connections.",
                         ),
                     );
-                    let editable = self.ws.ready && !self.ws.offline;
-                    if !editable {
-                        warning(
-                            ui,
-                            t(
-                                "Список подключений сейчас недоступен.",
-                                "The session list is unavailable right now.",
-                            ),
-                        );
-                    }
+                    let editable = folder_editable(ui);
                     if ui
                         .add_enabled(editable, Button::new(t("Удалить папку", "Delete folder")))
                         .clicked()
@@ -209,6 +236,8 @@ impl PorticoApp {
                     } else { DialogAction::Stay }
                 }
                 Dialog::Journal { pane, consent } => self.journal(ui, lang, *pane, *consent),
+                Dialog::Keys(form) => self.keys(ui, lang, form),
+                Dialog::Trust(form) => self.trust(ui, lang, form),
                 Dialog::DeleteRemote {
                     pane,
                     dir,
@@ -252,6 +281,144 @@ impl PorticoApp {
                         DialogAction::Stay
                     }
                 }
+                Dialog::Mode {
+                    pane,
+                    dir,
+                    name,
+                    shown,
+                    input,
+                } => {
+                    ui.heading(t("Права доступа", "Permissions"));
+                    ui.label(RichText::new(super::sidebar::remote_join(dir, name)).monospace());
+                    let current = *shown & portico_model::mode::PERMISSIONS;
+                    ui.small(format!(
+                        "{} {} · {current:03o}",
+                        t("Сейчас", "Now"),
+                        portico_model::mode::symbolic(*shown)
+                    ));
+                    ui.horizontal(|ui| {
+                        ui.label(t("Новый режим", "New mode"));
+                        ui.add(
+                            egui::TextEdit::singleline(input)
+                                .desired_width(90.0)
+                                .char_limit(4),
+                        );
+                    });
+                    let parsed = portico_model::mode::parse(input);
+                    match parsed {
+                        Some(mode) => {
+                            let kind = *shown & portico_model::mode::KIND;
+                            ui.small(format!(
+                                "{} {} · {mode:03o}",
+                                t("Станет", "Becomes"),
+                                portico_model::mode::symbolic(kind | mode)
+                            ));
+                        }
+                        None => {
+                            warning(
+                                ui,
+                                t(
+                                    "Нужны ровно три восьмеричные цифры (000–777) или 0xxx. Знак, пробел, u+rw и специальные биты не принимаются.",
+                                    "Exactly three octal digits (000–777) or 0xxx. A sign, a space, u+rw and special bits are refused.",
+                                ),
+                            );
+                        }
+                    }
+                    ui.small(t(
+                        "Тип объекта сохраняется, остальные биты с сервера не стираются: при setuid/setgid/sticky или неизвестном бите изменение откажется. Новый режим подтверждается чтением с сервера.",
+                        "The entry type is preserved and no server bit is dropped: setuid/setgid/sticky or an unknown bit makes the change refuse. The new mode is confirmed by reading it back.",
+                    ));
+                    let live = self.ws.tab(*pane).is_some_and(Tab::connected_ssh);
+                    if !live {
+                        warning(
+                            ui,
+                            t("Сессия больше не подключена.", "The session is no longer connected."),
+                        );
+                    }
+                    let ready = parsed.filter(|mode| *mode != current);
+                    if ui
+                        .add_enabled(live && ready.is_some(), Button::new(t("Применить", "Apply")))
+                        .clicked()
+                    {
+                        DialogAction::Send(Command::Chmod {
+                            pane: *pane,
+                            dir: dir.clone(),
+                            name: name.clone(),
+                            shown: *shown,
+                            requested: ready.unwrap_or_default(),
+                        })
+                    } else {
+                        DialogAction::Stay
+                    }
+                }
+                Dialog::Sync {
+                    pane,
+                    comparison,
+                    path,
+                    local,
+                    rows,
+                } => {
+                    ui.heading(t("Синхронизация", "Synchronisation"));
+                    ui.label(RichText::new(path.clone()).monospace());
+                    ui.small(format!("{}: {}", t("Локальная папка", "Local folder"), local.display()));
+                    ui.small(t(
+                        "Отправляются только отмеченные имена. Существующие на сервере записи не перезаписываются и не удаляются; имя, появившееся на сервере после сравнения, будет отклонено с причиной.",
+                        "Only ticked names are sent. Entries already on the server are neither replaced nor deleted; a name the server gained after the comparison is refused with its reason.",
+                    ));
+                    let mut all = rows.iter().all(|(_, on)| *on);
+                    if ui.checkbox(&mut all, t("Все имена", "All names")).changed() {
+                        for row in rows.iter_mut() {
+                            row.1 = all;
+                        }
+                    }
+                    ScrollArea::vertical()
+                        .id_salt("sync-rows")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for (name, on) in rows.iter_mut() {
+                                let mut checked = *on;
+                                if ui.checkbox(&mut checked, name.as_str()).changed() {
+                                    *on = checked;
+                                }
+                            }
+                        });
+                    let chosen = rows.iter().filter(|(_, on)| *on).count();
+                    let live = self.ws.tab(*pane).filter(|tab| tab.connected_ssh());
+                    let ready = live
+                        .and_then(|tab| tab.sftp.sync_offer(*comparison))
+                        .is_some_and(|view| {
+                            view.path == *path && std::path::Path::new(&view.local) == local.as_path()
+                        });
+                    if live.is_none() {
+                        warning(
+                            ui,
+                            t("Сессия больше не подключена.", "The session is no longer connected."),
+                        );
+                    } else if !ready {
+                        warning(ui, t(
+                            "Сравнение устарело или SFTP занят. Закройте окно и сравните папки ещё раз.",
+                            "Comparison is stale or SFTP is busy. Close this dialog and compare the folders again.",
+                        ));
+                    }
+                    if chosen == 0 {
+                        warning(ui, t("Отметьте хотя бы одно имя.", "Tick at least one name."));
+                    }
+                    if ui
+                        .add_enabled(
+                            ready && chosen != 0,
+                            Button::new(format!("{} {chosen}", t("Отправить", "Send"))),
+                        )
+                        .clicked()
+                    {
+                        DialogAction::Sync {
+                            pane: *pane,
+                            comparison: *comparison,
+                            names: rows.iter().filter(|(_, on)| *on).map(|(name, _)| name.clone()).collect(),
+                        }
+                    } else {
+                        DialogAction::Stay
+                    }
+                }
                 Dialog::Transfer {
                     pane,
                     dir,
@@ -277,6 +444,33 @@ impl PorticoApp {
                         ));
                     }
                     let path = local.path().filter(|path| name.is_some() || path.is_file());
+                    // A download must not be proposed onto a name that is
+                    // already taken: the transport refuses such a publish, but
+                    // only after the whole file has crossed the wire. The
+                    // dialog refuses first and says why, so nothing is sent.
+                    let refusal = match (&name, path.as_deref()) {
+                        (Some(_), Some(dest)) => download_refusal(dest),
+                        _ => None,
+                    };
+                    if let Some(reason) = refusal {
+                        warning(
+                            ui,
+                            match reason {
+                                DownloadRefusal::Taken => t(
+                                    "Файл с таким именем уже есть. Выберите другое имя: существующий файл не заменяется.",
+                                    "That name is already taken. Choose another one: an existing file is never replaced.",
+                                ),
+                                DownloadRefusal::NoFolder => t(
+                                    "Папка назначения не существует. Укажите путь внутри существующей папки.",
+                                    "The destination folder does not exist. Point inside an existing folder.",
+                                ),
+                                DownloadRefusal::Unreadable => t(
+                                    "Путь назначения недоступен для проверки.",
+                                    "The destination path cannot be checked.",
+                                ),
+                            },
+                        );
+                    }
                     if !available {
                         warning(
                             ui,
@@ -288,7 +482,7 @@ impl PorticoApp {
                     }
                     if ui
                         .add_enabled(
-                            path.is_some() && available,
+                            path.is_some() && available && refusal.is_none(),
                             Button::new(t("Передать", "Transfer")),
                         )
                         .clicked()
@@ -331,6 +525,14 @@ impl PorticoApp {
                 self.focus_terminal = true;
             }
             DialogAction::Open(next) => self.dialog = Some(next),
+            DialogAction::Send(Command::ListRdpPins) => {
+                if self.ws.pins_load()
+                    && let Dialog::Trust(form) = &mut dialog
+                {
+                    form.confirm = None;
+                }
+                self.dialog = Some(dialog);
+            }
             DialogAction::Send(command) => {
                 let accounts = matches!(
                     command,
@@ -370,9 +572,30 @@ impl PorticoApp {
                     } else {
                         self.focus_terminal = true;
                     }
+                } else if matches!(dialog, Dialog::Folder(_) | Dialog::RenameFolder { .. }) {
+                    self.dialog = Some(dialog);
                 }
             }
             DialogAction::Settings(settings) => self.ws.settings(settings),
+            DialogAction::Sync {
+                pane,
+                comparison,
+                names,
+            } => {
+                if self.ws.sync_local(pane, comparison, names) {
+                    self.focus_terminal = true;
+                } else {
+                    // Nothing was sent: the comparison the dialog was built from
+                    // is gone, the folder changed or a run is already going.
+                    self.ws.notice = lang
+                        .text(
+                            "Синхронизация не начата: сравнение устарело или сессия закрыта.",
+                            "The synchronisation did not start: the comparison is stale or the session is closed.",
+                        )
+                        .into();
+                    self.dialog = Some(dialog);
+                }
+            }
             DialogAction::JournalStart(pane) => match self.ws.start_journal(pane) {
                 Ok(()) => {
                     self.ws.notice = lang
@@ -402,6 +625,32 @@ impl PorticoApp {
                 // notice bar while the list the user is editing is still there.
                 self.dialog = Some(dialog);
             }
+            DialogAction::Keys(edit) => {
+                let reset = match &edit {
+                    crate::state::KeyEdit::Add(_) | crate::state::KeyEdit::Update { .. } => true,
+                    crate::state::KeyEdit::Remove(id) => {
+                        matches!(&dialog,Dialog::Keys(form) if form.selected==Some(*id))
+                    }
+                    _ => false,
+                };
+                if self.ws.keys_edit(edit)
+                    && reset
+                    && let Dialog::Keys(form) = &mut dialog
+                {
+                    form.clear();
+                }
+                self.dialog = Some(dialog);
+            }
+            DialogAction::ForgetPin {
+                host,
+                port,
+                fingerprint,
+            } => {
+                // The store refuses a stale row and answers with what it holds
+                // now; the window stays open so the person sees the result.
+                self.ws.pins_forget(host, port, fingerprint);
+                self.dialog = Some(dialog);
+            }
         }
     }
     fn journal(&mut self, ui: &mut Ui, lang: Language, pane: u64, consent: bool) -> DialogAction {
@@ -415,6 +664,13 @@ impl PorticoApp {
             "Содержимое терминала, текст экрана, адрес сервера и имя пользователя в журнал не попадают. Без отметки согласия файл не создаётся.",
             "Terminal content, screen text, server address and user name never reach the journal. Without the consent mark no file is created.",
         ));
+        if self.ws.offline || !self.ws.tab(pane).is_some_and(|tab| tab.connected_ssh()) {
+            ui.label(t(
+                "Сеанс SSH недоступен. Запись невозможна.",
+                "SSH session unavailable. Recording is not possible.",
+            ));
+            return DialogAction::Stay;
+        }
         if self.ws.recording(pane) {
             ui.label(t("Запись идёт.", "Recording is on."));
             return if ui
@@ -457,6 +713,194 @@ impl PorticoApp {
                 "Каталог профиля недоступен: запись невозможна.",
                 "Profile directory unavailable: recording is not possible.",
             ));
+        }
+        action
+    }
+
+    /// Key manager: the saved list is a set of descriptions. Nothing here reads
+    /// a key file, asks for a passphrase or starts an agent.
+    fn keys(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        form: &mut crate::forms::KeysForm,
+    ) -> DialogAction {
+        use crate::forms::KEY_ALGORITHMS;
+        use crate::state::KeyEdit;
+        let t = |a, b| lang.text(a, b);
+        ui.heading(t("Ключи SSH", "SSH keys"));
+        ui.label(t(
+            "Список описывает файлы ключей: метка, алгоритм, отпечаток и путь. \
+             Байты ключа и парольная фраза не читаются и не хранятся. \
+             Выбор по умолчанию сохраняется только в списке. Подключение и системный агент не запускаются.",
+            "The list describes key files: label, algorithm, fingerprint and path. \
+             Key bytes and passphrases are never read or stored. \
+             The default is a list preference only. No connection or system agent is started.",
+        ));
+        if !self.ws.keys.loaded() {
+            ui.small(t(
+                "Хранилище ещё не вернуло список ключей: изменения недоступны.",
+                "The store has not delivered the key list yet: edits are unavailable.",
+            ));
+            return DialogAction::Stay;
+        }
+        if !self.ws.keys.readable() {
+            ui.strong(t(
+                "Файл сохранённых ключей не читается. Список показан пустым и не перезаписывается.",
+                "The saved-key file is unreadable. The list is shown empty and is never rewritten.",
+            ));
+            return DialogAction::Stay;
+        }
+        let default_id = self.ws.keys.list().default_id();
+        let rows: Vec<(u64, String, &'static str, String, String, bool)> = self
+            .ws
+            .keys
+            .list()
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry.label.clone(),
+                    entry.algorithm.as_str(),
+                    entry.fingerprint.clone(),
+                    entry.path.clone(),
+                    default_id == Some(entry.id),
+                )
+            })
+            .collect();
+        let mut edit: Option<KeyEdit> = None;
+        let mut fill: Option<u64> = None;
+        if rows.is_empty() {
+            ui.small(t(
+                "Сохранённых ключей нет. Запись описывает существующий файл и никогда его не заменяет.",
+                "No saved keys. An entry describes an existing file and never replaces it.",
+            ));
+        }
+        ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
+            for (id, label, algorithm, fingerprint, path, is_default) in &rows {
+                ui.push_id(id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{label} · {algorithm}"));
+                        ui.monospace(crate::state::short_fingerprint(fingerprint, 16))
+                            .on_hover_text(fingerprint);
+                        if *is_default {
+                            ui.small(t("по умолчанию", "default"));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.small(path);
+                        if ui.button(t("Изменить", "Edit")).clicked() {
+                            fill = Some(*id);
+                        }
+                        let label = if *is_default {
+                            t("Снять выбор", "Clear default")
+                        } else {
+                            t("По умолчанию", "Make default")
+                        };
+                        if ui.button(label).clicked() {
+                            edit = Some(KeyEdit::SetDefault((!*is_default).then_some(*id)));
+                        }
+                        if ui.button(t("Удалить", "Delete")).clicked() {
+                            edit = Some(KeyEdit::Remove(*id));
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(id) = fill
+            && let Some(entry) = self.ws.keys.list().get(id)
+        {
+            form.edit(entry);
+        }
+        if let Some(edit) = edit {
+            // The dialog stays open: the workspace reports a refused edit in the
+            // notice bar while the list the user is working with is still there.
+            return DialogAction::Keys(edit);
+        }
+        ui.separator();
+        ui.heading(if form.selected.is_some() {
+            t("Правка записи", "Edit entry")
+        } else {
+            t("Новая запись", "New entry")
+        });
+        let editing = form.selected;
+        if let Some(id) = editing {
+            ui.monospace(format!("id {id}"));
+            ui.label(t(
+                "Отпечаток и путь определяют ключ. Чтобы их изменить, удалите запись и добавьте новую.",
+                "Fingerprint and path identify the key. To change them, delete the entry and add a new one.",
+            ));
+            ui.monospace(&form.fingerprint);
+            ui.monospace(&form.path);
+        }
+        egui::Grid::new("key-fields")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                field(ui, t("Метка", "Label"), &mut form.label);
+                ui.end_row();
+                if editing.is_none() {
+                    ui.label(t("Алгоритм", "Algorithm"));
+                    egui::ComboBox::from_id_salt("key-algorithm")
+                        .selected_text(
+                            KEY_ALGORITHMS[form.algorithm.min(KEY_ALGORITHMS.len() - 1)].as_str(),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (index, algorithm) in KEY_ALGORITHMS.iter().enumerate() {
+                                ui.selectable_value(&mut form.algorithm, index, algorithm.as_str());
+                            }
+                        });
+                    ui.end_row();
+                    field(ui, t("Отпечаток", "Fingerprint"), &mut form.fingerprint);
+                    ui.end_row();
+                    field(ui, t("Путь к файлу", "Key file path"), &mut form.path);
+                    ui.end_row();
+                }
+                field(ui, t("Комментарий", "Comment"), &mut form.comment);
+                ui.end_row();
+            });
+        let ready = !form.label.trim().is_empty() && !form.comment.contains('\t');
+        let ready = ready
+            && match editing {
+                Some(_) => true,
+                None => !form.fingerprint.trim().is_empty() && !form.path.trim().is_empty(),
+            };
+        let save_label = if editing.is_some() {
+            t("Сохранить изменения", "Save changes")
+        } else {
+            t("Добавить запись", "Add entry")
+        };
+        let mut action = DialogAction::Stay;
+        if ui
+            .add_enabled(ready, egui::Button::new(save_label))
+            .clicked()
+        {
+            action = match editing {
+                Some(id) => DialogAction::Keys(KeyEdit::Update {
+                    id,
+                    label: form.label.trim().to_owned(),
+                    comment: form.comment.trim().to_owned(),
+                }),
+                None => DialogAction::Keys(KeyEdit::Add(portico_model::keys::KeyEntry {
+                    id: self.ws.keys.next_id(),
+                    label: form.label.trim().to_owned(),
+                    algorithm: KEY_ALGORITHMS[form.algorithm.min(KEY_ALGORITHMS.len() - 1)],
+                    fingerprint: form
+                        .fingerprint
+                        .trim()
+                        .strip_prefix("SHA256:")
+                        .unwrap_or(form.fingerprint.trim())
+                        .to_owned(),
+                    comment: form.comment.trim().to_owned(),
+                    path: form.path.trim().to_owned(),
+                })),
+            };
+        }
+        if editing.is_some() && ui.button(t("Отменить правку", "Stop editing")).clicked()
+        {
+            form.clear();
+            action = DialogAction::Stay;
         }
         action
     }
@@ -519,6 +963,135 @@ impl PorticoApp {
                 ui.label(t("Книга пуста", "No accounts"));
             }
         });
+        action
+    }
+    /// The pinned-certificate window (plan items 7.1 and 8.1). It shows what the
+    /// store last reported and nothing else: a request that failed is shown as
+    /// unreadable, not as an empty list, and a revoke needs a second click on
+    /// the exact row the person saw.
+    pub(super) fn trust(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        form: &mut TrustForm,
+    ) -> DialogAction {
+        let t = |a, b| lang.text(a, b);
+        ui.set_min_width(620.0);
+        ui.heading(t("Закреплённые сертификаты RDP", "Pinned RDP certificates"));
+        ui.label(t(
+            "Доверие закрепляет сертификат за адресом и портом. Пока закрепление есть, сервер с другим сертификатом по этому адресу будет отвергнут.",
+            "Trust pins one certificate to an address and port. While the pin exists, a server presenting a different certificate at that address is refused.",
+        ));
+        ui.small(t(
+            "Отпечаток показан неполностью: восемь первых и четыре последних знака. Полное значение нужно только для сверки с администратором.",
+            "The fingerprint is shown in part: eight leading and four trailing digits. The full value is only for checking with an administrator.",
+        ));
+        let mut action = DialogAction::Stay;
+        if !self.ws.pins.loaded() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t("Чтение списка закреплений…", "Reading the pin list…"));
+            });
+            return action;
+        }
+        if self.ws.pins.unreadable() {
+            form.confirm = None;
+            let message = if self.ws.pins.too_large {
+                t(
+                    "Список закреплений слишком велик для показа. Отзыв в этом окне недоступен.",
+                    "The pin list is too large to display. Revoke is unavailable in this window.",
+                )
+            } else {
+                t(
+                    "Файл доверия не читается или повреждён. Отзыв недоступен, файл не перезаписывается.",
+                    "The trust file is unreadable or damaged. Revoke is unavailable and the file is not rewritten.",
+                )
+            };
+            warning(ui, message);
+            if ui.button(t("Прочитать заново", "Read again")).clicked() {
+                action = DialogAction::Send(Command::ListRdpPins);
+            }
+            return action;
+        }
+        // A confirmation belongs to the exact row that was shown. If a refresh
+        // removed or changed that row, the confirmation is dropped instead of
+        // moving onto its neighbour.
+        if let Some((host, port, fingerprint)) = &form.confirm
+            && !self.ws.pins.rows().iter().any(|row| {
+                row.host == *host && row.port == *port && row.fingerprint == *fingerprint
+            })
+        {
+            form.confirm = None;
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut form.full,
+                t("Показать полный отпечаток", "Show the full fingerprint"),
+            );
+            if ui.button(t("Обновить", "Refresh")).clicked() {
+                action = DialogAction::Send(Command::ListRdpPins);
+            }
+        });
+        ui.separator();
+        let rows = self.ws.pins.rows();
+        if rows.is_empty() {
+            ui.label(t(
+                "Закреплённых сертификатов нет.",
+                "No certificates are pinned.",
+            ));
+        }
+        let conflicts = self.ws.pins.conflicts();
+        ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for row in rows {
+                ui.horizontal(|ui| {
+                    ui.monospace(format!("{}:{}", row.host, row.port));
+                    let shown = if form.full {
+                        row.fingerprint.clone()
+                    } else {
+                        portico_model::pins::mask(&row.fingerprint)
+                    };
+                    ui.monospace(shown);
+                    if conflicts.contains(&row.address()) {
+                        ui.label(t(
+                            "у адреса больше одного отпечатка",
+                            "more than one fingerprint for this address",
+                        ));
+                    }
+                    let confirming =
+                        form.confirm
+                            .as_ref()
+                            .is_some_and(|(host, port, fingerprint)| {
+                                *host == row.host
+                                    && *port == row.port
+                                    && *fingerprint == row.fingerprint
+                            });
+                    if confirming {
+                        if ui
+                            .button(t("Подтвердить отзыв", "Confirm revoke"))
+                            .clicked()
+                        {
+                            form.confirm = None;
+                            action = DialogAction::ForgetPin {
+                                host: row.host.clone(),
+                                port: row.port,
+                                fingerprint: row.fingerprint.clone(),
+                            };
+                        }
+                        if ui.button(t("Не отзывать", "Keep the pin")).clicked() {
+                            form.confirm = None;
+                        }
+                    } else if ui.button(t("Отозвать", "Revoke")).clicked() {
+                        form.confirm = Some((row.host.clone(), row.port, row.fingerprint.clone()));
+                    }
+                });
+            }
+        });
+        if form.confirm.is_some() {
+            ui.small(t(
+                "Отзыв нельзя отменить: при следующем входе сертификат будет запрошен заново.",
+                "A revoke cannot be undone: the next sign-in asks about the certificate again.",
+            ));
+        }
         action
     }
     pub(super) fn challenge(&mut self, ctx: &egui::Context, lang: Language) {
@@ -653,6 +1226,38 @@ impl PorticoApp {
         }
     }
 }
+/// Why a download destination is refused before a command leaves the window.
+///
+/// The transport already refuses an existing destination and never replaces it,
+/// but that answer arrives only after the whole file has been read from the
+/// server. The dialog answers the same question first, from the local
+/// filesystem as it is now: a name, a size and an mtime do not identify the
+/// bytes of the document that already sits there, so nothing is replaced.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DownloadRefusal {
+    /// Something already occupies this exact path: a file, a folder or a link.
+    Taken,
+    /// The parent folder does not exist, so no private stage can be created.
+    NoFolder,
+    /// The path exists or not cannot be decided: permissions or a broken link.
+    Unreadable,
+}
+
+/// `None` when a download may be proposed at this path, otherwise the reason.
+pub(crate) fn download_refusal(path: &std::path::Path) -> Option<DownloadRefusal> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Some(DownloadRefusal::Taken),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Some(DownloadRefusal::Unreadable),
+    }
+    match path.parent().map(std::fs::metadata).transpose() {
+        Ok(Some(meta)) if meta.is_dir() => None,
+        Ok(_) => Some(DownloadRefusal::NoFolder),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(DownloadRefusal::NoFolder),
+        Err(_) => Some(DownloadRefusal::Unreadable),
+    }
+}
+
 fn confirm(ui: &mut Ui, lang: Language, title: &str, name: &str, command: Command) -> DialogAction {
     ui.heading(title);
     ui.label(name);

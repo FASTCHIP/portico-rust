@@ -54,6 +54,11 @@ impl TextSnapshot {
     pub fn path(&self) -> &str {
         &self.remote
     }
+    /// Encoding the server file is currently stored with. A save keeps it unless
+    /// the user explicitly targets another one.
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
     /// Stored save versions of this document, newest last (client side only).
     pub fn versions(&self) -> usize {
         self.history.len()
@@ -185,20 +190,35 @@ impl TransferSession {
         )
     }
     /// Replace the file through a private staging copy and an atomic POSIX
-    /// rename. The original is only read; a lost rename acknowledgement is
-    /// never retried or rolled back. ACLs, xattrs and hard links cannot be
-    /// carried over SFTP v3 and are not claimed.
+    /// rename, keeping the encoding the file was opened with.
     pub async fn save_text(&mut self, source: &mut TextSnapshot, text: &str) -> Result<u64> {
+        self.save_text_as(source, text, source.encoding).await
+    }
+    /// Replace the file through a private staging copy and an atomic POSIX
+    /// rename, writing `text` in the explicitly chosen `encoding`.
+    ///
+    /// The unchanged check still compares the server bytes with the encoding the
+    /// file is currently stored in, so transcode-on-save cannot hide a foreign
+    /// edit. On success the snapshot remembers `encoding` as the new one.
+    /// The original is only read; a lost rename acknowledgement is never retried
+    /// or rolled back. ACLs, xattrs and hard links cannot be carried over SFTP v3
+    /// and are not claimed.
+    pub async fn save_text_as(
+        &mut self,
+        source: &mut TextSnapshot,
+        text: &str,
+        encoding: Encoding,
+    ) -> Result<u64> {
         if !Arc::ptr_eq(&self.editor_scope, &source.scope) {
             return Err(Error::WrongEditSession);
         }
-        let base = source.encoded().ok_or(Error::NotText)?;
-        let bytes = source.encoding.encode(text).ok_or(Error::NotText)?;
+        if !valid_text(text, encoding) {
+            return Err(Error::NotText);
+        }
+        let base = source.encoded().ok_or(Error::Unencodable)?;
+        let bytes = encoding.encode(text).ok_or(Error::Unencodable)?;
         if bytes.len() as u64 > REPLACE_MAX {
             return Err(Error::Limit("editor save bytes"));
-        }
-        if !valid_text(text, source.encoding) {
-            return Err(Error::NotText);
         }
         let request = SaveRequest {
             remote: source.remote.clone(),
@@ -212,6 +232,7 @@ impl TransferSession {
         source.attrs = outcome.attrs;
         source.history.record(text);
         source.text = Zeroizing::new(text.to_owned());
+        source.encoding = encoding;
         Ok(outcome.bytes)
     }
 }
@@ -240,7 +261,7 @@ impl Sftp {
         let mut bytes = Zeroizing::new(Vec::with_capacity(len as usize));
         let read = tokio::time::timeout(
             Duration::from_secs(30),
-            self.read_file(&mut *bytes, &h, &attrs, len, reply),
+            self.read_file(&mut *bytes, &h, &attrs, len, 0, reply),
         )
         .await
         .unwrap_or(Err(Error::Timeout("read editor source")));
@@ -384,7 +405,7 @@ impl Sftp {
             }
             let size = regular_replace(&inside, self.limits.max_file_bytes)?;
             let mut bytes = Vec::with_capacity(size as usize);
-            self.read_file(&mut bytes, &handle, &inside, size, reply)
+            self.read_file(&mut bytes, &handle, &inside, size, 0, reply)
                 .await
                 .map_err(|e| match e {
                     Error::LengthChanged => Error::Conflict,
@@ -464,7 +485,7 @@ impl Sftp {
             return Err(Error::StageUnconfirmed);
         }
         let mut back = Vec::with_capacity(bytes.len());
-        self.read_file(&mut back, handle, &staged, bytes.len() as u64, reply)
+        self.read_file(&mut back, handle, &staged, bytes.len() as u64, 0, reply)
             .await?;
         if digest(&back) != digest(bytes) {
             return Err(Error::StageUnconfirmed);

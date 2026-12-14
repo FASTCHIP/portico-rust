@@ -106,6 +106,8 @@ fn target(c: &Command) -> Option<PaneId> {
         | Command::AnswerInteractive { pane, .. }
         | Command::AnswerKeyFile { pane, .. }
         | Command::RdpInput { pane, .. }
+        | Command::RdpResize { pane, .. }
+        | Command::Mux { pane, .. }
         | Command::Input { pane, .. }
         | Command::Resize { pane, .. }
         | Command::LocalTunnel { pane, .. }
@@ -118,6 +120,8 @@ fn target(c: &Command) -> Option<PaneId> {
         | Command::ForgetText { pane, .. }
         | Command::Upload { pane, .. }
         | Command::Download { pane, .. }
+        | Command::PauseTransfer { pane, .. }
+        | Command::CancelTransfer { pane, .. }
         | Command::Delete { pane, .. } => Some(*pane),
         _ => opening(c),
     }
@@ -188,7 +192,12 @@ impl CommandSender {
             // Do not retain oversized backing allocations for small packets.
             *events = std::mem::take(events).into_boxed_slice().into_vec();
         }
-        if let Command::Input { bytes, .. } = &mut command {
+        if let Command::Input { bytes, .. }
+        | Command::Mux {
+            request: crate::mux::Request::Keys { bytes, .. },
+            ..
+        } = &mut command
+        {
             if bytes.len() > MAX_TERMINAL_INPUT {
                 return Err(SubmitError::InvalidInput);
             }

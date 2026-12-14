@@ -5,6 +5,61 @@ use portico_model::{
 };
 use portico_profiles::{Error, MetadataExport, Store};
 
+#[test]
+fn key_catalog_roundtrips_unicode_and_refuses_a_stale_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("keys-v1.txt");
+    let text = format!(
+        "portico-keys;1\nE\t1\ted25519\t{}\tОфис\tтолько тест\tC:/Ключи/пример\nD\t1\n",
+        "A".repeat(43)
+    );
+    {
+        let mut store = Store::open(tmp.path()).unwrap();
+        assert_eq!(store.keys().as_deref(), Some(""));
+        store.save_keys(&text).unwrap();
+    }
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.keys().as_ref(), Some(&text));
+    let other = text.replace("Офис", "Новая запись");
+    fs::write(&path, &other).unwrap();
+    assert!(matches!(store.save_keys(&text), Err(Error::ChangedOnDisk)));
+    assert_eq!(fs::read_to_string(path).unwrap(), other);
+}
+
+#[test]
+fn key_catalog_never_turns_foreign_or_unreadable_data_into_a_blank_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("keys-v1.txt");
+    for input in [
+        b"".to_vec(),
+        b"foreign".to_vec(),
+        b"portico-keys;1\r\n".to_vec(),
+        vec![0xff],
+        vec![65; 65537],
+    ] {
+        fs::write(&path, &input).unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        assert!(store.keys().is_none());
+        assert!(store.save_keys("portico-keys;1\n").is_err());
+        assert_eq!(fs::read(&path).unwrap(), input);
+    }
+}
+
+#[test]
+fn key_catalog_rejects_malformed_new_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    for text in [
+        "",
+        "foreign",
+        "portico-keys;1\nD\t8\n",
+        "portico-keys;1\n\n",
+    ] {
+        assert!(store.save_keys(text).is_err());
+    }
+    assert!(!tmp.path().join("keys-v1.txt").exists());
+}
+
 const DB: &str = "profiles-v1.json";
 const PINS: &str = "ssh-pins-v1.json";
 const HOST: &str = "example.invalid";
@@ -1000,6 +1055,62 @@ fn layout_rejects_control_bytes_and_oversize_records() {
     let limit = "b".repeat(4096);
     store.save_layout(&limit).unwrap();
     assert_eq!(store.layout().len(), 4096);
+}
+
+#[test]
+fn forward_size_limit_is_for_the_whole_record_and_survives_restart() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut exact = String::from("portico-forward;1\nr1 socks proxy 1 1080 0\n");
+    exact.push_str(&"\n".repeat(8192 - exact.len()));
+    store.save_forwards_checked(&exact, "").unwrap();
+    let too_large = format!("{exact}\n");
+    assert!(portico_model::ForwardList::parse(&too_large).is_ok());
+    assert!(matches!(
+        store.save_forwards_checked(&too_large, &exact),
+        Err(Error::InvalidInput("forwards"))
+    ));
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.forward_record(), Some(exact));
+}
+
+#[test]
+fn forward_disk_checked_write_distinguishes_absence_and_exact_bytes() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let file = dir.path().join("forwards-v1.txt");
+    let empty = "portico-forward;1\n";
+    let rule = "portico-forward;1\nrule-a socks proxy 1 1080 0\n";
+    assert_eq!(store.forward_record().as_deref(), Some(""));
+    store.save_forwards_checked(empty, "").unwrap();
+    store.save_forwards_checked(rule, empty).unwrap();
+    assert_eq!(store.forward_record().as_deref(), Some(rule));
+    for bad in ["", "foreign", "portico-forward;1\nbad\n"] {
+        assert!(matches!(
+            store.save_forwards_checked(bad, rule),
+            Err(Error::InvalidInput("forwards"))
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), rule);
+    }
+    let external = rule.trim_end();
+    fs::write(&file, external).unwrap();
+    assert_eq!(store.forward_record().as_deref(), Some(external));
+    assert!(matches!(
+        store.save_forwards_checked(empty, rule),
+        Err(Error::ChangedOnDisk)
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), external);
+    fs::remove_file(&file).unwrap();
+    assert!(matches!(
+        store.save_forwards_checked(empty, external),
+        Err(Error::ChangedOnDisk)
+    ));
+    assert!(!file.exists());
+    fs::create_dir(&file).unwrap();
+    assert_eq!(store.forward_record(), None);
+    assert!(store.save_forwards_checked(empty, "").is_err());
+    assert!(file.is_dir());
 }
 
 #[test]

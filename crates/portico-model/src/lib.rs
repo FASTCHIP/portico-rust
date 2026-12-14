@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 mod forward;
 mod journal;
 mod session_icon;
-pub use forward::{ForwardError, ForwardKind, ForwardList, ForwardRule};
+pub use forward::{ForwardError, ForwardKind, ForwardList, ForwardRule, MAX_FORWARD_RECORD};
 pub use journal::SessionJournal;
 pub use session_icon::SessionIcon;
 use std::fmt;
@@ -224,6 +224,17 @@ pub enum PasswordChange {
 pub type PaneId = u64;
 /// Concurrent SFTP editor documents (global UI bound, enforced per worker as well).
 pub const MAX_EDITOR_DOCUMENTS: usize = 8;
+/// Encoding an editor document is read with and written back as.
+///
+/// Only two values exist, so neither the wire format nor the profile can ask for
+/// an encoding the editor cannot reproduce byte for byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorEncoding {
+    /// Valid UTF-8 on the server, written back as UTF-8.
+    Utf8,
+    /// Not valid UTF-8 on the server, read and written as windows-1251.
+    Cp1251,
+}
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Stage {
     Connecting,
@@ -238,6 +249,10 @@ pub struct Entry {
     pub is_dir: bool,
     /// A remote entry with missing size is not a zero-length file.
     pub size: Option<u64>,
+    /// The mode the server listed for this row, type bits included. It is what
+    /// the row showed, so a permission change is refused when it no longer
+    /// matches. `None` means the listing carried no mode at all.
+    pub mode: Option<u32>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JumpStep {
@@ -288,6 +303,11 @@ pub enum MetricsState {
     Ended,
 }
 pub enum Command {
+    Mux {
+        pane: PaneId,
+        epoch: u64,
+        request: mux::Request,
+    },
     /// Start or stop polling this pane's host metrics. Read-only, fixed paths.
     WatchMetrics {
         pane: PaneId,
@@ -305,11 +325,13 @@ pub enum Command {
         doc: u64,
         text: SecretText,
     },
-    /// Write the draft back over the source. The text never appears in logs.
+    /// Write the draft back over the source in the chosen encoding. The text never
+    /// appears in logs.
     SaveText {
         pane: PaneId,
         doc: u64,
         text: SecretText,
+        encoding: EditorEncoding,
     },
     ForgetText {
         pane: PaneId,
@@ -336,6 +358,9 @@ pub enum Command {
     SaveLayout(String),
     /// Persist the saved SSH forward rules; the text is the model's own record.
     SaveForwards(String),
+    /// Persist the saved SSH key list; the text is the model's own record and
+    /// never contains private key material.
+    SaveKeys(String),
     SaveProfile {
         draft: ProfileDraft,
         password: PasswordChange,
@@ -424,6 +449,37 @@ pub enum Command {
         fingerprint: String,
         accept: bool,
     },
+    /// Answer the question "which certificates are pinned to which address".
+    /// Carries no secret: the answer is a public fingerprint.
+    ListRdpPins,
+    /// Revoke exactly one pin. The store refuses a stale row, a missing row and
+    /// a malformed fingerprint, so the window cannot widen the blast radius by
+    /// asking for the wrong thing.
+    ForgetRdpPin {
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
+    /// Ask which local folder one RDP profile may redirect. Carries no secret:
+    /// the answer is a path the person chose in this profile.
+    RdpShareStatus {
+        request: u64,
+        profile: String,
+    },
+    /// Record the folder the person just picked in the system dialog. The store
+    /// canonicalizes it and refuses a relative path, a missing directory and a
+    /// non-RDP profile, so the window can only grant one existing directory to
+    /// the profile it is editing.
+    SetRdpShare {
+        request: u64,
+        profile: String,
+        root: PathBuf,
+    },
+    /// Revoke the grant: no disk reaches the server at the next login.
+    ClearRdpShare {
+        request: u64,
+        profile: String,
+    },
     AnswerPassword {
         pane: PaneId,
         answer: SecretText,
@@ -436,6 +492,13 @@ pub enum Command {
     RdpInput {
         pane: PaneId,
         events: Vec<rdp::Input>,
+    },
+    /// Ask the server to change the desktop size through the Display Control
+    /// channel. Only a frame of the new size proves the request took effect.
+    RdpResize {
+        pane: PaneId,
+        width: u16,
+        height: u16,
     },
     Input {
         pane: PaneId,
@@ -475,6 +538,19 @@ pub enum Command {
         name: String,
         local: PathBuf,
     },
+    /// Pause a running transfer or resume its existing private stage.
+    PauseTransfer {
+        pane: PaneId,
+        transfer: u64,
+        paused: bool,
+    },
+    /// Stops one transfer of `pane`. A queued transfer never touches the
+    /// network; a running one can stop before publication. A final id is
+    /// ignored, so a late cancel can neither restart nor republish it.
+    CancelTransfer {
+        pane: PaneId,
+        transfer: u64,
+    },
     /// Delete one entry the user confirmed in a listing. `is_dir` is what the
     /// row showed; the transport refuses when the entry is no longer that type.
     Delete {
@@ -483,6 +559,66 @@ pub enum Command {
         name: String,
         is_dir: bool,
     },
+    /// Change the permissions of one entry the user saw. `shown` is the whole
+    /// mode including type bits, exactly as the row displayed it; the transport
+    /// refuses when the server no longer reports that mode. `requested` holds
+    /// only the nine permission bits.
+    Chmod {
+        pane: PaneId,
+        dir: String,
+        name: String,
+        shown: u32,
+        requested: u32,
+    },
+    /// Compare one remote directory with one local folder, name by name. The
+    /// request only reads: nothing on either side is created, changed or
+    /// deleted, and the answer is a listing comparison, not proof of bytes.
+    /// `local` must be an absolute folder inside the user's own tree.
+    CompareDirs {
+        pane: PaneId,
+        request: u64,
+        path: String,
+        local: PathBuf,
+    },
+    /// Send the names a comparison reported as existing only locally. This is
+    /// the only step of the comparison that writes: every confirmed name is
+    /// created anew in `path`, an entry the server already has is refused
+    /// instead of replaced, and nothing is ever deleted. `names` is exactly
+    /// what the user confirmed, so a name the server gained in between is
+    /// refused as a stale preview.
+    SyncLocal {
+        pane: PaneId,
+        request: u64,
+        path: String,
+        local: PathBuf,
+        names: Vec<String>,
+    },
+}
+/// Direction of one file transfer as the pane shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    Upload,
+    Download,
+}
+/// Lifecycle of one transfer of a pane's queue. `Cancelled` is not `Failed`:
+/// the user stopped it, so no result may be presented as a completed file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferState {
+    Queued,
+    Running,
+    Paused,
+    Done,
+    Failed,
+    Cancelled,
+    /// A remote publish may have happened. Do not retry automatically.
+    Unconfirmed,
+}
+impl TransferState {
+    /// A transfer in one of these states still occupies the queue and may be
+    /// cancelled; the others are final and a late cancel changes nothing.
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Paused)
+    }
 }
 /// One conflict of a three-version save view: the base range both sides
 /// changed plus the lines each side holds for it. Index pairs are half-open
@@ -503,7 +639,12 @@ pub struct ConflictView {
     pub truncated: bool,
 }
 pub enum EditorReply {
-    Opened(SecretText),
+    /// The server text, with the encoding the file is stored in. The editor shows
+    /// it and uses it as the default encoding of the next save.
+    Opened {
+        text: SecretText,
+        encoding: EditorEncoding,
+    },
     Checked {
         unchanged: bool,
         conflict: Option<Box<ConflictView>>,
@@ -519,6 +660,11 @@ pub enum EditorReply {
     Failed(String),
 }
 pub enum Event {
+    Mux {
+        pane: PaneId,
+        epoch: u64,
+        reply: mux::Reply,
+    },
     /// Host metrics state of one SSH pane; `Live` replaces the whole sample.
     Metrics {
         pane: PaneId,
@@ -540,13 +686,44 @@ pub enum Event {
         pane: PaneId,
         screen: rdp::Screen,
     },
+    /// A per-pane message from the running desktop that is not a stage change:
+    /// a refused resize leaves the session open, so it must not rewrite `Stage`.
+    RdpMessage {
+        pane: PaneId,
+        message: String,
+    },
+    /// Numbers measured from real frames of one RDP pane. Absent values stay absent:
+    /// the UI must show "not measured" instead of a zero.
+    RdpMetrics {
+        pane: PaneId,
+        reading: rdp::metrics::Reading,
+    },
+    /// What the drive channel of one profile's session actually did. The store's
+    /// grant says what would be redirected; this says whether the server
+    /// confirmed it. `folder` is the grant the session itself used, so a verdict
+    /// can never be read as describing a later grant, and `state` carries the
+    /// channel's own state name when it did not, so a refusal can be named
+    /// instead of guessed.
+    RdpDrive {
+        profile: String,
+        folder: PathBuf,
+        state: Option<String>,
+    },
     Interchange(interchange::ResultEvent),
     Snapshot(Snapshot),
     /// Persisted pane layout record, delivered once at startup before any session exists.
     Layout(String),
-    /// Persisted saved forward rules, delivered once at startup. Empty is
+    /// One reply per SaveLayout, distinct from the initial restore record.
+    LayoutSaved(bool),
+    /// Saved forward rules, delivered at startup and after every save attempt. Empty is
     /// delivered too, so the UI knows the store was read.
     Forwards(String),
+    /// No trusted snapshot: disable edits and automatic starts until restart.
+    ForwardsUnavailable,
+    /// Key list delivered on startup and after every save attempt. Empty is delivered too,
+    /// so the UI never writes over a record it has not seen. `None` means the
+    /// file exists but could not be read: the list is shown read-only.
+    Keys(Option<String>),
     Notice(String),
     State {
         pane: PaneId,
@@ -600,18 +777,118 @@ pub enum Event {
         pane: PaneId,
         message: String,
     },
+    /// Stop displaying live transfer controls from a retired SSH connection.
+    TransferChannelClosed(PaneId),
+    /// One transfer of this pane changed state: queued, started, or final.
+    /// `name` is the remote basename of a download and the local one of an
+    /// upload. Only this event may put a transfer row on the pane.
+    TransferUpdate {
+        pane: PaneId,
+        transfer: u64,
+        kind: TransferKind,
+        name: String,
+        state: TransferState,
+    },
+    /// Bytes of one running transfer, as the transport reports the offset it
+    /// has already written. `done` never exceeds `total`; a row must not read
+    /// as complete until `TransferUpdate` says `Done`, so `done == total` here
+    /// still means "publishing".
+    TransferProgress {
+        pane: PaneId,
+        transfer: u64,
+        done: u64,
+        total: u64,
+        per_second: u64,
+        /// Whole seconds left; `None` while the rate is unknown.
+        eta_secs: Option<u64>,
+    },
     /// One confirmed entry was removed; `dir` is the listing that showed it.
     Deleted {
         pane: PaneId,
         dir: String,
         name: String,
     },
+    /// The server confirmed the new permissions of one entry. `mode` is the
+    /// value read back from the server, type bits included.
+    ModeChanged {
+        pane: PaneId,
+        dir: String,
+        name: String,
+        mode: u32,
+    },
+    /// One listing comparison finished. `lines` covers names both sides
+    /// reported; `skipped` counts entries that could not be compared at all
+    /// (a name that is not UTF-8 on the local side, or a remote entry that is
+    /// neither a file nor a directory), so the row count is never silently
+    /// short.
+    Compared {
+        pane: PaneId,
+        request: u64,
+        path: String,
+        local: String,
+        lines: Vec<compare::Line>,
+        skipped: usize,
+    },
+    /// The comparison could not read one of the two sides; nothing was changed.
+    CompareFailed {
+        pane: PaneId,
+        request: u64,
+        message: String,
+    },
+    /// One confirmed synchronisation finished. The counts are what the server
+    /// confirmed; `refused` lists every confirmed name that stayed behind with
+    /// its reason, so a partial upload is never presented as a full one.
+    Synced {
+        pane: PaneId,
+        request: u64,
+        path: String,
+        report: sync::Report,
+        refused: Vec<(String, sync::Refusal)>,
+    },
+    /// The confirmation could not be carried out at all (no connection, the
+    /// local folder vanished); what was already published stays published and
+    /// is reported by the counts of the failing step.
+    SyncFailed {
+        pane: PaneId,
+        request: u64,
+        message: String,
+    },
+    /// Record of every pinned RDP certificate, one row per pin as
+    /// [`pins::parse`] reads it. `None` means the store exists but could not be
+    /// read: the window shows that instead of an empty list, because "no pins"
+    /// and "unreadable pins" need different answers from a person.
+    RdpPins(Option<String>),
+    /// A valid list exceeds the display budget. Never send a partial record.
+    RdpPinsTooLarge,
+    /// The folder grant the store holds for one RDP profile. `root` is what the
+    /// store kept, never what a window proposed: after a refused write the
+    /// event repeats the unchanged value and says why in `error`.
+    RdpShare {
+        request: u64,
+        profile: String,
+        root: Option<PathBuf>,
+        error: Option<String>,
+    },
+    /// No authoritative value could be read, even after an attempted change.
+    RdpShareUnavailable {
+        request: u64,
+        profile: String,
+        error: String,
+    },
 }
 pub mod command_queue;
+pub mod compare;
+pub mod diagnostics;
+pub mod hdrop;
 pub mod interchange;
+pub mod keys;
 pub mod manual_macro;
+pub mod mode;
+pub mod mux;
 pub mod palette;
+pub mod pins;
 pub mod rdp;
+pub mod sync;
 pub mod terminal_replies;
 
 // Even non-secret terminal keystrokes/output may contain a password. Log only the kind.
@@ -625,6 +902,7 @@ impl fmt::Debug for Command {
             Self::SaveSettings(_) => "SaveSettings",
             Self::SaveLayout(_) => "SaveLayout",
             Self::SaveForwards(_) => "SaveForwards",
+            Self::SaveKeys(_) => "SaveKeys",
             Self::SaveProfile { .. } => "SaveProfile",
             Self::SaveGroup { .. } => "SaveGroup",
             Self::DeleteProfile(_) => "DeleteProfile",
@@ -649,6 +927,8 @@ impl fmt::Debug for Command {
             Self::AnswerPassword { .. } => "AnswerPassword",
             Self::AnswerKeyFile { .. } => "AnswerKeyFile",
             Self::RdpInput { .. } => "RdpInput",
+            Self::RdpResize { .. } => "RdpResize",
+            Self::Mux { .. } => "Mux",
             Self::Input { .. } => "Input",
             Self::Resize { .. } => "Resize",
             Self::Close(_) => "Close",
@@ -662,7 +942,17 @@ impl fmt::Debug for Command {
             Self::CheckText { .. } => "CheckText",
             Self::ForgetText { .. } => "ForgetText",
             Self::Download { .. } => "Download",
+            Self::CancelTransfer { .. } => "CancelTransfer",
+            Self::PauseTransfer { .. } => "PauseTransfer",
             Self::Delete { .. } => "Delete",
+            Self::Chmod { .. } => "Chmod",
+            Self::CompareDirs { .. } => "CompareDirs",
+            Self::SyncLocal { .. } => "SyncLocal",
+            Self::ListRdpPins => "ListRdpPins",
+            Self::ForgetRdpPin { .. } => "ForgetRdpPin",
+            Self::RdpShareStatus { .. } => "RdpShareStatus",
+            Self::SetRdpShare { .. } => "SetRdpShare",
+            Self::ClearRdpShare { .. } => "ClearRdpShare",
         })
     }
 }
@@ -672,7 +962,10 @@ impl fmt::Debug for Event {
             Self::Interchange(_) => "Interchange",
             Self::Snapshot(_) => "Snapshot",
             Self::Layout(_) => "Layout",
+            Self::LayoutSaved(_) => "LayoutSaved",
             Self::Forwards(_) => "Forwards",
+            Self::ForwardsUnavailable => "ForwardsUnavailable",
+            Self::Keys(_) => "Keys",
             Self::Notice(_) => "Notice",
             Self::State { .. } => "State",
             Self::Jump { .. } => "Jump",
@@ -680,6 +973,10 @@ impl fmt::Debug for Event {
             Self::Password { .. } => "Password",
             Self::Interactive { .. } => "Interactive",
             Self::RdpScreen { .. } => "RdpScreen",
+            Self::RdpMessage { .. } => "RdpMessage",
+            Self::RdpMetrics { .. } => "RdpMetrics",
+            Self::RdpDrive { .. } => "RdpDrive",
+            Self::Mux { .. } => "Mux",
             Self::Bytes { .. } => "Bytes",
             Self::Directory { .. } => "Directory",
             Self::DirectoryError { .. } => "DirectoryError",
@@ -688,7 +985,19 @@ impl fmt::Debug for Event {
             Self::SocksStatus { .. } => "SocksStatus",
             Self::Metrics { .. } => "Metrics",
             Self::Transfer { .. } => "Transfer",
+            Self::TransferChannelClosed(_) => "TransferChannelClosed",
+            Self::TransferUpdate { .. } => "TransferUpdate",
+            Self::TransferProgress { .. } => "TransferProgress",
             Self::Deleted { .. } => "Deleted",
+            Self::ModeChanged { .. } => "ModeChanged",
+            Self::Compared { .. } => "Compared",
+            Self::CompareFailed { .. } => "CompareFailed",
+            Self::Synced { .. } => "Synced",
+            Self::SyncFailed { .. } => "SyncFailed",
+            Self::RdpPins(_) => "RdpPins",
+            Self::RdpPinsTooLarge => "RdpPinsTooLarge",
+            Self::RdpShare { .. } => "RdpShare",
+            Self::RdpShareUnavailable { .. } => "RdpShareUnavailable",
         })
     }
 }

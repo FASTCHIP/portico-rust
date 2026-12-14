@@ -1,19 +1,9 @@
-//! Literal find/replace and line numbering for the editor (plan item 6.4 B).
-//!
-//! The `regex` crate is not available offline, so search is deliberately
-//! literal: a plain substring with optional ASCII-only case folding and an
-//! optional whole-word rule. Nothing here interprets `$1`, escapes or
-//! character classes, and every returned range lies on `char` boundaries of
-//! the searched text, so callers can slice with it safely.
-//!
-//! Case folding covers ASCII letters only: `É` and `é` are different
-//! characters, and byte offsets never change because of a case-insensitive
-//! comparison. That limitation is documented rather than hidden.
-//!
-//! The module is UI-free and pure; the editor pane wires it in a later step of
-//! the same plan item, so the API is exercised by tests for now.
-#![allow(dead_code)]
+//! Literal, non-overlapping search. All stored offsets refer to the original
+//! UTF-8 bytes. Compare lowercase iterators per character instead of slicing
+//! the input using the byte length of a normalized or case-converted string.
+use zeroize::Zeroize;
 
+#[cfg(test)]
 /// Byte offsets of line starts in one text.
 ///
 /// A gutter only needs to know where lines begin; counting rows and drawing
@@ -24,6 +14,7 @@ pub struct Gutter {
     lines: Vec<usize>,
 }
 
+#[cfg(test)]
 impl Gutter {
     pub fn new(text: &str) -> Self {
         let mut lines = vec![0usize];
@@ -72,11 +63,13 @@ impl Gutter {
     }
 }
 
-/// One literal search with the two rules the editor offers.
+/// One search with the rules the editor offers: literal text, or a bounded
+/// regular expression with the same case and whole-word filters.
 pub struct Query {
     pub text: String,
     pub case_sensitive: bool,
     pub whole_word: bool,
+    pub regex: bool,
 }
 
 impl Query {
@@ -85,45 +78,93 @@ impl Query {
             text: text.into(),
             case_sensitive: true,
             whole_word: false,
+            regex: false,
         }
     }
 
-    /// Non-overlapping matches, left to right, as byte ranges on `char`
-    /// boundaries. An empty query matches nothing.
-    pub fn matches(&self, hay: &str) -> Vec<(usize, usize)> {
-        let mut found = Vec::new();
-        let needle = self.text.as_bytes();
-        if needle.is_empty() || hay.is_empty() || needle.len() > hay.len() {
-            return found;
+    /// Every match, or the reason the regular expression could not be used.
+    /// Callers must show the error instead of silently reporting "no matches".
+    pub fn search(&self, hay: &str) -> Result<Vec<(usize, usize)>, super::regex::Error> {
+        // Validate nonempty patterns even when the document is empty.
+        if self.text.is_empty() || (!self.regex && hay.is_empty()) {
+            return Ok(Vec::new());
         }
-        let bytes = hay.as_bytes();
-        let mut pos = 0;
-        while pos + needle.len() <= bytes.len() {
-            if !hay.is_char_boundary(pos) {
-                pos += 1;
-                continue;
+        if !self.regex {
+            return Ok(self.literal(hay));
+        }
+        let pattern = super::regex::Pattern::compile(&self.text, self.case_sensitive)?;
+        let hits = pattern.find_all(hay)?;
+        Ok(if self.whole_word {
+            hits.into_iter()
+                .filter(|&(a, b)| self.bounded(hay, a, b))
+                .collect()
+        } else {
+            hits
+        })
+    }
+
+    /// Matches only; an unusable regular expression yields an empty list. The
+    /// toolbar uses `search` so the user still sees why nothing matched.
+    #[cfg(test)]
+    pub fn matches(&self, hay: &str) -> Vec<(usize, usize)> {
+        self.search(hay).unwrap_or_default()
+    }
+
+    fn word(c: char) -> bool {
+        c == '_' || c.is_alphanumeric()
+    }
+
+    fn bounded(&self, hay: &str, start: usize, end: usize) -> bool {
+        !self.whole_word
+            || (!hay[..start].chars().next_back().is_some_and(Self::word)
+                && !hay[end..].chars().next().is_some_and(Self::word))
+    }
+
+    fn literal(&self, hay: &str) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let pattern: Vec<char> = self.text.chars().collect();
+        let n = pattern.len();
+        let eq = |a: char, b: char| {
+            a == b || (!self.case_sensitive && a.to_lowercase().eq(b.to_lowercase()))
+        };
+        // Prefix table and a ring of byte offsets keep work linear even for
+        // repeated text and long queries. Skip overlapping accepted matches.
+        let mut fallback = vec![0usize; n];
+        let mut k = 0;
+        for i in 1..n {
+            while k > 0 && !eq(pattern[k], pattern[i]) {
+                k = fallback[k - 1];
             }
-            let end = pos + needle.len();
-            if !hay.is_char_boundary(end) {
-                pos += 1;
-                continue;
+            if eq(pattern[k], pattern[i]) {
+                k += 1;
             }
-            let candidate = &bytes[pos..end];
-            let equal = if self.case_sensitive {
-                candidate == needle
-            } else {
-                candidate.eq_ignore_ascii_case(needle)
-            };
-            if equal && self.word_boundary_ok(bytes, pos, end) {
-                found.push((pos, end));
-                pos = end;
-            } else {
-                pos += 1;
+            fallback[i] = k;
+        }
+        let mut offsets = vec![0usize; n];
+        k = 0;
+        for (i, (byte, c)) in hay.char_indices().enumerate() {
+            offsets[i % n] = byte;
+            while k > 0 && !eq(pattern[k], c) {
+                k = fallback[k - 1];
+            }
+            if eq(pattern[k], c) {
+                k += 1;
+            }
+            if k == n {
+                let a = offsets[(i + 1 - n) % n];
+                let b = byte + c.len_utf8();
+                if self.bounded(hay, a, b) {
+                    found.push((a, b));
+                    k = 0;
+                } else {
+                    k = fallback[k - 1];
+                }
             }
         }
         found
     }
 
+    #[cfg(test)]
     /// Offset of the first match strictly after `from`, wrapping to the start.
     /// Used by "find next", which must not stay on the current match.
     pub fn next_after(&self, hay: &str, from: usize) -> Option<(usize, usize)> {
@@ -134,41 +175,61 @@ impl Query {
             .find(|(start, _)| *start > from)
             .or_else(|| matches.first().copied())
     }
-
-    fn word_boundary_ok(&self, bytes: &[u8], start: usize, end: usize) -> bool {
-        if !self.whole_word {
-            return true;
-        }
-        let before = match start.checked_sub(1).map(|i| bytes[i]) {
-            Some(byte) => !(byte.is_ascii_alphanumeric() || byte == b'_'),
-            None => true,
-        };
-        let after = match bytes.get(end) {
-            Some(byte) => !(byte.is_ascii_alphanumeric() || *byte == b'_'),
-            None => true,
-        };
-        before && after
+}
+impl Drop for Query {
+    fn drop(&mut self) {
+        self.text.zeroize();
     }
 }
 
-/// Replaces every non-overlapping match with the literal `replacement`.
-///
-/// Matches are computed on the original text, so a replacement that contains
-/// the query is not replaced again.
-pub fn replace_all(hay: &str, query: &Query, replacement: &str) -> (String, usize) {
-    let matches = query.matches(hay);
-    if matches.is_empty() {
-        return (hay.to_owned(), 0);
-    }
-    let mut out = String::with_capacity(hay.len());
+/// Refuse the whole edit before allocating the output if it cannot fit.
+/// Count the real BOM and CRLF bytes, including newlines in the replacement.
+pub(super) fn replaced(
+    hay: &str,
+    hits: &[(usize, usize)],
+    replacement: &str,
+    bom: bool,
+    crlf: bool,
+) -> Option<String> {
+    let encoded_len = |s: &str| {
+        s.len()
+            + if crlf {
+                s.bytes().filter(|&b| b == b'\n').count()
+            } else {
+                0
+            }
+    };
+    let mut size = encoded_len(hay).checked_add(if bom { 3 } else { 0 })?;
     let mut previous = 0;
-    for &(start, end) in &matches {
-        out.push_str(&hay[previous..start]);
+    for &(a, b) in hits {
+        if a < previous || b <= a {
+            return None;
+        }
+        size = size.checked_sub(encoded_len(hay.get(a..b)?))?;
+        previous = b;
+    }
+    size = size.checked_add(hits.len().checked_mul(encoded_len(replacement))?)?;
+    if size > super::MAX {
+        return None;
+    }
+    let mut out = String::with_capacity(size);
+    previous = 0;
+    for &(a, b) in hits {
+        out.push_str(&hay[previous..a]);
         out.push_str(replacement);
-        previous = end;
+        previous = b;
     }
     out.push_str(&hay[previous..]);
-    (out, matches.len())
+    Some(out)
+}
+
+#[cfg(test)]
+fn replace_all(hay: &str, query: &Query, replacement: &str) -> (String, usize) {
+    let hits = query.matches(hay);
+    (
+        replaced(hay, &hits, replacement, false, false).unwrap(),
+        hits.len(),
+    )
 }
 
 #[cfg(test)]
@@ -177,6 +238,33 @@ mod tests {
 
     fn query(text: &str) -> Query {
         Query::new(text)
+    }
+
+    #[test]
+    fn cyrillic_insensitive_and_word_boundaries_preserve_source_offsets() {
+        let mut q = query("ёж");
+        q.case_sensitive = false;
+        q.whole_word = true;
+        let text = "🐾 ЁЖ ёжик стёж ёж_2, ёЖ!";
+        let found = q.matches(text);
+        assert_eq!(
+            found.iter().map(|&(a, b)| &text[a..b]).collect::<Vec<_>>(),
+            ["ЁЖ", "ёЖ"]
+        );
+        assert_eq!(
+            replace_all(text, &q, "кот").0,
+            "🐾 кот ёжик стёж ёж_2, кот!"
+        );
+    }
+
+    #[test]
+    fn lowercase_length_change_keeps_byte_offsets() {
+        let mut q = query("ключ");
+        q.case_sensitive = false;
+        assert_eq!(
+            replace_all("İЯ КЛЮЧ: 🔑 ключ", &q, "новый").0,
+            "İЯ новый: 🔑 новый"
+        );
     }
 
     #[test]
@@ -292,5 +380,55 @@ mod tests {
     #[test]
     fn needle_longer_than_haystack_matches_nothing() {
         assert!(query("longer").matches("no").is_empty());
+    }
+
+    #[test]
+    fn regex_mode_replaces_through_the_same_byte_ranges() {
+        let mut q = query(r"\d+");
+        q.regex = true;
+        let text = "порт 22 и 2222, ключ 7";
+        assert_eq!(
+            replace_all(text, &q, "#"),
+            ("порт # и #, ключ #".to_string(), 3)
+        );
+        let found = q.search(text).expect("compiles");
+        let hits: Vec<&str> = found.iter().map(|&(a, b)| &text[a..b]).collect();
+        assert_eq!(hits, ["22", "2222", "7"]);
+    }
+
+    #[test]
+    fn regex_mode_keeps_case_and_whole_word_filters() {
+        let mut q = query("КОТ");
+        q.regex = true;
+        q.case_sensitive = false;
+        // Three hits: the pattern is not anchored, so the prefix inside
+        // "котлета" counts too. Only the whole-word filter removes it.
+        assert_eq!(q.search("кот КОТ котлета").expect("compiles").len(), 3);
+        q.whole_word = true;
+        let found = q.search("кот КОТ котлета").expect("compiles");
+        assert_eq!(found.len(), 2);
+        assert_eq!(&"кот КОТ котлета"[found[1].0..found[1].1], "КОТ");
+    }
+
+    #[test]
+    fn regex_syntax_error_and_budget_are_reported_not_hidden() {
+        let mut bad = query("a(b)");
+        bad.regex = true;
+        assert_eq!(bad.search("ab"), Err(super::super::regex::Error::Syntax));
+        assert!(bad.matches("ab").is_empty(), "matches still never panics");
+        assert_eq!(
+            replace_all("ab", &bad, "x").1,
+            0,
+            "an error replaces nothing"
+        );
+        let mut q = query("a*a*a*a*a*b");
+        q.regex = true;
+        let hay = "a".repeat(90) + "c";
+        assert_eq!(q.search(&hay), Err(super::super::regex::Error::Budget));
+        assert_eq!(
+            replace_all(&hay, &q, "x").1,
+            0,
+            "an over-budget search replaces nothing"
+        );
     }
 }

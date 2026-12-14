@@ -1,14 +1,42 @@
 use super::*;
 mod drag;
 mod index;
+use crate::state::{compact_size, progress_label};
 use eframe::egui::{Align, Align2, FontId, Pos2, Rect, StrokeKind};
 pub(super) use index::TreeIndex;
+use portico_model::{TransferKind, TransferState};
 
-/// Drag payload for moving a saved connection or a whole folder in the tree.
+/// Bound the displayed suffix without changing the path used by the transfer.
+fn sync_tail(path: &str, limit: usize) -> String {
+    let (mut text, suffix) = match path.char_indices().rev().nth(limit) {
+        Some((i, c)) => (String::from("…"), &path[i + c.len_utf8()..]),
+        None => (String::new(), path),
+    };
+    text.extend(suffix.chars().map(|c| {
+        if c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            char::REPLACEMENT_CHARACTER
+        } else {
+            c
+        }
+    }));
+    text
+}
+
+/// Drag payload for moving a saved connection or a whole folder in the tree,
+/// and for pulling one remote file down into the local folder pane.
 #[derive(Clone)]
 pub(super) enum DragNode {
     Profile(String),
     Folder(String),
+    /// A file row of the remote listing: pulling it to the local pane proposes
+    /// a download, and the transfer dialog still asks before anything is sent.
+    RemoteFile {
+        pane: PaneId,
+        root: String,
+        folder: std::path::PathBuf,
+        dir: String,
+        name: String,
+    },
 }
 
 /// What a rendered row stands for, in display order, so arrow keys can move
@@ -730,6 +758,7 @@ impl PorticoApp {
             return;
         };
         let remote = &mut tab.sftp;
+        let mut pull: Option<(String, String, std::path::PathBuf)> = None;
         let mut request = None;
         ui.horizontal(|ui| {
             if square(
@@ -746,6 +775,10 @@ impl PorticoApp {
                 egui::TextEdit::singleline(&mut remote.address)
                     .desired_width((ui.available_width() - 29.0).max(20.0)),
             );
+            if address.changed() {
+                remote.edit_address();
+                request = None;
+            }
             let refresh = square(
                 ui,
                 "↻",
@@ -767,10 +800,15 @@ impl PorticoApp {
             ui.label(&remote.message);
         }
         let path = remote.path.clone();
-        let enable_transfer =
-            remote.pending.is_none() && remote.list_error.is_empty() && !path.is_empty();
+        let enable_transfer = remote.listing_ready();
         let mut transfer = None;
-        let mut list = Listing::default();
+        let mut cancel = None;
+        let mut pause = None;
+        let mut list = Listing {
+            pane,
+            ..Default::default()
+        };
+        let mut compare = None;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(enable_transfer, raised(t("↑ Загрузить", "↑ Upload")))
@@ -802,6 +840,82 @@ impl PorticoApp {
                 list.action = Some(FileAction::Edit(remote_join(dir, name)));
             }
         });
+        // Rows come only from lane events: the button asks for a cancel and the
+        // row changes when the lane confirms it, never optimistically.
+        if !remote.transfers.is_empty() {
+            ui.separator();
+            ui.small(t("Передачи", "Transfers"));
+            let max_height = (ui.available_height() * 0.32).clamp(44.0, 148.0);
+            ScrollArea::vertical()
+                .id_salt(("transfers", pane))
+                .max_height(max_height)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for row in &remote.transfers {
+                        ui.push_id(row.id, |ui| {
+                            ui.horizontal(|ui| {
+                                let arrow = match row.kind {
+                                    TransferKind::Upload => "↑",
+                                    TransferKind::Download => "↓",
+                                };
+                                let state = match row.state {
+                                    TransferState::Queued => t("в очереди", "queued"),
+                                    TransferState::Running => t("идёт", "running"),
+                                    TransferState::Paused => t("пауза", "paused"),
+                                    TransferState::Done => t("готово", "done"),
+                                    TransferState::Failed => t("ошибка", "failed"),
+                                    TransferState::Cancelled => t("отменено", "cancelled"),
+                                    TransferState::Unconfirmed => t("проверьте файл", "check file"),
+                                };
+                                // Reserve space for the action before truncating a long name.
+                                if matches!(
+                                    row.state,
+                                    TransferState::Running | TransferState::Paused
+                                ) {
+                                    let held = row.state == TransferState::Paused;
+                                    let label = if held {
+                                        t("Далее", "Resume")
+                                    } else {
+                                        t("Пауза", "Pause")
+                                    };
+                                    let hint = if held {
+                                        t("Продолжить передачу", "Resume this transfer")
+                                    } else {
+                                        t(
+                                            "Приостановить после текущего блока",
+                                            "Pause after the current chunk",
+                                        )
+                                    };
+                                    if ui.small_button(label).on_hover_text(hint).clicked() {
+                                        pause = Some((row.id, !held));
+                                    }
+                                }
+                                if row.state.active()
+                                    && ui
+                                        .small_button(t("Отменить", "Cancel"))
+                                        .on_hover_text(t(
+                                            "Остановить эту передачу",
+                                            "Stop this transfer",
+                                        ))
+                                        .clicked()
+                                {
+                                    cancel = Some(row.id);
+                                }
+                                ui.add(
+                                    egui::Label::new(format!("{arrow} {state} · {}", row.name))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&row.name);
+                            });
+                            // Bytes, rate and time left under the row; the
+                            // pane only shows what the transport reported.
+                            if let Some(progress) = &row.progress {
+                                ui.small(progress_label(progress, row.state, lang));
+                            }
+                        });
+                    }
+                });
+        }
         ui.separator();
         ScrollArea::vertical()
             .id_salt(("sftp", pane))
@@ -818,6 +932,339 @@ impl PorticoApp {
                     }
                 }
             });
+        ui.separator();
+        let local_zone_top = ui.cursor().top();
+        ui.strong(t("Локальная папка", "Local folder"));
+        {
+            let local = &mut remote.local;
+            let mut edited = false;
+            let mut read = false;
+            let mut up = false;
+            ui.horizontal(|ui| {
+                if square(
+                    ui,
+                    "↑",
+                    t("Родительская папка", "Parent directory"),
+                    local.folder.is_some(),
+                )
+                .clicked()
+                {
+                    up = true;
+                }
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut local.address)
+                        .hint_text(t("Абсолютный путь к папке", "Absolute folder path"))
+                        .desired_width((ui.available_width() - 29.0).max(20.0)),
+                );
+                edited = field.changed();
+                if edited {
+                    local.clear_listing();
+                }
+                let refresh = square(
+                    ui,
+                    "↻",
+                    t("Открыть папку / обновить", "Open folder / refresh"),
+                    true,
+                )
+                .clicked();
+                if refresh || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    read = true;
+                }
+            });
+            if up {
+                local.up(lang);
+            }
+            if read {
+                local.refresh(lang);
+            }
+            if !local.error.is_empty() {
+                crate::forms::warning(ui, &local.error);
+            } else if local.folder.is_none() {
+                ui.small(t(
+                    "Введите путь к папке и нажмите Enter.",
+                    "Type a folder path and press Enter.",
+                ));
+            }
+            if local.truncated {
+                ui.small(t(
+                    "Показаны первые 4096 записей.",
+                    "Only the first 4096 entries are shown.",
+                ));
+            }
+            if local.skipped > 0 {
+                ui.small(format!(
+                    "{}: {}",
+                    t("Пропущено записей", "Skipped entries"),
+                    local.skipped
+                ));
+            }
+            // Rows are read once per folder; a click only selects, so a slow
+            // disk is never touched by moving the pointer.
+            let mut pick = None;
+            let mut enter = None;
+            if local.folder.is_some() {
+                let max_height = (ui.available_height() * 0.35).clamp(56.0, 200.0);
+                ScrollArea::vertical()
+                    .id_salt(("local", pane))
+                    .max_height(max_height)
+                    .show(ui, |ui| {
+                        for entry in &local.entries {
+                            let label = match entry.size {
+                                Some(bytes) => {
+                                    format!("{}  ·  {}", entry.name, compact_size(bytes, lang))
+                                }
+                                None => entry.name.clone(),
+                            };
+                            let mut text = egui::RichText::new(label);
+                            if entry.is_dir {
+                                text = text.strong();
+                            }
+                            if entry.is_link {
+                                text = text.italics();
+                            }
+                            let shown = ui.selectable_label(
+                                local.selected.as_deref() == Some(entry.name.as_str()),
+                                text,
+                            );
+                            if shown.clicked() {
+                                pick = Some(entry.name.clone());
+                            }
+                            if shown.double_clicked() && entry.is_dir && !entry.is_link {
+                                enter = Some(entry.name.clone());
+                            }
+                        }
+                        if local.entries.is_empty() && local.error.is_empty() {
+                            ui.small(t("Пустая папка", "Empty folder"));
+                        }
+                    });
+            }
+            if let Some(name) = pick {
+                local.select(&name);
+            }
+            if let Some(name) = enter.as_deref()
+                && let Some(folder) = local.folder.as_deref()
+                && let Some(target) = crate::state::local_child(folder, name)
+            {
+                local.open(&target.to_string_lossy(), lang);
+            }
+            // A refresh can change the contents even at the same path. A
+            // failed read must not leave the previous folder's offers active.
+            if edited || up || read || enter.is_some() {
+                remote.invalidate_comparison();
+            }
+        }
+        // Pulling a file row down: the local folder pane is the drop target and
+        // only proposes the destination. The transfer dialog still asks, so a
+        // released drag never sends bytes by itself.
+        let zone_rect = Rect::from_min_max(
+            egui::pos2(ui.min_rect().left(), local_zone_top),
+            egui::pos2(ui.max_rect().right(), ui.cursor().top()),
+        );
+        let zone = ui.interact(
+            zone_rect,
+            ui.id().with(("sftp-local-drop", pane)),
+            Sense::hover(),
+        );
+        // The drag can outlive a tab switch, navigation or branch collapse.
+        // Match a file in this frame's tree, not the current selection.
+        if enable_transfer
+            && ui.is_enabled()
+            && self.dialog.is_none()
+            && request.is_none()
+            && list.action.is_none()
+            && let Some(DragNode::RemoteFile {
+                pane: source,
+                root,
+                folder,
+                dir,
+                name,
+            }) = zone.dnd_hover_payload::<DragNode>().as_deref()
+            && *source == pane
+            && root == &path
+            && remote.local.folder.as_ref() == Some(folder)
+            && list.nav.iter().any(|(_, _, row)| {
+                matches!(row,
+                FileRow::File { dir: d, name: n } if d == dir && n == name)
+            })
+        {
+            ui.painter().rect_stroke(
+                zone_rect,
+                3.0,
+                Stroke::new(1.5, ui.visuals().selection.stroke.color),
+                StrokeKind::Inside,
+            );
+            if zone.dnd_release_payload::<DragNode>().is_some()
+                && let Some(target) = remote.local.save_target(name)
+            {
+                pull = Some((dir.clone(), name.clone(), target));
+            }
+        }
+        // Read-only comparison of the remote folder with the local one. The
+        // button is the only way to start it; the result stays visible until
+        // either folder changes, so a shown conflict never disappears on its own.
+        ui.separator();
+        {
+            let local_folder = remote.local.folder.clone();
+            let mut start = false;
+            ui.horizontal(|ui| {
+                let ready = local_folder.is_some() && remote.comparison_ready() && enable_transfer;
+                start = ui
+                    .add_enabled(ready, raised(t("⇄ Сравнить", "⇄ Compare")))
+                    .on_hover_text(t(
+                        "Сравнить удалённый каталог с локальной папкой. Только чтение: ничего не копируется и не удаляется.",
+                        "Compare the remote directory with the local folder. Read only: nothing is copied or deleted.",
+                    ))
+                    .clicked();
+                if remote.compare_pending.is_some() {
+                    ui.small(t("Сравнение…", "Comparing…"));
+                } else if let Some(view) = &remote.compare {
+                    ui.small(format!(
+                        "{}: {} · {}: {}",
+                        t("конфликтов", "conflicts"),
+                        view.conflicts(),
+                        t("пропущено", "skipped"),
+                        view.skipped
+                    ));
+                }
+            });
+            if start && let Some(folder) = local_folder {
+                compare = Some(folder);
+            }
+        }
+        // Confirmed synchronisation: the only names that can be offered are the
+        // ones a finished comparison reported as existing only locally. The
+        // dialog still lists every name, so a click never sends anything.
+        if remote.sync_pending.is_some() {
+            if let Some((target, count)) = &remote.sync_target {
+                ui.small(format!(
+                    "{} {count} → {}",
+                    t("Синхр.", "Sync"),
+                    sync_tail(target, 12)
+                ))
+                .on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "{}: {count}",
+                        t("Выбрано элементов", "Selected items")
+                    ));
+                    ui.label(sync_tail(target, 256));
+                });
+            } else {
+                ui.small(t("Синхронизация…", "Synchronising…"));
+            }
+        } else if let Some(view) = &remote.compare {
+            let offered = view
+                .lines
+                .iter()
+                .filter(|l| l.verdict == portico_model::compare::Verdict::OnlyLocal);
+            let count = offered.clone().count();
+            if count > 0 {
+                let mut open = false;
+                ui.horizontal(|ui| {
+                    open = ui
+                        .add_enabled(
+                            remote.sync_offer(view.request).is_some(),
+                            raised(t("⇧ Отправить локальные…", "⇧ Send local…")),
+                        )
+                        .on_hover_text(t(
+                            "Отправить выбранные имена на сервер. Существующие записи не перезаписываются и не удаляются; имя, появившееся на сервере после сравнения, будет отклонено.",
+                            "Send the chosen names to the server. Existing entries are neither replaced nor deleted; a name the server gained after the comparison is refused.",
+                        ))
+                        .clicked();
+                    ui.small(format!("{}: {count}", t("только локально", "only local")));
+                });
+                if open {
+                    self.dialog = Some(Dialog::Sync {
+                        pane,
+                        comparison: view.request,
+                        path: view.path.clone(),
+                        local: std::path::PathBuf::from(view.local.clone()),
+                        rows: offered.map(|line| (line.name.clone(), true)).collect(),
+                    });
+                }
+            }
+        }
+        if let Some(view) = &mut remote.compare {
+            let mut only = view.only_conflicts;
+            ui.checkbox(&mut only, t("Только конфликты", "Only conflicts"));
+            view.only_conflicts = only;
+            let unknown = view.count(portico_model::compare::Verdict::Unverifiable);
+            ui.small(format!(
+                "{} {} · {} {} · {} {} · {} {}",
+                t("Только локально", "Only local"),
+                view.count(portico_model::compare::Verdict::OnlyLocal),
+                t("только на сервере", "only remote"),
+                view.count(portico_model::compare::Verdict::OnlyRemote),
+                t("совпало по метаданным", "metadata equal"),
+                view.count(portico_model::compare::Verdict::Same),
+                t("не проверить", "unverifiable"),
+                unknown,
+            ));
+            if unknown > 0 || view.skipped > 0 {
+                ui.small(t(
+                    "Сравнение неполное: часть имён пропущена или не проверена. Байты не сверялись.",
+                    "Incomplete comparison: some names were skipped or could not be checked. Bytes were not compared.",
+                ));
+            } else if view.conflicts() == 0 {
+                ui.small(t(
+                    "Конфликтов нет. «Совпало» значит «совпали метаданные», байты не сверялись.",
+                    "No conflicts. \"Metadata equal\" does not mean the bytes were compared.",
+                ));
+            }
+            let max_height = (ui.available_height() * 0.35).clamp(56.0, 200.0);
+            ScrollArea::vertical()
+                .id_salt(("compare", pane))
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    for line in view.visible() {
+                        let mut label = format!("{}  {}", line.verdict.badge(), line.name);
+                        if line.verdict == portico_model::compare::Verdict::SizeDiffers {
+                            let size = |v: Option<u64>| {
+                                v.map_or_else(
+                                    || t("неизвестно", "unknown").to_owned(),
+                                    |b| compact_size(b, lang),
+                                )
+                            };
+                            label = format!(
+                                "{label}  ·  {} ≠ {}",
+                                size(line.local_size),
+                                size(line.remote_size)
+                            );
+                        }
+                        let text = egui::RichText::new(label);
+                        let text = if line.verdict.is_conflict() {
+                            text.strong()
+                        } else {
+                            text
+                        };
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(&line.name);
+                    }
+                    if view.visible().next().is_none() {
+                        ui.small(t("Нечего показать.", "Nothing to show."));
+                    }
+                });
+        }
+        // Both path helpers may read disk. Only resolve the requested side
+        // on a button click, never on a repaint or during a drag.
+        let transfer = transfer.filter(|_| enable_transfer).map(|(dir, name)| {
+            let local = match &name {
+                Some(leaf) => remote
+                    .local
+                    .save_target(leaf)
+                    .map(|p| crate::picker::Selection::suggest(&p)),
+                None => remote
+                    .local
+                    .selected_file()
+                    .map(crate::picker::Selection::chosen),
+            }
+            .unwrap_or_default();
+            Dialog::Transfer {
+                pane,
+                dir,
+                name,
+                local,
+            }
+        });
         match list.action {
             Some(FileAction::Select(dir, name)) => remote.selection = Some((dir, name)),
             Some(FileAction::Open(dir)) => request = Some(dir),
@@ -831,18 +1278,35 @@ impl PorticoApp {
                     is_dir,
                 })
             }
+            Some(FileAction::Mode(dir, name, shown)) => {
+                self.dialog = Some(Dialog::Mode {
+                    pane,
+                    dir,
+                    name,
+                    shown,
+                    input: format!("{:03o}", shown & portico_model::mode::PERMISSIONS),
+                })
+            }
             None => {}
         }
         if let Some(addr) = request {
             self.ws.list(pane, addr);
         }
-        if let Some((dir, name)) = transfer.filter(|_| enable_transfer) {
-            self.dialog = Some(Dialog::Transfer {
+        if let Some(folder) = compare {
+            self.ws.compare_dirs(pane, folder);
+        }
+        if let Some((transfer, paused)) = pause {
+            self.ws.send(Command::PauseTransfer {
                 pane,
-                dir,
-                name,
-                local: crate::picker::Selection::default(),
+                transfer,
+                paused,
             });
+        }
+        if let Some(transfer) = cancel {
+            self.ws.send(Command::CancelTransfer { pane, transfer });
+        }
+        if let Some(dialog) = transfer {
+            self.dialog = Some(dialog);
         }
         // Dropping files from Explorer targets the folder row under the pointer,
         // not the directory currently listed. An upload never replaces an entry.
@@ -854,7 +1318,17 @@ impl PorticoApp {
                 .find(|(r, _)| r.contains(p))
                 .map(|(r, d)| (*r, d.clone()))
         });
-        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty())
+        // Raw input bypasses disabled widgets. Recheck the listing after this
+        // frame's navigation, and never accept files behind a modal.
+        let allow_drop = ui.is_enabled()
+            && self.dialog.is_none()
+            && !self.ws.exchange.opened()
+            && self
+                .ws
+                .tab(pane)
+                .is_some_and(|tab| tab.sftp.listing_ready());
+        if allow_drop
+            && ui.ctx().input(|i| !i.raw.hovered_files.is_empty())
             && let Some((rect, dir)) = &hit
         {
             let color = ui.visuals().selection.stroke.color;
@@ -868,7 +1342,7 @@ impl PorticoApp {
                 color,
             );
         }
-        if enable_transfer {
+        if allow_drop {
             let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| {
                 i.raw
                     .dropped_files
@@ -892,10 +1366,19 @@ impl PorticoApp {
                 }
             }
         }
+        if let Some((dir, name, target)) = pull {
+            self.dialog = Some(Dialog::Transfer {
+                pane,
+                dir,
+                name: Some(name),
+                local: crate::picker::Selection::suggest(&target),
+            });
+        }
     }
 }
 #[derive(Default)]
 struct Listing {
+    pane: PaneId,
     action: Option<FileAction>,
     targets: Vec<(Rect, String)>,
     nav: Vec<(egui::Id, Rect, FileRow)>,
@@ -988,6 +1471,9 @@ enum FileAction {
     Open(String),
     Edit(String),
     Delete(String, String, bool),
+    /// Open the permission dialog for one row: `shown` is the mode that row
+    /// carried, so the transport can refuse when the server moved on.
+    Mode(String, String, u32),
 }
 fn file_rows(
     ui: &mut Ui,
@@ -1050,7 +1536,26 @@ fn file_rows(
                         e.size.map_or_else(|| "—".into(), |n| format!("{n} B"))
                     )
                 };
-                let r = ui.selectable_label(selected, label);
+                let mut r = ui.selectable_label(selected, label);
+                if !e.is_dir {
+                    // A file row can be pulled with the mouse towards the local
+                    // pane; a folder has no recursive download, so it stays
+                    // undraggable rather than promising one. The same id and rect
+                    // are reused, so a plain click still selects the row.
+                    r = ui.interact(r.rect, r.id, Sense::click_and_drag());
+                    if r.drag_started()
+                        && tree.listing_ready()
+                        && let Some(folder) = &tree.local.folder
+                    {
+                        r.dnd_set_drag_payload(DragNode::RemoteFile {
+                            pane: list.pane,
+                            root: tree.path.clone(),
+                            folder: folder.clone(),
+                            dir: parent.to_owned(),
+                            name: e.name.clone(),
+                        });
+                    }
+                }
                 list.nav.push((
                     r.id,
                     r.rect,
@@ -1081,6 +1586,22 @@ fn file_rows(
                         } else {
                             FileAction::Edit(child.clone())
                         });
+                        ui.close();
+                    }
+                    let shown_mode = e.mode;
+                    if ui
+                        .add_enabled(
+                            shown_mode.is_some(),
+                            Button::new(t("Права…", "Permissions…")),
+                        )
+                        .on_disabled_hover_text(t(
+                            "Сервер не сообщил режим для этой строки",
+                            "The server did not report a mode for this row",
+                        ))
+                        .clicked()
+                        && let Some(shown) = shown_mode
+                    {
+                        list.action = Some(FileAction::Mode(parent.into(), e.name.clone(), shown));
                         ui.close();
                     }
                     if ui.button(t("Удалить…", "Delete…")).clicked() {

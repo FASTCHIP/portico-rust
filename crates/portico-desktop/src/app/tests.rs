@@ -1,7 +1,7 @@
 use super::*;
 use crate::tools::Tool;
 use eframe::egui::{Color32, FullOutput, Pos2, RawInput, Rect, Shape};
-use portico_model::{Entry, Snapshot};
+use portico_model::{EditorEncoding, Entry, Snapshot};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 pub(super) fn fixture() -> (PorticoApp, Sender<Event>, Receiver<Command>) {
@@ -260,6 +260,37 @@ pub(super) fn click_at_size(
         size,
     );
     frame_at(app, ctx, time, click(pos), size);
+}
+/// Clicks the widget labelled `name` once the window has stopped moving.
+///
+/// A modal anchored to the centre re-measures itself for a frame or two after
+/// its content arrives, so a position taken from an older frame can land just
+/// outside the widget. Coordinates are re-read until the label holds still for
+/// two frames; a layout that never settles is reported instead of clicked into
+/// the void.
+pub(super) fn click_text(
+    app: &mut PorticoApp,
+    ctx: &egui::Context,
+    time: f64,
+    name: &str,
+) -> FullOutput {
+    let mut spot = label(&frame(app, ctx, time - 0.12, vec![]), name);
+    let mut still = 0;
+    for step in 0..8 {
+        let at = time - 0.11 + 0.01 * step as f64;
+        let picture = frame(app, ctx, at, vec![egui::Event::PointerMoved(spot)]);
+        let next = label(&picture, name);
+        if (next - spot).length() < 0.01 {
+            still += 1;
+            if still == 2 {
+                return frame(app, ctx, time, click(spot));
+            }
+        } else {
+            still = 0;
+        }
+        spot = next;
+    }
+    panic!("the layout around {name} did not settle");
 }
 pub(super) fn text_fonts(output: &FullOutput) -> Vec<(String, egui::FontId)> {
     fn walk(shape: &Shape, out: &mut Vec<(String, egui::FontId)>) {
@@ -603,6 +634,7 @@ fn sftp_correlates_pane_and_request_and_vt_replies_only_to_owner() {
         name: "log.txt".into(),
         is_dir: false,
         size: Some(12),
+        mode: None,
     }];
     app.ws.event(Event::Directory {
         pane,
@@ -931,6 +963,7 @@ fn ssh_automatically_lists_once_and_failed_list_can_be_retried() {
                 name: "unknown.txt".into(),
                 size: None,
                 is_dir: false,
+                mode: None,
             }],
         })
         .unwrap();
@@ -1345,11 +1378,13 @@ fn explorer_drop_uploads_into_the_hovered_folder_and_skips_non_files() {
                     name: "logs".into(),
                     size: None,
                     is_dir: true,
+                    mode: None,
                 },
                 Entry {
                     name: "readme.txt".into(),
                     size: Some(3),
                     is_dir: false,
+                    mode: None,
                 },
             ],
         })
@@ -1376,36 +1411,69 @@ fn explorer_drop_uploads_into_the_hovered_folder_and_skips_non_files() {
         }
         uploads
     };
+    let drop_with_events = |app: &mut PorticoApp,
+                            time: f64,
+                            pos: Pos2,
+                            files: Vec<PathBuf>,
+                            mut events: Vec<egui::Event>| {
+        events.push(egui::Event::PointerMoved(pos));
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 720.0))),
+                time: Some(time),
+                events,
+                hovered_files: files
+                    .first()
+                    .map(|p| egui::HoveredFile {
+                        path: Some(p.clone()),
+                        mime: String::new(),
+                    })
+                    .into_iter()
+                    .collect(),
+                dropped_files: files
+                    .into_iter()
+                    .map(|p| egui::DroppedFile {
+                        path: Some(p),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            |ui| app.show(ui),
+        )
+    };
+
     let drop_files =
-        |app: &mut PorticoApp, ctx: &egui::Context, time: f64, pos: Pos2, files: Vec<PathBuf>| {
-            ctx.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 720.0))),
-                    time: Some(time),
-                    events: vec![egui::Event::PointerMoved(pos)],
-                    hovered_files: files
-                        .first()
-                        .map(|p| egui::HoveredFile {
-                            path: Some(p.clone()),
-                            mime: String::new(),
-                        })
-                        .into_iter()
-                        .collect(),
-                    dropped_files: files
-                        .into_iter()
-                        .map(|p| egui::DroppedFile {
-                            path: Some(p),
-                            ..Default::default()
-                        })
-                        .collect(),
-                    ..Default::default()
-                },
-                |ui| app.show(ui),
-            )
-        };
+        |app: &mut PorticoApp, time, pos, files| drop_with_events(app, time, pos, files, vec![]);
+    // Raw file events bypass ordinary widget interaction. Neither an open
+    // dialog nor the disabled background of a separate modal accepts a drop.
+    app.dialog = Some(Dialog::Settings(app.ws.snapshot.settings.clone()));
+    frame(&mut app, &ctx, 0.31, vec![]);
+    let blocked = drop_files(&mut app, 0.32, folder, vec![local.clone()]);
+    assert!(matches!(app.dialog, Some(Dialog::Settings(_))));
+    assert!(drain_uploads(&commands).is_empty(), "drop behind settings");
+    assert!(!has_text(&blocked, "↓ /srv/logs"));
+    let closing = drop_with_events(
+        &mut app,
+        0.33,
+        folder,
+        vec![local.clone()],
+        plain_key(Key::Escape),
+    );
+    assert!(app.dialog.is_none());
+    assert!(drain_uploads(&commands).is_empty(), "drop during dismissal");
+    assert!(!has_text(&closing, "↓ /srv/logs"));
+    app.ws.exchange.open(crate::exchange::Direction::Import);
+    let blocked = drop_files(&mut app, 0.34, folder, vec![local.clone()]);
+    assert!(app.dialog.is_none() && app.ws.exchange.opened());
+    assert!(drain_uploads(&commands).is_empty(), "disabled sidebar");
+    assert!(!has_text(&blocked, "↓ /srv/logs"));
+    app.ws.exchange.disconnected();
+    frame(&mut app, &ctx, 0.35, vec![]);
+    assert!(drain_uploads(&commands).is_empty(), "no replay after close");
 
     // Hovering with files highlights the row the drop would land in.
-    let hovered = drop_files(&mut app, &ctx, 0.4, folder, vec![local.clone()]);
+    let hovered = drop_files(&mut app, 0.4, folder, vec![local.clone()]);
     assert!(has_text(&hovered, "↓ /srv/logs"));
     let uploads = drain_uploads(&commands);
     assert_eq!(uploads.len(), 1, "one drop sends one upload");
@@ -1416,19 +1484,19 @@ fn explorer_drop_uploads_into_the_hovered_folder_and_skips_non_files() {
 
     // A pointer outside every folder row keeps the listed directory; a dropped
     // directory never becomes an upload.
-    let away = drop_files(
-        &mut app,
-        &ctx,
-        0.5,
-        Pos2::new(1080.0, 700.0),
-        vec![local.clone()],
-    );
+    let away = drop_files(&mut app, 0.5, Pos2::new(1080.0, 700.0), vec![local.clone()]);
     assert!(!has_text(&away, "↓ /srv"));
     let uploads = drain_uploads(&commands);
     assert_eq!(uploads.len(), 1);
     assert_eq!(uploads[0].1, "/srv");
-    drop_files(&mut app, &ctx, 0.6, folder, vec![nested.clone()]);
+    drop_files(&mut app, 0.6, folder, vec![nested]);
     assert!(drain_uploads(&commands).is_empty());
+
+    app.ws.list(pane, "/next".into());
+    assert!(matches!(commands.try_recv(), Ok(Command::ListDir { .. })));
+    let pending = drop_files(&mut app, 0.7, folder, vec![local]);
+    assert!(!has_text(&pending, "↓ /srv"));
+    assert!(drain_uploads(&commands).is_empty(), "stale destination");
     std::fs::remove_dir_all(&sandbox).unwrap();
 }
 
@@ -1494,11 +1562,13 @@ fn sftp_delete_asks_for_confirmation_and_cancel_sends_no_command() {
                     name: "logs".into(),
                     size: None,
                     is_dir: true,
+                    mode: None,
                 },
                 Entry {
                     name: "readme.txt".into(),
                     size: Some(3),
                     is_dir: false,
+                    mode: None,
                 },
             ],
         })
@@ -1676,7 +1746,10 @@ fn editors_limit_reopen_and_reverse_replies_are_isolated() {
         app.ws.event(Event::Editor {
             pane,
             doc,
-            reply: EditorReply::Opened(SecretText::new(format!("value={i}"))),
+            reply: EditorReply::Opened {
+                text: SecretText::new(format!("value={i}")),
+                encoding: EditorEncoding::Utf8,
+            },
         });
     }
     for (i, e) in app.ws.editors.iter().enumerate() {
@@ -1717,7 +1790,10 @@ fn sftp_editor_detects_and_switches_syntax_without_changing_the_draft() {
         .send(Event::Editor {
             pane,
             doc,
-            reply: EditorReply::Opened(SecretText::new(body.into())),
+            reply: EditorReply::Opened {
+                text: SecretText::new(body.into()),
+                encoding: EditorEncoding::Utf8,
+            },
         })
         .unwrap();
     // A brand-new `egui::Window` needs one sizing pass before its shapes exist.
@@ -2003,6 +2079,152 @@ fn folder_rename_sends_one_name_and_follows_the_selection() {
     assert_eq!(app.folder, "Ops/Servers", "selection follows the rename");
 }
 
+#[test]
+fn create_folder_waits_for_a_live_session_list() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.dialog = Some(Dialog::Folder(" Ops/New ".into()));
+    let warning = "Список подключений сейчас недоступен.";
+    for (time, ready, offline) in [(0.3, false, false), (0.6, true, true)] {
+        app.ws.ready = ready;
+        app.ws.offline = offline;
+        frame(&mut app, &ctx, time - 0.2, vec![]);
+        let shot = click_text(&mut app, &ctx, time, "Создать");
+        assert!(
+            !commands
+                .try_iter()
+                .any(|c| matches!(c, Command::AddFolder(_)))
+        );
+        assert!(has_text(&shot, warning));
+        assert!(matches!(&app.dialog, Some(Dialog::Folder(s)) if s == " Ops/New "));
+    }
+    app.ws.offline = false;
+    let shot = frame(&mut app, &ctx, 0.7, vec![]);
+    assert!(!has_text(&shot, warning));
+    assert!(
+        !commands
+            .try_iter()
+            .any(|c| matches!(c, Command::AddFolder(_)))
+    );
+    click_text(&mut app, &ctx, 1., "Создать");
+    assert!(app.dialog.is_none());
+    let sent: Vec<_> = commands
+        .try_iter()
+        .filter_map(|c| match c {
+            Command::AddFolder(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, ["Ops/New"]);
+}
+
+#[test]
+fn disconnected_folder_drafts_are_cancellable_but_not_submittable() {
+    for rename in [false, true] {
+        let (mut app, events, commands) = fixture();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, 0., vec![]);
+        app.dialog = Some(if rename {
+            Dialog::RenameFolder {
+                path: "Ops/Unix".into(),
+                name: "Draft".into(),
+            }
+        } else {
+            Dialog::Folder("Draft".into())
+        });
+        frame(&mut app, &ctx, 0.1, vec![]);
+        drop(events);
+        frame(&mut app, &ctx, 0.2, vec![]);
+        assert!(app.ws.offline);
+        let shot = click_text(
+            &mut app,
+            &ctx,
+            0.5,
+            if rename {
+                "Переименовать"
+            } else {
+                "Создать"
+            },
+        );
+        assert!(has_text(&shot, "Список подключений сейчас недоступен."));
+        assert!(
+            matches!(&app.dialog,Some(Dialog::Folder(name) | Dialog::RenameFolder {name,..}) if name == "Draft")
+        );
+        click_text(&mut app, &ctx, 0.8, "Отмена");
+        assert!(app.dialog.is_none());
+        app.dialog = Some(Dialog::DeleteFolder { path: "Ops".into() });
+        frame(&mut app, &ctx, 1., vec![]);
+        assert!(app.dialog.is_none());
+        assert!(!commands.try_iter().any(|c| matches!(
+            c,
+            Command::AddFolder(_) | Command::RenameFolder { .. } | Command::DeleteFolder { .. }
+        )));
+    }
+}
+
+#[test]
+fn folder_drafts_survive_a_busy_queue_until_explicit_retry() {
+    use portico_model::command_queue::{self, Delivery};
+    let (initial, _events, _commands) = fixture();
+    for rename in [true, false] {
+        let (tx, commands) = command_queue::channel(1);
+        let (_events, rx) = channel();
+        let mut app = PorticoApp::new(tx, rx);
+        app.ws.event(Event::Snapshot(initial.ws.snapshot.clone()));
+        let ctx = egui::Context::default();
+        app.folder = "Ops/Unix".into();
+        app.dialog = Some(if rename {
+            Dialog::RenameFolder {
+                path: app.folder.clone(),
+                name: "Servers".into(),
+            }
+        } else {
+            Dialog::Folder(" Ops/New ".into())
+        });
+        let button = if rename {
+            "Переименовать"
+        } else {
+            "Создать"
+        };
+        let fill = |app: &mut PorticoApp| assert!(app.ws.send(Command::AddFolder("busy".into())));
+        let drain = || {
+            assert!(
+                matches!(commands.recv(), Delivery::Command(Command::AddFolder(s)) if s == "busy")
+            )
+        };
+        fill(&mut app);
+        frame(&mut app, &ctx, 0.1, vec![]);
+        click_text(&mut app, &ctx, 0.3, button);
+        assert!(app.ws.notice.contains("Служба занята"));
+        assert_eq!(app.folder, "Ops/Unix");
+        match &app.dialog {
+            Some(Dialog::RenameFolder { path, name }) if rename => {
+                assert_eq!(path, "Ops/Unix");
+                assert_eq!(name, "Servers");
+            }
+            Some(Dialog::Folder(path)) if !rename => assert_eq!(path, " Ops/New "),
+            _ => panic!("lost folder draft"),
+        }
+        drain();
+        frame(&mut app, &ctx, 0.4, vec![]);
+        fill(&mut app);
+        drain();
+        click_text(&mut app, &ctx, 0.7, button);
+        assert!(app.dialog.is_none());
+        assert!(!app.ws.send(Command::AddFolder("probe".into())));
+        match commands.recv() {
+            Delivery::Command(Command::RenameFolder { path, name }) if rename => {
+                assert_eq!(path, "Ops/Unix");
+                assert_eq!(name, "Servers");
+                assert_eq!(app.folder, "Ops/Servers");
+            }
+            Delivery::Command(Command::AddFolder(path)) if !rename => assert_eq!(path, "Ops/New"),
+            _ => panic!("unexpected command"),
+        }
+    }
+}
+
 /// The delete confirmation states how much goes away and sends one subtree
 /// deletion only after the explicit press.
 #[test]
@@ -2161,6 +2383,38 @@ fn painted_colours(output: &FullOutput, text: &str) -> Option<Vec<Color32>> {
         walk(&shape.shape, text, &mut out);
     }
     out
+}
+
+#[test]
+fn journal_end_disables_stale_consent_but_allows_cancel() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.pick_profile("ssh-1", true);
+    let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+        panic!("expected SSH connect")
+    };
+    let state = |stage| Event::State {
+        pane,
+        stage,
+        message: String::new(),
+    };
+    events.send(state(Stage::Connected)).unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    app.dialog = Some(Dialog::Journal {
+        pane,
+        consent: true,
+    });
+    frame(&mut app, &ctx, 0.2, vec![]);
+    let live = frame(&mut app, &ctx, 0.3, vec![]);
+    assert!(has_text(&live, "Начать запись"));
+    events.send(state(Stage::Closed)).unwrap();
+    frame(&mut app, &ctx, 0.4, vec![]);
+    let ended = frame(&mut app, &ctx, 0.5, vec![]);
+    assert!(!has_text(&ended, "Начать запись") && !has_text(&ended, "Запись идёт."));
+    assert!(has_text(&ended, "Сеанс SSH недоступен. Запись невозможна."));
+    click_at(&mut app, &ctx, 0.6, label(&ended, "Отмена"));
+    assert!(app.dialog.is_none() && !app.ws.recording(pane));
 }
 
 #[test]
@@ -2517,6 +2771,873 @@ fn delete_asks_before_removing_the_focused_connection() {
     );
 }
 
+fn comparison_fixture() -> (
+    PorticoApp,
+    egui::Context,
+    Sender<Event>,
+    Receiver<Command>,
+    PaneId,
+) {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.pick_profile("ssh-1", true);
+    let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+        panic!("expected SSH connect")
+    };
+    app.ws.event(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    });
+    frame(&mut app, &ctx, 0.05, vec![]);
+    let request = commands
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            Command::ListDir { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("initial list");
+    app.ws.event(Event::Directory {
+        pane,
+        request,
+        path: "/test".into(),
+        entries: vec![],
+    });
+    app.files = true;
+    (app, ctx, events, commands, pane)
+}
+
+#[test]
+fn sync_busy_blocks_the_target_but_not_its_neighbour() {
+    let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+    let local = tempfile::tempdir().unwrap();
+    let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    assert!(
+        remote
+            .local
+            .open(&local.path().to_string_lossy(), Language::Ru)
+    );
+    remote.sync_pending = Some(42);
+    let size = Vec2::new(1200., 1400.);
+    let compare = |app: &mut PorticoApp, time| {
+        let shot = frame_at(app, &ctx, time - 0.02, vec![], size);
+        click_at_size(app, &ctx, time, label(&shot, "⇄ Сравнить"), size);
+        commands
+            .try_iter()
+            .filter(|c| !matches!(c, Command::Resize { .. }))
+            .collect::<Vec<_>>()
+    };
+    for (i, target) in [
+        Some("/test"),
+        Some("/test/"),
+        Some("//./test"),
+        Some("/dir/../test"),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.ws.tab_mut(pane).unwrap().sftp.sync_target = target.map(|p| (p.into(), 1));
+        assert!(compare(&mut app, 0.3 + i as f64 * 0.5).is_empty());
+        assert!(!app.ws.compare_dirs(pane, local.path().to_owned()));
+        assert!(commands.try_recv().is_err());
+    }
+    app.ws.tab_mut(pane).unwrap().sftp.sync_target = Some(("/test2".into(), 1));
+    assert!(
+        matches!(compare(&mut app, 3.0).as_slice(), [Command::CompareDirs { path, .. }] if path == "/test")
+    );
+    assert_eq!(app.ws.tab(pane).unwrap().sftp.sync_pending, Some(42));
+}
+
+// Short visible names, but enough escaped bytes and destination text to
+// exercise the limit on the complete record, independently of the row cap.
+fn forward_size_record(bytes: usize) -> String {
+    let mut text = String::from("portico-forward;1\n");
+    let fixed = "r00 local a%25b 1 1234 22 \n";
+    let padding = bytes - text.len() - 32 * fixed.len();
+    for i in 0..32 {
+        let host = "x".repeat(padding / 32 + usize::from(i < padding % 32));
+        text.push_str(&format!("r{i:02} local a%25b 1 1234 22 {host}\n"));
+    }
+    assert_eq!(text.len(), bytes);
+    assert_eq!(
+        portico_model::ForwardList::parse(&text).unwrap().render(),
+        text
+    );
+    text
+}
+
+#[test]
+fn forward_size_toggle_counts_the_canonical_lf_but_still_allows_removal() {
+    use crate::forms::ForwardsEdit;
+    for bytes in [8192, 8193] {
+        let (mut app, _events, commands) = fixture();
+        let text = forward_size_record(bytes);
+        app.ws.event(Event::Forwards(text.trim_end().into()));
+        app.ws.forwards_edit(ForwardsEdit::ToggleAuto("r00".into()));
+        assert_eq!(app.ws.forwards.text().unwrap(), text);
+        if bytes == 8192 {
+            assert!(app.ws.forwards_pending);
+            assert!(
+                matches!(commands.try_recv(),Ok(Command::SaveForwards(s)) if s == text.replacen(" 1 "," 0 ",1))
+            );
+        } else {
+            assert!(!app.ws.forwards_pending && commands.try_recv().is_err());
+            assert!(app.ws.notice.contains("8192"));
+            app.ws.forwards_edit(ForwardsEdit::Remove("r00".into()));
+            assert!(
+                matches!(commands.try_recv(),Ok(Command::SaveForwards(s)) if s.len()<8192 && !s.contains("r00 "))
+            );
+        }
+    }
+}
+
+#[test]
+fn forward_size_long_list_keeps_save_reachable_and_preserves_rejected_fields() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.pick_profile("ssh-1", true);
+    let pane = app.ws.active.unwrap();
+    let text = forward_size_record(8192);
+    app.ws.event(Event::Forwards(text.clone()));
+    app.dialog = Some(Dialog::Tools(Tool::Tunnel {
+        pane,
+        port: "2200".into(),
+        local: "4500".into(),
+    }));
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let shown = frame(&mut app, &ctx, 0.2, vec![]);
+    let save = label(&shown, "Сохранить правило");
+    assert!((0.0..720.0).contains(&save.y), "save at {save:?}");
+    while commands.try_recv().is_ok() {}
+    click_at(&mut app, &ctx, 0.3, save);
+    let refused = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(has_text(&refused, "8192 байт"));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Tools(Tool::Tunnel { port, local, .. })) if port == "2200" && local == "4500"
+    ));
+    assert_eq!(app.ws.forwards.text().unwrap(), text);
+    assert!(!app.ws.forwards_pending);
+    assert!(
+        !commands
+            .try_iter()
+            .any(|c| matches!(c, Command::SaveForwards(_)))
+    );
+}
+
+#[test]
+fn forward_size_scroll_to_last_rule_keeps_the_form_fixed_and_deletes_only_that_rule() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.pick_profile("ssh-1", true);
+    let pane = app.ws.active.unwrap();
+    let mut text = String::from("portico-forward;1\n");
+    for i in 0..64 {
+        text.push_str(&format!("r{i:02} socks proxy{i:02} 0 1080 0\n"));
+    }
+    app.ws.event(Event::Forwards(text.clone()));
+    app.dialog = Some(Dialog::Tools(Tool::Tunnel {
+        pane,
+        port: String::new(),
+        local: String::new(),
+    }));
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let top = frame(&mut app, &ctx, 0.2, vec![]);
+    let save = label(&top, "Сохранить правило");
+    let first = label(&top, "Автозапуск");
+    assert!(has_text(&top, "proxy00") && !has_text(&top, "proxy63"));
+    frame(
+        &mut app,
+        &ctx,
+        0.3,
+        vec![
+            egui::Event::PointerMoved(first),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: Vec2::new(0., -100.),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    for i in 4..10 {
+        frame(&mut app, &ctx, f64::from(i) / 10., vec![]);
+    }
+    let bottom = frame(&mut app, &ctx, 1., vec![]);
+    assert!(has_text(&bottom, "proxy63") && !has_text(&bottom, "proxy00"));
+    assert_eq!(label(&bottom, "Сохранить правило"), save);
+    // The sidebar behind the modal also has a Delete button.
+    let rows = inspect(&bottom).0;
+    let last = rows
+        .iter()
+        .find(|(s, _)| s.starts_with("proxy63 ·"))
+        .unwrap()
+        .1;
+    let delete = rows
+        .iter()
+        .find(|(s, pos)| s == "Удалить" && pos.x > last.x && (pos.y - last.y).abs() < 2.)
+        .unwrap()
+        .1;
+    while commands.try_recv().is_ok() {}
+    click_at(&mut app, &ctx, 1.1, delete);
+    let expected = text.strip_suffix("r63 socks proxy63 0 1080 0\n").unwrap();
+    assert!(matches!(commands.try_recv(), Ok(Command::SaveForwards(s)) if s == expected));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn forward_disk_conflict_clears_auto_start_and_renders_a_locked_list() {
+    use crate::forms::ForwardsEdit;
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.pick_profile("ssh-1", true);
+    let pane = app.ws.active.unwrap();
+    while commands.try_recv().is_ok() {}
+    app.ws.event(Event::Forwards(
+        "portico-forward;1\nrule-a socks proxy 1 1080 0\n".into(),
+    ));
+    app.ws.forwards_edit(ForwardsEdit::Remove("rule-a".into()));
+    assert!(matches!(commands.try_recv(), Ok(Command::SaveForwards(_))));
+    assert!(app.ws.forwards_pending);
+    app.ws.event(Event::ForwardsUnavailable);
+    assert!(!app.ws.forwards_pending && app.ws.forwards.loaded() && !app.ws.forwards.readable());
+    assert!(app.ws.forwards.autostart(pane).is_empty());
+    app.ws.forwards_edit(ForwardsEdit::Add(
+        portico_model::ForwardRule::new(
+            "rule-b",
+            portico_model::ForwardKind::Socks,
+            "proxy",
+            false,
+            1080,
+            0,
+            "",
+        )
+        .unwrap(),
+    ));
+    assert!(commands.try_recv().is_err());
+    app.dialog = Some(Dialog::Tools(Tool::Tunnel {
+        pane,
+        port: String::new(),
+        local: String::new(),
+    }));
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let shown = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&shown, "Изменения и автозапуск отключены"));
+    assert!(!has_text(&shown, "Сохранённых правил нет"));
+}
+
+#[test]
+fn forward_ack_busy_and_delay_keep_the_last_confirmed_autostart() {
+    use crate::forms::ForwardsEdit;
+    use portico_model::command_queue::{self, Delivery};
+    let (tx, commands) = command_queue::channel(1);
+    let (_events, rx) = std::sync::mpsc::channel();
+    let mut app = PorticoApp::new(tx, rx);
+    app.ws
+        .event(Event::Snapshot(fixture().0.ws.snapshot.clone()));
+    let saved = "portico-forward;1\nrule-a socks proxy 1 1080 0\n";
+    app.ws.event(Event::Forwards(saved.into()));
+    assert!(app.ws.send(Command::AddFolder("busy".into())));
+    app.ws.forwards_edit(ForwardsEdit::Remove("rule-a".into()));
+    assert_eq!(app.ws.forwards.autostart(7).len(), 1);
+    assert!(app.ws.notice.contains("Служба занята"));
+    assert!(matches!(
+        commands.recv(),
+        Delivery::Command(Command::AddFolder(_))
+    ));
+    for refused in [true, false] {
+        app.ws
+            .forwards_edit(ForwardsEdit::ToggleAuto("rule-a".into()));
+        assert!(!app.ws.send(Command::AddFolder("probe".into())));
+        let Delivery::Command(Command::SaveForwards(text)) = commands.recv() else {
+            panic!("missing save")
+        };
+        assert!(text.contains("rule-a socks proxy 0 1080 0"));
+        assert_eq!(app.ws.forwards.autostart(7).len(), 1);
+        app.ws.forwards_edit(ForwardsEdit::Remove("rule-a".into()));
+        assert!(app.ws.send(Command::AddFolder("probe".into())));
+        assert!(matches!(
+            commands.recv(),
+            Delivery::Command(Command::AddFolder(_))
+        ));
+        app.ws
+            .event(Event::Forwards(if refused { saved.into() } else { text }));
+        assert_eq!(app.ws.forwards.autostart(7).len(), usize::from(refused));
+    }
+}
+
+#[test]
+fn remote_navigation_blocks_comparison_until_a_fresh_listing() {
+    let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+    let local = tempfile::tempdir().unwrap();
+    assert!(
+        app.ws
+            .tab_mut(pane)
+            .unwrap()
+            .sftp
+            .local
+            .open(&local.path().to_string_lossy(), Language::Ru)
+    );
+    let size = Vec2::new(1200., 1400.);
+    let compare = |app: &mut PorticoApp, time| {
+        let shot = frame_at(app, &ctx, time - 0.02, vec![], size);
+        click_at_size(app, &ctx, time, label(&shot, "⇄ Сравнить"), size);
+        commands
+            .try_iter()
+            .find(|c| !matches!(c, Command::Resize { .. }))
+    };
+    let navigate = |app: &mut PorticoApp| {
+        app.ws.list(pane, "/new".into());
+        let Some(Command::ListDir { request, .. }) = commands
+            .try_iter()
+            .find(|c| !matches!(c, Command::Resize { .. }))
+        else {
+            panic!("expected a list request")
+        };
+        request
+    };
+    let blocked = |app: &mut PorticoApp, time| {
+        assert!(
+            compare(app, time).is_none(),
+            "button compared the previous directory"
+        );
+        assert!(!app.ws.compare_dirs(pane, local.path().to_owned()));
+        assert!(commands.try_recv().is_err());
+    };
+    let first = navigate(&mut app);
+    blocked(&mut app, 0.3);
+    app.ws.event(Event::DirectoryError {
+        pane,
+        request: first,
+        message: String::new(),
+    });
+    blocked(&mut app, 0.6);
+    let expired = navigate(&mut app);
+    app.ws.tab_mut(pane).unwrap().sftp.deadline = Some(std::time::Instant::now());
+    app.ws.poll();
+    assert!(!app.ws.tab(pane).unwrap().sftp.list_error.is_empty());
+    blocked(&mut app, 0.9);
+    let retry = navigate(&mut app);
+    let listing = |request| Event::Directory {
+        pane,
+        request,
+        path: "/new".into(),
+        entries: vec![],
+    };
+    app.ws.event(listing(expired));
+    assert_eq!(app.ws.tab(pane).unwrap().sftp.pending, Some(retry));
+    blocked(&mut app, 1.2);
+    app.ws.event(listing(retry));
+    assert!(
+        matches!(compare(&mut app,1.5), Some(Command::CompareDirs {path, local:dir, ..}) if path == "/new" && dir == local.path())
+    );
+}
+
+fn select_address() -> egui::Event {
+    egui::Event::Key {
+        key: Key::A,
+        physical_key: Some(Key::A),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+    }
+}
+
+#[test]
+fn editing_remote_address_blocks_drops_and_retires_late_listings() {
+    for pending in [false, true] {
+        let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("payload.txt");
+        std::fs::write(&file, b"sample").unwrap();
+        let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+        assert!(
+            remote
+                .local
+                .open(&dir.path().to_string_lossy(), Language::Ru)
+        );
+        remote.selection = Some((remote.path.clone(), None));
+        remote.compare = Some(crate::state::CompareView {
+            request: 42,
+            path: remote.path.clone(),
+            ..Default::default()
+        });
+        remote.sync_pending = Some(99);
+        // The fixture stops consuming commands at the automatic ListDir.
+        assert!(
+            commands
+                .try_iter()
+                .all(|c| matches!(c, Command::Resize { .. }))
+        );
+        let late = if pending {
+            app.ws.list(pane, "/late".into());
+            let Command::ListDir { request, .. } = commands.try_recv().unwrap() else {
+                panic!()
+            };
+            Some(request)
+        } else {
+            None
+        };
+        let size = Vec2::new(1200., 1400.);
+        let shot = frame_at(&mut app, &ctx, 0.2, vec![], size);
+        let field = label(&shot, "↑").lerp(label(&shot, "↻"), 0.5);
+        click_at_size(&mut app, &ctx, 0.3, field, size);
+        let _ = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(0.4),
+                events: vec![select_address(), egui::Event::Text("/new".into())],
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(file),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            |ui| app.show(ui),
+        );
+        let remote = &app.ws.tab(pane).unwrap().sftp;
+        assert_eq!(remote.address, "/new");
+        assert!(
+            commands
+                .try_iter()
+                .all(|c| matches!(c, Command::Resize { .. }))
+        );
+        assert!(!remote.listing_ready() && remote.pending.is_none() && remote.deadline.is_none());
+        assert!(remote.selection.is_none() && remote.compare.is_none());
+        assert_eq!(remote.sync_pending, Some(99));
+        assert_eq!(remote.local.folder.as_deref(), Some(dir.path()));
+        let listing = |request, path: &str| Event::Directory {
+            pane,
+            request,
+            path: path.into(),
+            entries: vec![],
+        };
+        if let Some(old) = late {
+            app.ws.event(listing(old, "/late"));
+            assert_eq!(app.ws.tab(pane).unwrap().sftp.address, "/new");
+        }
+        frame_at(&mut app, &ctx, 0.5, plain_key(Key::Enter), size);
+        let Command::ListDir { request, path, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(path, "/new");
+        assert!(commands.try_recv().is_err());
+        app.ws.event(listing(request, &path));
+        let remote = &app.ws.tab(pane).unwrap().sftp;
+        assert!(remote.listing_ready() && remote.path == path);
+    }
+}
+
+#[test]
+fn empty_remote_draft_survives_switching_panes() {
+    let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+    let size = Vec2::new(1200., 1400.);
+    let shot = frame_at(&mut app, &ctx, 0.2, vec![], size);
+    let field = label(&shot, "↑").lerp(label(&shot, "↻"), 0.5);
+    click_at_size(&mut app, &ctx, 0.3, field, size);
+    let mut keys = vec![select_address()];
+    keys.extend(plain_key(Key::Backspace));
+    frame_at(&mut app, &ctx, 0.4, keys, size);
+    assert!(app.ws.tab(pane).unwrap().sftp.address.is_empty());
+    app.ws.set_active(None);
+    app.sync_files();
+    app.ws.focus(pane);
+    app.sync_files();
+    assert!(
+        !commands
+            .try_iter()
+            .any(|c| matches!(c, Command::ListDir { .. }))
+    );
+    assert!(app.ws.tab(pane).unwrap().sftp.address.is_empty());
+    let mut keys = vec![egui::Event::Text("/fresh".into())];
+    keys.extend(plain_key(Key::Enter));
+    frame_at(&mut app, &ctx, 0.5, keys, size);
+    assert!(matches!(commands.try_recv(), Ok(Command::ListDir {path, ..}) if path == "/fresh"));
+}
+
+#[test]
+fn editing_local_address_retires_targets_before_enter() {
+    let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+    let root = tempfile::tempdir().unwrap();
+    let child = root.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(root.path().join("old.txt"), b"old").unwrap();
+    std::fs::write(child.join("new.txt"), b"new").unwrap();
+    let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    assert!(
+        remote
+            .local
+            .open(&root.path().to_string_lossy(), Language::Ru)
+    );
+    assert!(remote.local.select("old.txt"));
+    remote.local.truncated = true;
+    remote.local.skipped = 1;
+    remote.compare = Some(crate::state::CompareView {
+        request: 42,
+        path: remote.path.clone(),
+        local: remote.local.address.clone(),
+        ..Default::default()
+    });
+    let size = Vec2::new(1200., 1400.);
+    let shot = frame_at(&mut app, &ctx, 0.2, vec![], size);
+    let bottom = |label: &str| {
+        inspect(&shot)
+            .0
+            .into_iter()
+            .filter(|(s, _)| s == label)
+            .map(|(_, pos)| pos)
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap()
+    };
+    let field = bottom("↑").lerp(bottom("↻"), 0.5);
+    click_at_size(&mut app, &ctx, 0.3, field, size);
+    let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    assert!(remote.local.selected_file().is_some() && remote.sync_offer(42).is_some());
+    remote.sync_pending = Some(99);
+    let address = child.to_string_lossy().into_owned();
+    let edited = frame_at(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![select_address(), egui::Event::Text(address.clone())],
+        size,
+    );
+    let remote = &app.ws.tab(pane).unwrap().sftp;
+    let local = &remote.local;
+    assert_eq!(local.address, address);
+    assert!(local.folder.is_none() && local.entries.is_empty() && local.selected.is_none());
+    assert!(local.error.is_empty() && !local.truncated && local.skipped == 0);
+    assert!(local.selected_file().is_none() && local.save_target("other.txt").is_none());
+    assert!(remote.compare.is_none());
+    assert_eq!(remote.sync_pending, Some(99));
+    assert!(has_text(&edited, "Синхронизация…"));
+    frame_at(&mut app, &ctx, 0.5, plain_key(Key::Enter), size);
+    let local = &app.ws.tab(pane).unwrap().sftp.local;
+    assert_eq!(local.folder.as_ref(), Some(&child));
+    assert_eq!(local.entries.len(), 1);
+    assert_eq!(local.entries[0].name, "new.txt");
+    assert!(
+        commands
+            .try_iter()
+            .all(|c| matches!(c, Command::Resize { .. }))
+    );
+}
+
+#[test]
+fn local_navigation_invalidates_offers_and_ignores_late_comparisons() {
+    use portico_model::compare::{Line, Verdict};
+    let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().to_path_buf();
+    let child = root.join("child");
+    std::fs::create_dir(&child).unwrap();
+    let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    assert!(remote.local.open(&root.to_string_lossy(), Language::Ru));
+    let size = Vec2::new(1200., 1400.);
+    let press = |app: &mut PorticoApp, time: f64, name: &str| {
+        let shot = frame_at(app, &ctx, time - 0.02, vec![], size);
+        // Both toolbars use the same arrows. Choose the local one below.
+        let pos = inspect(&shot)
+            .0
+            .into_iter()
+            .filter(|(s, _)| s == name)
+            .map(|(_, pos)| pos)
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("local control");
+        click_at_size(app, &ctx, time, pos, size);
+    };
+    let compare = |app: &mut PorticoApp| {
+        let local = app.ws.tab(pane).unwrap().sftp.local.folder.clone().unwrap();
+        assert!(app.ws.compare_dirs(pane, local));
+        let command = commands
+            .try_iter()
+            .find(|c| !matches!(c, Command::Resize { .. }));
+        let Some(Command::CompareDirs {
+            request,
+            local,
+            path,
+            ..
+        }) = command
+        else {
+            panic!("expected comparison");
+        };
+        let reply = Event::Compared {
+            pane,
+            request,
+            path,
+            local: local.to_string_lossy().into_owned(),
+            lines: vec![Line {
+                name: "sample".into(),
+                verdict: Verdict::OnlyLocal,
+                local_size: Some(1),
+                remote_size: None,
+            }],
+            skipped: 0,
+        };
+        (request, reply)
+    };
+    let (old, result) = compare(&mut app);
+    app.ws.event(result);
+    press(&mut app, 0.3, "child");
+    let remote = &app.ws.tab(pane).unwrap().sftp;
+    assert_eq!(remote.local.selected.as_deref(), Some("child"));
+    assert!(remote.compare.is_some());
+    press(&mut app, 0.4, "child");
+    assert_eq!(
+        app.ws.tab(pane).unwrap().sftp.local.folder.as_ref(),
+        Some(&child)
+    );
+    assert!(!app.ws.sync_local(pane, old, vec!["sample".into()]));
+    for (time, action, invalid) in [(1., "↑", false), (2., "↻", false), (3., "↻", true)] {
+        let (request, late) = compare(&mut app);
+        if invalid {
+            let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+            remote.local.address = "relative".into();
+            remote.sync_pending = Some(99);
+        }
+        press(&mut app, time, action);
+        app.ws.event(late);
+        let remote = &app.ws.tab(pane).unwrap().sftp;
+        assert!(remote.compare_pending.is_none() && remote.compare.is_none());
+        assert_eq!(remote.local.folder.as_ref(), (!invalid).then_some(&root));
+        assert!(!app.ws.sync_local(pane, request, vec!["sample".into()]));
+    }
+    assert_eq!(app.ws.tab(pane).unwrap().sftp.sync_pending, Some(99));
+    let shot = frame_at(&mut app, &ctx, 3.1, vec![], size);
+    assert!(has_text(&shot, "Синхронизация…"));
+    assert!(!has_text(&shot, "Отправить локальные"));
+    let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    remote.sync_pending = None;
+    assert!(remote.local.open(&root.to_string_lossy(), Language::Ru));
+    let (fresh, result) = compare(&mut app);
+    app.ws.event(result);
+    press(&mut app, 4., "⇧ Отправить локальные…");
+    let Some(Dialog::Sync {
+        comparison,
+        local,
+        rows,
+        ..
+    }) = &app.dialog
+    else {
+        panic!("expected a fresh offer")
+    };
+    assert_eq!(*comparison, fresh);
+    assert_eq!(local, &root);
+    assert_eq!(rows, &[(String::from("sample"), true)]);
+    assert!(
+        !commands
+            .try_iter()
+            .any(|c| matches!(c, Command::SyncLocal { .. }))
+    );
+}
+
+#[test]
+fn sync_banner_follows_the_confirmed_target_not_the_current_listing() {
+    use portico_model::compare::{Line, Verdict};
+    let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+    let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    let target = format!("/root/{}/\n\u{202e}отчёт", "я".repeat(300));
+    remote.path = target.clone();
+    remote.compare = Some(crate::state::CompareView {
+        request: 42,
+        path: target.clone(),
+        local: "drafts".into(),
+        lines: ["first", "second"]
+            .map(|name| Line {
+                name: name.into(),
+                verdict: Verdict::OnlyLocal,
+                local_size: Some(1),
+                remote_size: None,
+            })
+            .into(),
+        ..Default::default()
+    });
+    assert!(app.ws.sync_local(
+        pane,
+        42,
+        vec!["first".into(), "first".into(), "second".into()]
+    ));
+    app.ws.list(pane, "/other".into());
+    let mut sent = commands
+        .try_iter()
+        .filter(|cmd| !matches!(cmd, Command::Resize { .. }));
+    assert!(
+        matches!(sent.next(), Some(Command::SyncLocal {path,names,..}) if path == target && names.len()==2)
+    );
+    let Some(Command::ListDir { request, .. }) = sent.next() else {
+        panic!("missing navigation")
+    };
+    app.ws.event(Event::Directory {
+        pane,
+        request,
+        path: "/other".into(),
+        entries: vec![],
+    });
+    let size = Vec2::new(1200., 1400.);
+    for (time, lang, prefix) in [(0.4, Language::Ru, "Синхр."), (2.0, Language::En, "Sync")] {
+        app.ws.snapshot.settings.language = lang;
+        let shot = frame_at(&mut app, &ctx, time, vec![], size);
+        let banner = format!("{prefix} 2 → …яяяя/��отчёт");
+        assert!(has_text(&shot, &banner));
+        let pos = label(&shot, &banner);
+        frame_at(
+            &mut app,
+            &ctx,
+            time + 0.1,
+            vec![egui::Event::PointerMoved(pos)],
+            size,
+        );
+        frame_at(&mut app, &ctx, time + 0.9, vec![], size);
+        let tip = frame_at(&mut app, &ctx, time + 1.1, vec![], size);
+        assert!(has_text(&tip, &format!("…{}/��отчёт", "я".repeat(248))));
+    }
+    let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    assert_eq!(remote.path, "/other");
+    assert_eq!(remote.sync_target.take(), Some((target, 2)));
+    assert!(has_text(
+        &frame_at(&mut app, &ctx, 3.4, vec![], size),
+        "Synchronising…"
+    ));
+    assert!(!sent.any(|cmd| matches!(cmd, Command::SyncLocal { .. })));
+}
+
+#[test]
+fn sync_dialog_rechecks_the_exact_offer_before_sending() {
+    use portico_model::compare::{Line, Verdict};
+    let (mut app, ctx, _events, commands, pane) = comparison_fixture();
+    let view = crate::state::CompareView {
+        request: 42,
+        path: "/test".into(),
+        local: "drafts".into(),
+        lines: ["first", "second"]
+            .map(|name| Line {
+                name: name.into(),
+                verdict: Verdict::OnlyLocal,
+                local_size: Some(1),
+                remote_size: None,
+            })
+            .into(),
+        ..Default::default()
+    };
+    app.dialog = Some(Dialog::Sync {
+        pane,
+        comparison: view.request,
+        path: view.path.clone(),
+        local: view.local.clone().into(),
+        rows: vec![("first".into(), true), ("second".into(), true)],
+    });
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let mut time = 0.4;
+    for case in [
+        "list", "error", "compare", "sync", "missing", "id", "path", "pane", "local",
+    ] {
+        let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+        remote.pending = (case == "list").then_some(43);
+        remote.list_error = if case == "error" {
+            "retry".into()
+        } else {
+            String::new()
+        };
+        remote.compare_pending = (case == "compare").then_some(44);
+        remote.sync_pending = (case == "sync").then_some(45);
+        remote.path = if case == "pane" {
+            "/elsewhere".into()
+        } else {
+            view.path.clone()
+        };
+        let mut current = view.clone();
+        match case {
+            "id" => current.request += 1,
+            "path" => current.path = "/other".into(),
+            "local" => current.local = "other".into(),
+            _ => {}
+        }
+        remote.compare = (case != "missing").then_some(current);
+        app.ws.notice.clear();
+        let shot = click_text(&mut app, &ctx, time, "Отправить 2");
+        assert!(has_text(&shot, "Сравнение устарело"), "{case}");
+        assert!(app.ws.notice.is_empty(), "controller was called: {case}");
+        assert!(matches!(app.dialog, Some(Dialog::Sync { .. })));
+        assert!(
+            !commands
+                .try_iter()
+                .any(|c| matches!(c, Command::SyncLocal { .. }))
+        );
+        time += 0.3;
+    }
+    app.ws.snapshot.settings.language = Language::En;
+    let shot = click_text(&mut app, &ctx, time, "first");
+    assert!(has_text(&shot, "Comparison is stale"));
+    app.ws.tab_mut(pane).unwrap().sftp.compare = Some(view);
+    click_text(&mut app, &ctx, time + 0.4, "Send 1");
+    assert!(app.dialog.is_none());
+    let mut sent = commands
+        .try_iter()
+        .filter(|c| matches!(c, Command::SyncLocal { .. }));
+    assert!(
+        matches!(sent.next(), Some(Command::SyncLocal { pane: id, path, local, names, .. })
+        if id == pane && path == "/test" && local == std::path::Path::new("drafts") && names == ["second"])
+    );
+    assert!(sent.next().is_none());
+}
+
+#[test]
+fn sftp_incomplete_comparison_never_claims_no_conflicts() {
+    use portico_model::compare::{Line, Verdict};
+    let (mut app, ctx, _events, _commands, pane) = comparison_fixture();
+    for (n, (verdict, skipped, incomplete)) in [
+        (Verdict::Same, 0, false),
+        (Verdict::Unverifiable, 0, true),
+        (Verdict::Same, 1, true),
+        (Verdict::SizeDiffers, 1, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let remote = &mut app.ws.tab_mut(pane).unwrap().sftp;
+        remote.path = "/test".into();
+        remote.compare = Some(crate::state::CompareView {
+            path: remote.path.clone(),
+            skipped,
+            lines: vec![Line {
+                name: "file".into(),
+                verdict,
+                local_size: Some(1),
+                remote_size: Some(1),
+            }],
+            only_conflicts: true,
+            ..Default::default()
+        });
+        let shot = frame_at(
+            &mut app,
+            &ctx,
+            n as f64 + 0.1,
+            vec![],
+            Vec2::new(1200., 1400.),
+        );
+        assert!(has_text(&shot, "Только конфликты"));
+        assert_eq!(has_text(&shot, "Конфликтов нет"), !incomplete, "{n}");
+        assert_eq!(has_text(&shot, "Сравнение неполное"), incomplete, "{n}");
+        assert!(!has_text(&shot, "Отправить локальные"));
+        app.ws.snapshot.settings.language = Language::En;
+        let en = frame_at(
+            &mut app,
+            &ctx,
+            n as f64 + 0.2,
+            vec![],
+            Vec2::new(1200., 1400.),
+        );
+        assert_eq!(has_text(&en, "Incomplete comparison"), incomplete);
+        assert_eq!(has_text(&en, "No conflicts."), !incomplete);
+        app.ws.snapshot.settings.language = Language::Ru;
+    }
+}
+
 #[test]
 fn sftp_arrows_select_rows_and_enter_opens_them() {
     let (mut app, _events, commands) = fixture();
@@ -2545,11 +3666,13 @@ fn sftp_arrows_select_rows_and_enter_opens_them() {
                 name: "logs".into(),
                 is_dir: true,
                 size: None,
+                mode: None,
             },
             Entry {
                 name: "notes.txt".into(),
                 is_dir: false,
                 size: Some(5),
+                mode: None,
             },
         ],
     });
@@ -2600,6 +3723,7 @@ fn sftp_arrows_select_rows_and_enter_opens_them() {
             name: "today.log".into(),
             is_dir: false,
             size: Some(2),
+            mode: None,
         }],
     });
     let expanded = frame(&mut app, &ctx, 0.65, vec![]);
@@ -2853,4 +3977,328 @@ fn forward_edits_wait_for_the_stored_list_and_never_rewrite_a_foreign_file() {
         "the refusal is explained: {}",
         app.ws.notice
     );
+}
+
+#[test]
+fn pulling_a_remote_file_to_the_local_pane_proposes_a_download_and_asks_first() {
+    pull_to_local("notes.txt", true, |_, _| {});
+}
+
+#[test]
+fn pulling_a_remote_file_rechecks_the_destination_on_release() {
+    // Valid on the remote side, but not a safe local leaf.
+    pull_to_local("notes:txt", false, |_, _| {});
+    pull_to_local("notes.txt", false, |sftp, _| {
+        std::fs::create_dir(sftp.local.folder.as_ref().unwrap().join("notes.txt")).unwrap();
+    });
+}
+
+#[test]
+fn pulling_a_remote_file_requires_the_local_folder_at_release() {
+    for replace in [false, true] {
+        pull_to_local("notes.txt", false, |sftp, _| {
+            let folder = sftp.local.folder.as_ref().unwrap();
+            std::fs::remove_dir(folder).unwrap();
+            if replace {
+                std::fs::write(folder, b"not a folder").unwrap();
+            }
+        });
+    }
+}
+
+#[test]
+fn pulling_a_remote_file_rejects_a_stale_listing() {
+    pull_to_local("notes.txt", false, |sftp, _| sftp.pending = Some(88));
+    pull_to_local("notes.txt", false, |sftp, _| sftp.path = "/other".into());
+    pull_to_local("notes.txt", false, |sftp, _| sftp.entries.clear());
+    pull_to_local("notes.txt", false, |sftp, _| {
+        sftp.local.folder = Some(sftp.local.folder.as_ref().unwrap().join("other"));
+    });
+}
+
+#[test]
+fn pulling_a_remote_file_rejects_another_panes_identical_row() {
+    pull_to_local("notes.txt", false, |_, ctx| {
+        let mut drag = egui::DragAndDrop::take_payload::<sidebar::DragNode>(ctx).unwrap();
+        let sidebar::DragNode::RemoteFile { pane, .. } = std::sync::Arc::make_mut(&mut drag) else {
+            panic!("expected a remote file");
+        };
+        *pane += 1;
+        egui::DragAndDrop::set_payload(ctx, (*drag).clone());
+    });
+}
+
+fn pull_to_local(
+    leaf: &str,
+    accept: bool,
+    before_release: impl FnOnce(&mut crate::state::Sftp, &egui::Context),
+) {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.ws.poll();
+    app.pick_profile("ssh-1", true);
+    let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+        panic!("expected SSH connect")
+    };
+    app.ws.event(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    });
+    app.ws.list(pane, "/srv".into());
+    let Command::ListDir { request, .. } = commands.try_recv().unwrap() else {
+        panic!("expected a listing request")
+    };
+    app.ws.event(Event::Directory {
+        pane,
+        request,
+        path: "/srv".into(),
+        entries: vec![
+            Entry {
+                name: "logs".into(),
+                is_dir: true,
+                size: None,
+                mode: None,
+            },
+            Entry {
+                name: leaf.into(),
+                is_dir: false,
+                size: Some(5),
+                mode: None,
+            },
+        ],
+    });
+    let folder = std::env::temp_dir().join(format!(
+        "portico-drag-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    let sftp = &mut app.ws.tab_mut(pane).unwrap().sftp;
+    sftp.local.folder = Some(folder.clone());
+    sftp.selection = Some(("/srv/logs".into(), None));
+    app.files = true;
+    let mut time = 0.1;
+    let mut step = |app: &mut PorticoApp, events| {
+        time += 0.05;
+        frame(app, &ctx, time, events)
+    };
+    let press = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let pic = step(&mut app, vec![]);
+    // Baseline: whatever the pane asked for up to here (listing, local folder)
+    // is not part of the gesture under test.
+    while commands.try_recv().is_ok() {}
+    let zone = label(&pic, "Локальная папка");
+    let drop_at = Pos2::new(zone.x + 30., zone.y + 20.);
+    let file = label(&pic, &format!("{leaf}  ·  5 B"));
+    step(&mut app, vec![egui::Event::PointerMoved(file)]);
+    step(&mut app, vec![press(file, true)]);
+    step(
+        &mut app,
+        vec![egui::Event::PointerMoved(Pos2::new(
+            file.x + 8.,
+            file.y + 8.,
+        ))],
+    );
+    step(&mut app, vec![egui::Event::PointerMoved(drop_at)]);
+    step(&mut app, vec![]);
+    assert!(
+        app.dialog.is_none(),
+        "a drag in flight must not open the transfer dialog"
+    );
+    assert!(
+        matches!(egui::DragAndDrop::payload::<sidebar::DragNode>(&ctx).as_deref(),
+        Some(sidebar::DragNode::RemoteFile { pane: source, name, .. }) if *source == pane && name == leaf)
+    );
+    before_release(&mut app.ws.tab_mut(pane).unwrap().sftp, &ctx);
+    step(&mut app, vec![press(drop_at, false)]);
+    assert!(commands.try_recv().is_err(), "release must not transfer");
+    if !accept {
+        assert!(app.dialog.is_none(), "unexpected proposal for {leaf}");
+        if folder.is_file() {
+            assert_eq!(std::fs::read(&folder).unwrap(), b"not a folder");
+            std::fs::remove_file(folder).unwrap();
+        } else if folder.try_exists().unwrap() {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+        return;
+    }
+    let target = folder.join(leaf);
+    match &app.dialog {
+        Some(Dialog::Transfer {
+            pane: at,
+            dir,
+            name,
+            local,
+        }) => {
+            assert_eq!(*at, pane);
+            assert_eq!(dir, "/srv");
+            assert_eq!(name.as_deref(), Some(leaf));
+            assert_eq!(local.path().as_ref(), Some(&target));
+        }
+        _ => panic!("expected the transfer dialog"),
+    }
+    step(&mut app, vec![]);
+    let modal = step(&mut app, vec![]);
+    assert!(commands.try_recv().is_err());
+    step(&mut app, click(label(&modal, "Передать")));
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::Download { pane: at, dir, name, local })
+        if at == pane && dir == "/srv" && name == leaf && local == target)
+    );
+    assert!(commands.try_recv().is_err());
+    assert!(!target.exists());
+    std::fs::remove_dir(folder).unwrap();
+
+    // A folder row has no recursive download, so it stays undraggable.
+    app.dialog = None;
+    while commands.try_recv().is_ok() {}
+    let fresh = step(&mut app, vec![]);
+    let dir_row = label(&fresh, "▱ logs");
+    step(&mut app, vec![egui::Event::PointerMoved(dir_row)]);
+    step(&mut app, vec![press(dir_row, true)]);
+    step(
+        &mut app,
+        vec![egui::Event::PointerMoved(Pos2::new(
+            dir_row.x + 8.,
+            dir_row.y + 8.,
+        ))],
+    );
+    step(&mut app, vec![egui::Event::PointerMoved(drop_at)]);
+    step(&mut app, vec![press(drop_at, false)]);
+    assert!(
+        app.dialog.is_none(),
+        "a folder row must not start a download"
+    );
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn a_taken_download_destination_is_refused_before_any_command_and_a_fresh_name_is_not() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.ws.poll();
+    app.pick_profile("ssh-1", true);
+    let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+        panic!("expected SSH connect")
+    };
+    app.ws.event(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    });
+    app.ws.list(pane, "/srv".into());
+    let Command::ListDir { request, .. } = commands.try_recv().unwrap() else {
+        panic!("expected a listing request")
+    };
+    app.ws.event(Event::Directory {
+        pane,
+        request,
+        path: "/srv".into(),
+        entries: vec![Entry {
+            name: "notes.txt".into(),
+            is_dir: false,
+            size: Some(5),
+            mode: None,
+        }],
+    });
+    app.files = true;
+    let dir = std::env::temp_dir().join(format!(
+        "portico-download-dialog-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch folder");
+    let taken = dir.join("Notes.txt");
+    std::fs::write(&taken, b"an older document").expect("existing document");
+
+    // A name that is already taken: the dialog explains the refusal and the
+    // confirm button stays dead, so no command and no byte leaves the window.
+    app.dialog = Some(Dialog::Transfer {
+        pane,
+        dir: "/srv".into(),
+        name: Some("notes.txt".into()),
+        local: crate::picker::Selection::chosen(taken.clone()),
+    });
+    frame(&mut app, &ctx, 0.2, vec![]);
+    let pic = frame(&mut app, &ctx, 0.25, vec![]);
+    let rendered: Vec<String> = inspect(&pic).0.into_iter().map(|(s, _)| s).collect();
+    assert!(
+        has_text(&pic, "уже есть") || has_text(&pic, "already taken"),
+        "a taken destination is explained: dialog={} offline={} {:?}",
+        app.dialog.is_some(),
+        app.ws.offline,
+        rendered
+    );
+    let confirm = label(&pic, "Передать");
+    while commands.try_recv().is_ok() {}
+    frame(&mut app, &ctx, 0.3, click(confirm));
+    while let Ok(command) = commands.try_recv() {
+        assert!(
+            !matches!(command, Command::Download { .. }),
+            "a taken destination sent {command:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&taken).expect("document intact"),
+        b"an older document",
+        "the existing document is never replaced"
+    );
+
+    // A typed directory suffix must not become a fresh filename after
+    // normalisation, even when the path does not exist yet.
+    let fresh = dir.join("fresh.txt");
+    let invalid = format!("{}/.", fresh.display());
+    app.dialog = Some(Dialog::Transfer {
+        pane,
+        dir: "/srv".into(),
+        name: Some("notes.txt".into()),
+        local: crate::picker::Selection::suggest(std::path::Path::new(&invalid)),
+    });
+    frame(&mut app, &ctx, 0.32, vec![]);
+    let pic = frame(&mut app, &ctx, 0.34, vec![]);
+    frame(&mut app, &ctx, 0.36, click(label(&pic, "Передать")));
+    assert!(
+        commands
+            .try_iter()
+            .all(|c| !matches!(c, Command::Download { .. }))
+    );
+    assert!(matches!(app.dialog, Some(Dialog::Transfer { .. })));
+
+    // The same dialog with a fresh name still offers the transfer, and only the
+    // click sends it; the dialog itself creates nothing.
+    app.dialog = Some(Dialog::Transfer {
+        pane,
+        dir: "/srv".into(),
+        name: Some("notes.txt".into()),
+        local: crate::picker::Selection::suggest(&fresh),
+    });
+    let pic = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(
+        !has_text(&pic, "уже есть") && !has_text(&pic, "already taken"),
+        "a fresh name is not refused"
+    );
+    let confirm = label(&pic, "Передать");
+    while commands.try_recv().is_ok() {}
+    frame(&mut app, &ctx, 0.5, click(confirm));
+    let mut sent = None;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::Download { local, .. } = command {
+            sent = Some(local);
+        }
+    }
+    assert_eq!(
+        sent,
+        Some(fresh.clone()),
+        "a fresh destination is sent only after the click"
+    );
+    assert!(!fresh.exists(), "the dialog itself writes no file");
+    let _ = std::fs::remove_dir_all(&dir);
 }

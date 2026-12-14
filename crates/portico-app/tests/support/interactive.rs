@@ -261,6 +261,216 @@ fn interactive_wrong_secret_is_rejected_without_retry_or_fallback() {
 }
 
 #[test]
+fn a_lost_link_reconnects_through_the_whole_login_and_never_reuses_a_stale_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The peer drops the shell of the first accepted connection without an
+    // exit status: a lost link, not a finished shell.
+    let mut server = peer::Peer::new_flags(None, &["--drop-session", "1"]);
+    let app = App::new(tmp.path());
+    app.snapshot();
+    let target = save(&app, Protocol::Ssh, server.port);
+    open(&app, 1, &target);
+    trust(&app, 1, &server, true);
+    let first = prompt(&app, 1, "First factor:");
+    app.send(command(1, first, &["dummy-first"]));
+    let second = prompt(&app, 1, "Second factor:");
+    app.send(command(1, second, &["dummy-second"]));
+    no_question_connected(&app, 1);
+    term_contains(&app, 1, b"fixture-pty-ready");
+    let pins = std::fs::read(tmp.path().join("ssh-pins-v1.json")).expect("pin written once");
+    let first_conn = server.status()["auth"][0]["connection"].as_u64().unwrap();
+
+    // The link is lost: the pane says so, then asks for the credentials again
+    // instead of reusing anything from the dropped session.
+    let notice = app.until(|e| {
+        matches!(
+            e,
+            Event::State {
+                pane: 1,
+                stage: Stage::Connecting,
+                message,
+            } if message.contains("Переподключение") || message.contains("Reconnecting")
+        )
+    });
+    let Event::State { message, .. } = notice else {
+        unreachable!()
+    };
+    assert!(message.contains("1/3"), "{message}");
+    let again = prompt(&app, 1, "First factor:");
+    assert_ne!(again, first, "the new login needs a new interactive round");
+    app.send(command(1, again, &["dummy-first"]));
+    let again_second = prompt(&app, 1, "Second factor:");
+    app.send(command(1, again_second, &["dummy-second"]));
+    no_question_connected(&app, 1);
+    term_contains(&app, 1, b"fixture-pty-ready");
+
+    let report = server.status();
+    assert_eq!(count(&report, first_conn, "drop"), 1);
+    assert_eq!(count(&report, first_conn, "shell"), 1);
+    let auth = report["auth"].as_array().unwrap();
+    assert_eq!(auth.len(), 2, "the reconnect logs in again: {auth:?}");
+    assert!(auth.iter().all(|e| e["method"] == "keyboard-interactive"));
+    assert_ne!(
+        auth[0]["connection"], auth[1]["connection"],
+        "the second login uses a new connection"
+    );
+    assert_eq!(count(&report, first_conn, "interactive-accepted"), 1);
+    // Exactly one pin for the endpoint and it is byte-identical: a reconnect
+    // never re-pins a host on its own.
+    assert_eq!(
+        std::fs::read(tmp.path().join("ssh-pins-v1.json")).unwrap(),
+        pins
+    );
+}
+
+#[test]
+fn a_link_lost_while_the_file_channel_is_open_reconnects_without_a_stall() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The peer drops the shell as soon as the file channel is used: the loss
+    // happens with an open SFTP channel, which is the ordinary user path.
+    let mut server = peer::Peer::new_flags(None, &["--drop-after-sftp"]);
+    let app = App::new(tmp.path());
+    app.snapshot();
+    let target = save(&app, Protocol::Ssh, server.port);
+    open(&app, 1, &target);
+    trust(&app, 1, &server, true);
+    let first = prompt(&app, 1, "First factor:");
+    app.send(command(1, first, &["dummy-first"]));
+    let second = prompt(&app, 1, "Second factor:");
+    app.send(command(1, second, &["dummy-second"]));
+    no_question_connected(&app, 1);
+    term_contains(&app, 1, b"fixture-pty-ready");
+    app.send(Command::ListDir {
+        pane: 1,
+        request: 5,
+        path: "/nested".into(),
+    });
+    let _ = app.until(|e| {
+        matches!(
+            e,
+            Event::Directory {
+                pane: 1,
+                request: 5,
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        server.status()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "sftp")
+            .count(),
+        1
+    );
+
+    // Closing a channel on a dead connection must not keep the pane silent:
+    // the first reconnect notice has to arrive while the attempt budget is
+    // still meaningful, not after a transport timeout.
+    let started = Instant::now();
+    let notice = app.until_within(Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            Event::State {
+                pane: 1,
+                stage: Stage::Connecting,
+                message,
+            } if message.contains("Переподключение") || message.contains("Reconnecting")
+        )
+    });
+    let Event::State { message, .. } = notice else {
+        unreachable!()
+    };
+    assert!(message.contains("1/3"), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The login may arrive on a later accepted connection (a host-key probe or
+    // a trust step can take the first one), so ask the peer which connection
+    // carried the session instead of assuming number 1.
+    let report = server.status();
+    let conn = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "sftp")
+        .and_then(|e| e["connection"].as_u64())
+        .expect("the session connection");
+    assert_eq!(count(&report, conn, "drop"), 1);
+
+    // The reconnect is a whole new login, not a resumed channel.
+    let again = prompt(&app, 1, "First factor:");
+    assert_ne!(again, first);
+}
+
+#[test]
+fn a_request_in_flight_when_the_link_dies_does_not_silence_the_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The peer never answers the second listing and closes the shell right
+    // after, so the file worker waits for a reply that cannot arrive while the
+    // link is already gone. The reconnect notice must not wait for that reply:
+    // a dead request is not user work in progress.
+    let mut server = peer::Peer::new_flags(None, &["--stall-after-sftp"]);
+    let app = App::new(tmp.path());
+    app.snapshot();
+    let target = save(&app, Protocol::Ssh, server.port);
+    open(&app, 1, &target);
+    trust(&app, 1, &server, true);
+    let first = prompt(&app, 1, "First factor:");
+    app.send(command(1, first, &["dummy-first"]));
+    let second = prompt(&app, 1, "Second factor:");
+    app.send(command(1, second, &["dummy-second"]));
+    no_question_connected(&app, 1);
+    term_contains(&app, 1, b"fixture-pty-ready");
+    app.send(Command::ListDir {
+        pane: 1,
+        request: 5,
+        path: "/nested".into(),
+    });
+    let _ = app.until(|e| {
+        matches!(
+            e,
+            Event::Directory {
+                pane: 1,
+                request: 5,
+                ..
+            }
+        )
+    });
+    app.send(Command::ListDir {
+        pane: 1,
+        request: 6,
+        path: "/".into(),
+    });
+    let started = Instant::now();
+    let notice = app.until_within(Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            Event::State {
+                pane: 1,
+                stage: Stage::Connecting,
+                message,
+            } if message.contains("Переподключение") || message.contains("Reconnecting")
+        )
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let Event::State { message, .. } = notice else {
+        unreachable!()
+    };
+    assert!(message.contains("1/3"), "{message}");
+    // The peer did lose the link with the request outstanding.
+    let report = server.status();
+    let conn = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "stall")
+        .and_then(|e| e["connection"].as_u64())
+        .expect("the stalled request");
+    assert_eq!(count(&report, conn, "stall"), 1);
+    assert_eq!(count(&report, conn, "drop"), 1);
+}
+
+#[test]
 fn interactive_refuses_non_ssh_and_stale_destination_before_dialing() {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();

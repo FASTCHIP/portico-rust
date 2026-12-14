@@ -644,6 +644,73 @@ pub(crate) fn job(ui: &egui::Ui, mode: Mode, text: &str, wrap: f32) -> egui::tex
     job
 }
 
+/// Paint the marked lines with a background colour without touching the text:
+/// the job's sections are split at line boundaries, so every character is still
+/// appended exactly once and the cursor mapping stays intact.
+pub(crate) fn paint_lines(
+    job: &mut egui::text::LayoutJob,
+    marks: &super::marks::EditMarks,
+    color: egui::Color32,
+) {
+    use egui::text::{ByteIndex, LayoutSection};
+    if marks.is_empty() || job.text.is_empty() {
+        return;
+    }
+    // Byte offset of every line start, plus the end of the text.
+    let mut starts = Vec::with_capacity(job.text.len() / 24 + 2);
+    starts.push(0usize);
+    for (i, b) in job.text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts.push(job.text.len());
+    let end_of = |line: u32| -> usize {
+        if line == 0 {
+            return 0;
+        }
+        starts.get(line as usize).copied().unwrap_or(job.text.len())
+    };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for &(first, last) in marks.ranges() {
+        let start = end_of(first.saturating_sub(1));
+        let end = end_of(last).max(start);
+        if start < end {
+            spans.push((start, end));
+        }
+    }
+    if spans.is_empty() {
+        return;
+    }
+    let mut kept: Vec<LayoutSection> = Vec::with_capacity(job.sections.len() * 2);
+    for section in job.sections.drain(..) {
+        let (from, to) = (section.byte_range.start.0, section.byte_range.end.0);
+        let mut cuts = vec![from, to];
+        for &(start, end) in &spans {
+            for cut in [start, end] {
+                if cut > from && cut < to {
+                    cuts.push(cut);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for (n, pair) in cuts.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            let mut format = section.format.clone();
+            if spans.iter().any(|&(start, end)| a >= start && b <= end) {
+                format.background = color;
+            }
+            kept.push(LayoutSection {
+                leading_space: if n == 0 { section.leading_space } else { 0.0 },
+                byte_range: ByteIndex(a)..ByteIndex(b),
+                format,
+            });
+        }
+    }
+    job.sections = kept;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,6 +929,76 @@ mod tests {
                 assert_eq!(plain.text, body);
                 assert_eq!(plain.sections.len(), 1);
             },
+        );
+    }
+
+    #[test]
+    fn marks_paint_whole_lines_and_keep_the_text() {
+        let text = "aaa\nbbb\nccc\n";
+        let mut job = egui::text::LayoutJob::default();
+        job.append(text, 0.0, egui::TextFormat::default());
+        let marks = super::super::marks::EditMarks::between(text, "aaa\nXXX\nccc\n");
+        paint_lines(&mut job, &marks, egui::Color32::RED);
+        assert_eq!(job.text, text);
+        let painted: String = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == egui::Color32::RED)
+            .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(painted, "bbb\n");
+        let mut at = 0;
+        for section in &job.sections {
+            assert_eq!(
+                section.byte_range.start.0, at,
+                "sections must stay contiguous"
+            );
+            at = section.byte_range.end.0;
+        }
+        assert_eq!(at, text.len());
+        // With nothing marked the sections are left exactly as they were.
+        let untouched = job.sections.clone();
+        paint_lines(
+            &mut job,
+            &super::super::marks::EditMarks::default(),
+            egui::Color32::BLUE,
+        );
+        assert_eq!(job.sections.len(), untouched.len());
+        assert!(
+            job.sections
+                .iter()
+                .all(|s| s.format.background != egui::Color32::BLUE)
+        );
+    }
+
+    #[test]
+    fn marks_split_a_section_that_crosses_a_line() {
+        let text = "aaa\nbbb\nccc\n";
+        let mut job = egui::text::LayoutJob::default();
+        // Distinct colours keep `append` from merging the two sections.
+        job.append("aaa\nbb", 0.0, egui::TextFormat::default());
+        job.append(
+            "b\nccc\n",
+            0.0,
+            egui::TextFormat {
+                color: egui::Color32::GREEN,
+                ..Default::default()
+            },
+        );
+        assert_eq!(job.sections.len(), 2);
+        let marks = super::super::marks::EditMarks::between(text, "aaa\nXXX\nccc\n");
+        paint_lines(&mut job, &marks, egui::Color32::RED);
+        let painted: String = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == egui::Color32::RED)
+            .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(painted, "bbb\n");
+        assert_eq!(
+            job.sections.len(),
+            4,
+            "both halves of the crossed section must be split"
         );
     }
 }

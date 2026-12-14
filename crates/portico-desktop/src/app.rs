@@ -2,6 +2,9 @@ mod dialogs;
 mod interactive;
 #[cfg(test)]
 mod lane_tests;
+mod mux;
+#[cfg(test)]
+mod mux_tests;
 mod pane_ui;
 mod relief;
 mod sidebar;
@@ -160,7 +163,14 @@ impl PorticoApp {
         for ed in &mut self.ws.editors {
             ed.guard_hidden_close(ui.ctx());
         }
-        if self.ws.offline && !matches!(self.dialog, Some(Dialog::About)) {
+        // Keep only non-sensitive folder drafts available for copying or
+        // cancelling. Their submit buttons require a live session list.
+        if self.ws.offline
+            && !matches!(
+                self.dialog,
+                Some(Dialog::About | Dialog::Folder(_) | Dialog::RenameFolder { .. })
+            )
+        {
             self.dialog = None;
         }
         ui.ctx().request_repaint_after(Duration::from_millis(32));
@@ -345,11 +355,13 @@ impl PorticoApp {
                             }
                         }
                         if matches!(act, crate::editor::Action::Save) {
+                            let encoding = ed.save_encoding();
                             let sent = ed.body().is_some_and(|text| {
                                 self.ws.send(Command::SaveText {
                                     pane: ed.pane,
                                     doc: ed.doc,
                                     text,
+                                    encoding,
                                 })
                             });
                             if !sent {
@@ -397,7 +409,7 @@ impl PorticoApp {
                 if self
                     .ws
                     .tab(pane)
-                    .is_some_and(|tab| tab.sftp.address.is_empty())
+                    .is_some_and(|tab| tab.sftp.address.is_empty() && !tab.sftp.address_draft)
                 {
                     self.ws.list(pane, ".".into());
                 }
@@ -511,6 +523,23 @@ impl PorticoApp {
                     .clicked()
                 {
                     self.dialog = Some(Dialog::Accounts);
+                }
+                if ui
+                    .add_enabled(can_edit, raised(t("Ключи…", "Keys…")))
+                    .clicked()
+                {
+                    self.dialog = Some(Dialog::Keys(crate::forms::KeysForm::default()));
+                }
+                if ui
+                    .add_enabled(can_edit, raised(t("Сертификаты RDP…", "RDP certificates…")))
+                    .on_hover_text(t(
+                        "Список закреплённых сертификатов серверов RDP и отзыв закрепления",
+                        "Pinned RDP server certificates and revocation",
+                    ))
+                    .clicked()
+                    && self.ws.pins_load()
+                {
+                    self.dialog = Some(Dialog::Trust(crate::forms::TrustForm::default()));
                 }
                 if ui
                     .add_enabled(can_edit, raised(t("Язык: Русский", "Language: English")))
@@ -1147,6 +1176,8 @@ fn visual(theme: Theme, p: Palette) -> egui::Style {
 mod contrast_tests;
 #[cfg(test)]
 mod icon_tests;
+#[cfg(test)]
+mod rdp_pins_tests;
 #[cfg(test)]
 mod rdp_tests;
 #[cfg(test)]

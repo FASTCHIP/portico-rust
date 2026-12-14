@@ -21,6 +21,9 @@ desktop = ["dep:portico-desktop"]
 
 [dependencies]
 anyhow = "=1.0.105"
+# Same pinned version the desktop crate already uses; only the app's own binary
+# touches the OS clipboard, never a test.
+arboard = { version = "=3.7.0", default-features = false }
 portico-rdp = {path="../portico-rdp", features=["desktop-session"]}
 portico-model = { path = "../portico-model" }
 portico-desktop = { path = "../portico-desktop", optional = true }

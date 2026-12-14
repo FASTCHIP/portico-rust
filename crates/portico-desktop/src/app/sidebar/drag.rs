@@ -15,6 +15,11 @@ impl PorticoApp {
         let Some(drag) = DragAndDrop::payload::<DragNode>(ctx) else {
             return;
         };
+        // Pulling a remote file out has its own drop target (the local pane) and
+        // never moves anything in the connection tree.
+        if matches!(drag.as_ref(), DragNode::RemoteFile { .. }) {
+            return;
+        }
         if !self.ws.ready
             || self.ws.offline
             || !ui.is_enabled()
@@ -61,6 +66,8 @@ impl PorticoApp {
             None
         };
         let (name, src) = match drag.as_ref() {
+            // Already returned above: a remote file row never moves tree nodes.
+            DragNode::RemoteFile { .. } => return,
             DragNode::Profile(id) => {
                 let Some(p) = self.ws.snapshot.profiles.iter().find(|p| &p.id == id) else {
                     return;
@@ -76,6 +83,7 @@ impl PorticoApp {
             target.is_some_and(|(to, _)| {
                 to != src
                     && match drag.as_ref() {
+                        DragNode::RemoteFile { .. } => false,
                         DragNode::Profile(id) => !self.ws.snapshot.profiles.iter().any(|other| {
                             &other.id != id && other.folder == to && other.name == name
                         }),
@@ -108,6 +116,7 @@ impl PorticoApp {
             DragAndDrop::clear_payload(ctx);
             if ok && let Some((to, _)) = target {
                 match drag.as_ref() {
+                    DragNode::RemoteFile { .. } => {}
                     DragNode::Profile(id) => self.drop_profile(id, to, lang),
                     DragNode::Folder(path) => self.drop_folder(path, to, lang),
                 }

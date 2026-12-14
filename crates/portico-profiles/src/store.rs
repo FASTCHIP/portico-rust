@@ -22,7 +22,9 @@ const LAYOUT_FILE: &str = "layout-v1.txt";
 const MAX_LAYOUT: usize = 4096;
 /// Saved SSH forward rules; the model owns the format, the store only keeps bytes.
 const FORWARDS_FILE: &str = "forwards-v1.txt";
-const MAX_FORWARDS: usize = 8192;
+const MAX_FORWARDS: usize = portico_model::MAX_FORWARD_RECORD;
+/// SSH key descriptions only. Never read the referenced private key files.
+const KEYS_FILE: &str = "keys-v1.txt";
 
 /// Exclusive process lock for a dedicated store directory, not an OS privilege boundary.
 /// Never expose the store or its transport-only method directly to UI/IPC.
@@ -33,6 +35,7 @@ pub struct Store {
     shelf: macros::Shelf,
     rdp: rdp::Trust,
     pins: Pins,
+    key_record: Option<String>,
     raw_db: Option<Vec<u8>>,
     raw_pins: Option<Vec<u8>>,
 }
@@ -74,6 +77,7 @@ impl Store {
         Ok(Self {
             rdp,
             shelf,
+            key_record: load_key_record(&root),
             root,
             _lock: lock,
             db,
@@ -276,6 +280,9 @@ impl Store {
         let index = profile_index(&self.db, id)?;
         let mut next = self.db.clone();
         next.profiles.remove(index);
+        // The drive consent goes with the profile it was given for; a later row
+        // that reuses the folder is a new identity and starts refused.
+        self.clear_rdp_share(id)?;
         self.commit(next)
     }
 
@@ -487,15 +494,35 @@ impl Store {
     }
 
     /// The persisted pane layout record, or an empty string when absent/unreadable.
-    /// A foreign, oversized or non-UTF-8 file is treated as "no layout", never repaired.
     pub fn layout(&self) -> String {
-        match storage::read_raw(&self.root.join(LAYOUT_FILE)) {
-            Ok(Some(bytes)) if bytes.len() <= MAX_LAYOUT => match String::from_utf8(bytes) {
-                Ok(text) if layout_text_ok(&text) => text,
-                _ => String::new(),
-            },
-            _ => String::new(),
+        self.layout_record().unwrap_or_default()
+    }
+
+    /// Only absence is an editable blank. The desktop validates the layout grammar.
+    pub fn layout_record(&self) -> Option<String> {
+        match storage::read_raw(&self.root.join(LAYOUT_FILE)).ok()? {
+            None => Some(String::new()),
+            Some(bytes) => String::from_utf8(bytes)
+                .ok()
+                .filter(|s| !s.is_empty() && layout_text_ok(s)),
         }
+    }
+
+    /// Refuse prior changes, including deletion. This is not an atomic compare-and-swap.
+    pub fn save_layout_checked(&mut self, text: &str, expected: &str) -> Result<()> {
+        if text.is_empty() || !layout_text_ok(text) {
+            return Err(Error::InvalidInput("layout"));
+        }
+        self.check_unchanged()?;
+        if self.layout_record().as_deref() != Some(expected) {
+            return Err(Error::ChangedOnDisk);
+        }
+        storage::replace_bytes(
+            &self.root,
+            LAYOUT_FILE,
+            text.as_bytes(),
+            !expected.is_empty(),
+        )
     }
 
     /// Stores the layout record verbatim. Rejects anything that is not plain printable
@@ -507,6 +534,33 @@ impl Store {
         self.check_unchanged()?;
         let exists = self.root.join(LAYOUT_FILE).is_file();
         storage::replace_bytes(&self.root, LAYOUT_FILE, text.as_bytes(), exists)
+    }
+
+    /// Only a missing file is a new, editable list. A present record must be
+    /// valid in its entirety before the controller may use or replace it.
+    pub fn forward_record(&self) -> Option<String> {
+        match storage::read_raw(&self.root.join(FORWARDS_FILE)).ok()? {
+            None => Some(String::new()),
+            Some(bytes) => String::from_utf8(bytes).ok().filter(|s| valid_forwards(s)),
+        }
+    }
+
+    /// Compare the exact document delivered to the UI before replacing it.
+    /// This detects prior edits, not a race between the check and the rename.
+    pub fn save_forwards_checked(&mut self, text: &str, expected: &str) -> Result<()> {
+        if !valid_forwards(text) {
+            return Err(Error::InvalidInput("forwards"));
+        }
+        self.check_unchanged()?;
+        if self.forward_record().as_deref() != Some(expected) {
+            return Err(Error::ChangedOnDisk);
+        }
+        storage::replace_bytes(
+            &self.root,
+            FORWARDS_FILE,
+            text.as_bytes(),
+            !expected.is_empty(),
+        )
     }
 
     /// The persisted saved-forward-rules record, or an empty string when
@@ -533,6 +587,34 @@ impl Store {
         self.check_unchanged()?;
         let exists = self.root.join(FORWARDS_FILE).is_file();
         storage::replace_bytes(&self.root, FORWARDS_FILE, text.as_bytes(), exists)
+    }
+
+    /// The persisted key-list record.
+    ///
+    /// `Some(text)` is a record this process read: a valid `portico-keys;1`
+    /// document, or an empty string when the file does not exist yet. `None`
+    /// means the file exists but is foreign, oversized or not UTF-8 — the UI
+    /// then treats the list as read-only, because writing would destroy a file
+    /// that could not be read.
+    pub fn keys(&self) -> Option<String> {
+        self.key_record.clone()
+    }
+
+    /// Check the document and the previously read bytes before replacing it.
+    pub fn save_keys(&mut self, text: &str) -> Result<()> {
+        if !valid_keys(text) {
+            return Err(Error::InvalidInput("keys"));
+        }
+        self.check_unchanged()?;
+        let expected = self.key_record.as_deref().ok_or(Error::InvalidStore)?;
+        let current = storage::read_raw(&self.root.join(KEYS_FILE))?;
+        let before = (!expected.is_empty()).then_some(expected.as_bytes());
+        if current.as_deref() != before {
+            return Err(Error::ChangedOnDisk);
+        }
+        storage::replace_bytes(&self.root, KEYS_FILE, text.as_bytes(), current.is_some())?;
+        self.key_record = Some(text.to_owned());
+        Ok(())
     }
 
     pub fn export_metadata(&self) -> Result<MetadataExport> {
@@ -684,10 +766,26 @@ fn layout_text_ok(text: &str) -> bool {
     text.len() <= MAX_LAYOUT && text.chars().all(|c| c == '\n' || (' '..='~').contains(&c))
 }
 
-/// The forward record follows the same rule: bounded, printable ASCII or a
-/// newline. The model parses it strictly on the way in; the store never does.
+fn valid_forwards(text: &str) -> bool {
+    forwards_text_ok(text) && portico_model::ForwardList::parse(text).is_ok()
+}
+
+/// The legacy text API only checks the byte limit and printable characters.
 fn forwards_text_ok(text: &str) -> bool {
     text.len() <= MAX_FORWARDS && text.chars().all(|c| c == '\n' || (' '..='~').contains(&c))
+}
+
+fn valid_keys(text: &str) -> bool {
+    !text.is_empty() && portico_model::keys::KeyList::parse(text).is_ok()
+}
+
+// A missing file is a new catalog; an existing zero-byte or unreadable file
+// must not silently become one. Only the key list is locked on failure.
+fn load_key_record(root: &Path) -> Option<String> {
+    match storage::read_raw(&root.join(KEYS_FILE)).ok()? {
+        None => Some(String::new()),
+        Some(bytes) => String::from_utf8(bytes).ok().filter(|s| valid_keys(s)),
+    }
 }
 
 /// "name (copy)", then "name (copy 2)"…, never colliding with a row of the same folder.

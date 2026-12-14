@@ -35,12 +35,32 @@ const { createHash } = require('node:crypto');
 const { Server, utils } = require(process.env.PORTICO_QA_SSH2 || 'ssh2');
 const nativePty = require(process.env.PORTICO_QA_NODE_PTY || 'node-pty');
 const { OPEN_MODE: O, STATUS_CODE: S } = utils.sftp;
-const host = utils.generateKeyPairSync('ed25519');
-const user = utils.generateKeyPairSync('ed25519');
+// ssh2 1.17 drops a leading zero byte from the ed25519 public key it embeds in
+// a freshly generated private key, so ~1 key in 300 comes back unparseable
+// ("Malformed OpenSSH private key"). Server() throws on it and the fixture dies
+// before printing its port, turning a whole loopback suite red. parseKey
+// returns the error instead of throwing, so test the result, then regenerate.
+function freshEd25519() {
+  for (let attempt = 0; attempt < 8; ++attempt) {
+    const pair = utils.generateKeyPairSync('ed25519');
+    if (!(utils.parseKey(pair.private) instanceof Error)) return pair;
+  }
+  throw new Error('ssh2 produced no parseable ed25519 key in 8 attempts');
+}
+const host = freshEd25519();
+const user = freshEd25519();
 const parsedUser = utils.parseKey(user.public);
 const dirs = new Set(['/', '/nested', '/faults', '/cancel']);
-const files = new Map([['/nested/seed.bin', Buffer.from([0, 0xff, 1])], ['/faults/read.bin', Buffer.alloc(65536, 0xa5)], ['/faults/big.bin', Buffer.alloc(150001)]]);
+const files = new Map([['/nested/seed.bin', Buffer.from([0, 0xff, 1])], ['/faults/read.bin', Buffer.alloc(65536, 0xa5)], ['/faults/big.bin', Buffer.alloc(150001)], ['/faults/resume.bin', Buffer.alloc(70001, 0x11)]]);
+// Interrupted downloads: while armed, a read past the first chunk of these
+// files fails, so the client keeps a partial file and can resume later.
+let downloadFault = true;
+let meterEnabled=false, meterReads=0, meterHold;
 const editFixture=process.argv.includes('--text-editor');
+// QA only: answer every file read after a fixed delay, so a download lasts long
+// enough for the pane to receive several progress samples.
+const slowDownload=process.argv.includes('--slow-download')?Number(process.argv[process.argv.indexOf('--slow-download')+1]):0;
+assert(Number.isInteger(slowDownload)&&slowDownload>=0&&slowDownload<=5000,'slow download delay');
 let editOpens=0,editCloses=0,editWrites=0,editDelayed,editDenied=false,editReads=0;
 // In-memory metadata so owner/mode preservation and renaming can be checked.
 const meta=new Map();
@@ -73,6 +93,10 @@ if (metricsFixture) {
   for (const p of Object.keys(metricOpens)) meta.set(p, { mode: 0o100444, uid: 0, gid: 0, mtime: 1700000000 });
 }
 let extRenames=0,stageOpens=0,stageWrites=0,stageSetstats=0,stageRemoves=0,refuseSetstat=false,rejectRename=false,clock=1700000000;
+// Tree upload QA: count created directories and optionally corrupt one
+// published file so the client's byte comparison is exercised.
+const treeCorrupt = process.argv.includes('--tree-corrupt');
+let mkdirs=0, treeCorrupted=false;
 // A third party writing between the client's checks is simulated by mutating
 // the original right after one of its stats has already been answered.
 let editStats=0,mutateAt=0,originalOpens=0,mutateOnStageWrite=false;
@@ -95,6 +119,32 @@ if (deleteFixture) {
   for (const p of ['/trash/file.txt','/trash/full/child.txt']) meta.set(p,{mode:0o100600,uid:1000,gid:1000,mtime:1700000000});
   for (const p of ['/trash/file.txt','/trash/empty','/trash/full']) deletable.add(p);
 }
+// Mode fixtures: one entry per case the client must handle. The peer applies
+// exactly the value it is given (a real server would keep its own type bits),
+// so a client that sends bare permission bits fails the readback instead of
+// silently "succeeding".
+const modeFixture = process.argv.includes('--mode-fixture');
+const modeWritable = new Set();
+let modeRequests = 0, modeRefuse = false, modeSilent = false;
+const modeModes = [];
+if (modeFixture) {
+  dirs.add('/mode'); dirs.add('/mode/sub');
+  files.set('/mode/report.txt', Buffer.from('report\n'));
+  files.set('/mode/script.sh', Buffer.from('#!/bin/sh\n'));
+  files.set('/mode/lying.txt', Buffer.from('lying\n'));
+  files.set('/mode/keep.txt', Buffer.from('keep\n'));
+  files.set('/mode/link', Buffer.from('link'));
+  files.set('/mode/unknown', Buffer.from('unknown\n'));
+  for (const p of ['/mode','/mode/sub']) meta.set(p,{mode:0o040755,uid:1000,gid:1000,mtime:1700000000});
+  meta.set('/mode/report.txt',{mode:0o100644,uid:1000,gid:1000,mtime:1700000000});
+  meta.set('/mode/script.sh',{mode:0o100755,uid:1000,gid:1000,mtime:1700000000});
+  meta.set('/mode/lying.txt',{mode:0o100640,uid:1000,gid:1000,mtime:1700000000});
+  meta.set('/mode/keep.txt',{mode:0o104755,uid:1000,gid:1000,mtime:1700000000});
+  meta.set('/mode/link',{mode:0o120777,uid:1000,gid:1000,mtime:1700000000});
+  meta.set('/mode/unknown',{mode:(0o100644|(1<<24))>>>0,uid:1000,gid:1000,mtime:1700000000});
+  for (const p of files.keys()) if (p.startsWith('/mode/')) modeWritable.add(p);
+  modeWritable.add('/mode'); modeWritable.add('/mode/sub');
+}
 const auth = [];
 const events = [];
 const terminals = new Set();
@@ -108,7 +158,10 @@ function stopOwnTerminal(owned) {
   setTimeout(() => { if (terminals.has(owned)) { try { process.kill(owned.pid); } catch { /* gone */ } } }, 350).unref();
 }
 let connections = 0;
-let delayedWrite, holdEditorWrite=false;
+// ssh2 emits 'session' once per channel, so the shell stream has to live at the
+// connection level: the SFTP handlers run in another channel's scope.
+const shellStreams = new Map();
+let delayedWrite, delayedRename, holdEditorWrite=false, cancelStageCloses=0;
 // ssh2 always answers INIT with a bare VERSION packet. Replace that one packet
 // so the client's negotiated extension map is exactly what this peer supports.
 function advertise(sftp) {
@@ -193,6 +246,16 @@ function makeSftp(sftp, connection) {
     sftp.attrs(id, attributes(item.p));
   });
   sftp.on('OPENDIR', (id, p) => {
+    // QA only: leave a listing request unanswered and kill the shell right
+    // after, so the client loses the link with an operation still in flight.
+    if (stallAfterSftp && ++stallLists > 1) {
+      events.push({ connection, kind: 'stall' });
+      setTimeout(() => {
+        events.push({ connection, kind: 'drop' });
+        shellStreams.get(connection)?.close();
+      }, 30);
+      return;
+    }
     if (!dirs.has(p)) return missing(id);
     events.push({ connection, kind: 'list' }); // Count requests, never capture filenames or payloads.
     if(treeFixture && p==='/waiting'){assert.equal(releaseListing,undefined);releaseListing=()=>handle(id,{p,pending:true});return;}
@@ -232,9 +295,20 @@ function makeSftp(sftp, connection) {
     if (!item || !(item.flags & O.READ)) return fail(id);
     if(metricDelay && item.p==='/proc/stat'){metricDelay=false;const buf=files.get(item.p).subarray(offset,offset+length);setTimeout(()=>sftp.data(id,buf),8300);return;}
     if(editFixture && item.p==='/wait.txt'){editReads++;if(offset===0){editDelayed=()=>sftp.data(id,files.get(item.p).subarray(0,length));return;}}
-    if (item.p === '/faults/read.bin' && offset > 0) return fail(id);
+    if (downloadFault && (item.p === '/faults/read.bin' || item.p === '/faults/resume.bin') && offset > 0) return fail(id);
     const data = files.get(item.p).subarray(offset, offset + length);
+    if (item.p === '/nested/meter.bin' && meterEnabled) {
+      meterReads++;
+      if (!data.length) return sftp.status(id, S.EOF);
+      if (offset === 32768 || offset + data.length === files.get(item.p).length) {
+        assert(!meterHold);
+        meterHold = () => sftp.data(id, data);
+        return;
+      }
+      return setTimeout(() => sftp.data(id, data), 18);
+    }
     if (data.length === 0) return sftp.status(id, S.EOF);
+    if (slowDownload > 0) { setTimeout(() => sftp.data(id, data), slowDownload); return; }
     sftp.data(id, data);
   });
   sftp.on('WRITE', (id, h, offset, data) => {
@@ -263,7 +337,7 @@ function makeSftp(sftp, connection) {
     if(editFixture)editWrites++;
     return fail(id);
   });
-  sftp.on('CLOSE', (id, h) => {const item=get(h);if(!item || !handles.delete(h.toString('hex')))return fail(id);if(editFixture && item.flags!==undefined)editCloses++;ok(id);});
+  sftp.on('CLOSE', (id, h) => {const item=get(h);if(!item || !handles.delete(h.toString('hex')))return fail(id);if(editFixture && item.flags!==undefined)editCloses++;if(item.p?.startsWith('/cancel/.portico-'))cancelStageCloses++;ok(id);});
   sftp.on('REMOVE', (id, p) => {
     // Prove the existing destination is never unlinked.
     if (!p.split('/').pop().startsWith('.portico-')) {
@@ -283,6 +357,15 @@ function makeSftp(sftp, connection) {
     const prefix = `${p}/`;
     if ([...dirs, ...files.keys()].some(x => x !== p && x.startsWith(prefix))) return fail(id);
     dirs.delete(p); meta.delete(p); deletes++; ok(id);
+  });
+  // Tree upload (6.3): one level at a time, never over an existing name.
+  sftp.on('MKDIR', (id, p, attrs) => {
+    if (dirs.has(p) || files.has(p)) return fail(id);
+    const parent = p.replace(/\/[^/]+$/, '') || '/';
+    if (!dirs.has(parent)) return missing(id);
+    dirs.add(p);
+    meta.set(p, {mode:(attrs&&attrs.mode!==undefined)?attrs.mode:0o40755,uid:1000,gid:1000,mtime:1700000000});
+    mkdirs++; ok(id);
   });
   sftp.on('FSETSTAT', (id, h, attrs) => {
     const item = get(h);
@@ -304,6 +387,21 @@ function makeSftp(sftp, connection) {
     const len = buf.readUInt32BE(pos);
     return { value: buf.toString('utf8', pos + 4, pos + 4 + len), next: pos + 4 + len };
   };
+  // Path-based attribute change (SSH_FXP_SETSTAT). Only the prepared mode
+  // fixtures accept it, and the peer stores exactly the value it received, so
+  // a client that drops the type bits is caught by its own readback.
+  sftp.on('SETSTAT', (id, p, attrs) => {
+    modeRequests++;
+    if (!modeFixture || !modeWritable.has(p)) throw Error(`unexpected mode change on ${p}`);
+    const m = meta.get(p);
+    if (!m) return missing(id);
+    if (attrs.size !== undefined || attrs.uid !== undefined || attrs.gid !== undefined || attrs.atime !== undefined || attrs.mtime !== undefined) throw Error('mode change must carry permissions only');
+    if (attrs.mode === undefined) return fail(id);
+    modeModes.push(attrs.mode >>> 0);
+    if (modeRefuse) return sftp.status(id, S.PERMISSION_DENIED);
+    if (!modeSilent) meta.set(p, {...m, mode: attrs.mode >>> 0});
+    ok(id);
+  });
   sftp.on('EXTENDED', (id, name, data) => {
     if(metricsFixture && name==='statvfs@openssh.com'){assert.equal(readString(data,0).value,'/');vfsRequests++;const vals=[4096,4096,10000,4000,3000,100,90,90,1,0,255];const pkt=Buffer.alloc(9+8*vals.length);pkt.writeUInt32BE(pkt.length-4);pkt[4]=201;pkt.writeUInt32BE(id,5);vals.forEach((v,i)=>pkt.writeBigUInt64BE(BigInt(v),9+8*i));sftp._protocol.channelData(sftp.outgoing.id,pkt);return;}
     if (name !== 'posix-rename@openssh.com') return; // auto OP_UNSUPPORTED
@@ -325,6 +423,20 @@ function makeSftp(sftp, connection) {
     if (files.has(b) || dirs.has(b)) return fail(id);
     files.set(b, files.get(a)); files.delete(a);
     const m = meta.get(a); meta.delete(a); if(m)meta.set(b,m);
+    // Tree QA: publish a file whose bytes differ from the source once, so the
+    // client's own byte comparison has to catch it.
+    if (treeCorrupt && !treeCorrupted && b.startsWith('/uploaded/')) {
+      treeCorrupted = true;
+      const copy = Buffer.from(files.get(b));
+      if (copy.length) copy[0] ^= 0xff; else files.set(b, Buffer.from([1]));
+      files.set(b, copy);
+    }
+    // Queue QA: publish now, but let the test release the acknowledgement.
+    if (b === '/nested/held-rename.bin') {
+      assert.equal(delayedRename, undefined);
+      delayedRename = () => ok(id);
+      return;
+    }
     ok(id);
   });
 }
@@ -424,17 +536,45 @@ const server = new Server({ hostKeys: [host.private], algorithms: { serverHostKe
       yes();
     });
     let terminal;
+    let shell;
     session.on('shell', (yes, no) => {
       if (!terminalSize) return no();
       events.push({ connection, kind: 'shell' });
       const stream = yes();
+      shell = stream;
+      shellStreams.set(connection, stream);
+      // A lost link must not race the shell's first output: with a fixed
+      // timer the drop could beat the terminal's startup banner, the pane
+      // then never showed the marker and the test could not tell a working
+      // shell from a dead one. The drop now waits for the banner chunk the
+      // synthetic terminal writes at startup and closes right after that
+      // chunk reached the socket.
+      let pendingDrop = dropSession > 0;
+      if (pendingDrop) dropSession--;
+      let seen = '';
       terminal = nativePty.spawn(process.execPath, [__filename, '--synthetic-terminal'], {
         name: terminalSize.term, cols: terminalSize.cols, rows: terminalSize.rows, cwd: __dirname,
         env: process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : { TERM: terminalSize.term },
       });
       const owned = terminal;
       terminals.add(owned);
-      const output = owned.onData(data => stream.write(data));
+      const output = owned.onData(data => {
+        if (pendingDrop) {
+          // ConPTY may append a long window title in the same chunk. Match
+          // before retaining the suffix needed for a split marker.
+          const observed = seen + data.toString('utf8');
+          seen = observed.slice(-64);
+          if (observed.includes('fixture-pty-ready')) {
+            pendingDrop = false;
+            stream.write(data, () => {
+              events.push({ connection, kind: 'drop' });
+              stream.close();
+            });
+            return;
+          }
+        }
+        stream.write(data);
+      });
       owned.onExit(() => { terminals.delete(owned); stream.end(); });
       stream.on('data', data => owned.write(data.toString('utf8')));
       stream.on('close', () => {
@@ -449,8 +589,47 @@ const server = new Server({ hostKeys: [host.private], algorithms: { serverHostKe
       terminal?.resize(info.cols, info.rows);
       yes?.();
     });
-    session.on('sftp', yes => { events.push({ connection, kind: 'sftp' }); const sftp = yes(); advertise(sftp); makeSftp(sftp, connection); });
+    session.on('sftp', yes => {
+      events.push({ connection, kind: 'sftp' });
+      const sftp = yes(); advertise(sftp); makeSftp(sftp, connection);
+      if (dropAfterSftp && shellStreams.has(connection)) {
+        setTimeout(() => {
+          events.push({ connection, kind: 'drop' });
+          shellStreams.get(connection)?.close();
+        }, 30);
+      }
+    });
   });
+});
+// QA only: refuse the first N TCP connections before the SSH handshake, so a
+// reconnect policy can be driven against a real peer that is briefly down.
+// ssh2's Server wraps the real net.Server in `_srv`, so the TCP view lives there.
+const dropFirstArg = process.argv[2] === '--drop-first' ? Number(process.argv[3]) : 0;
+assert(Number.isInteger(dropFirstArg) && dropFirstArg >= 0 && dropFirstArg <= 1000);
+let dropFirst = dropFirstArg;
+// QA only: close the shell channel of the Nth accepted connection shortly
+// after it opens, with no exit status, so the client sees a lost link rather
+// than a finished shell. Exercises the bounded reconnect path of the app.
+const dropSessionArg = process.argv[2] === '--drop-session' ? Number(process.argv[3]) : 0;
+assert(Number.isInteger(dropSessionArg) && dropSessionArg >= 0 && dropSessionArg <= 1000);
+let dropSession = dropSessionArg;
+// QA only: close the shell channel of the first accepted connection as soon as
+// its file channel is used, so the client loses the link while its file panel
+// holds an open SFTP channel. This is the ordinary user path: files first, then
+// the network goes away.
+const dropAfterSftp = process.argv[2] === '--drop-after-sftp';
+// QA only: the second listing request is never answered and the shell is closed
+// thirty milliseconds later, so the link dies with a request still in flight.
+const stallAfterSftp = process.argv[2] === '--stall-after-sftp';
+let stallLists = 0;
+let accepts = 0;
+server._srv.prependListener('connection', socket => {
+  accepts++;
+  if (dropFirst > 0) {
+    dropFirst--;
+    socket.on('error', () => {});
+    socket.destroy();
+  }
 });
 server.on('error', error => { console.error(error); process.exit(1); });
 // QA only: a second disposable peer can rebind the first peer's owned loopback
@@ -476,8 +655,20 @@ process.stdin.on('data', chunk => {
     const pos = input.indexOf('\n');
     const line = input.slice(0, pos).trim(); input = input.slice(pos + 1);
     if(metricsFixture && ['metric-missing','metric-live','metric-delay'].includes(line)){metricMissing=line==='metric-missing';metricDelay=line==='metric-delay';process.stdout.write('ok\n');}
+    else if(line==='meter-start') {
+      const body = Buffer.alloc(1048593);
+      for (let i=0; i<body.length; i++) body[i] = (i*37+11)%251;
+      for(const [p,bytes] of [['/nested/meter.bin',body],['/nested/meter-zero.bin',Buffer.alloc(0)]]) {
+        files.set(p, bytes); meta.set(p,{mode:0o100600,uid:1000,gid:1000,mtime:1700000000});
+      }
+      meterEnabled=true; process.stdout.write('ready\n');
+    }
+    else if(line==='meter-state') process.stdout.write(`${meterReads} ${!!meterHold}\n`);
+    else if(line==='meter-release') {
+      const send=meterHold; meterHold=undefined; assert(send); send(); process.stdout.write('released\n');
+    }
     else if(line==='metric-stats')process.stdout.write(JSON.stringify({opens:metricOpens,unexpected:metricUnexpected,vfs:vfsRequests})+'\n');
-    else if (line === 'status') process.stdout.write(`${JSON.stringify({ connections, auth, events, files: [...files.keys()], directories:[...dirs], writePending: !!delayedWrite, removeRequests, deletes })}\n`);
+    else if (line === 'status') process.stdout.write(`${JSON.stringify({ connections, auth, events, files: [...files.keys()], directories:[...dirs], writePending: !!delayedWrite, renamePending: !!delayedRename, cancelStageCloses, removeRequests, deletes, accepts })}\n`);
     else if(deleteFixture && line.startsWith('delete-mutate '))mutateRemovalAt=Number(line.slice(14));
     else if(deleteFixture && line==='delete-stats')process.stdout.write(`${removeRequests} ${deletes} ${removalStats}\n`);
     else if(editFixture && line==='edit-stats')process.stdout.write(`${editOpens} ${editCloses} ${editWrites}\n`);
@@ -488,6 +679,11 @@ process.stdin.on('data', chunk => {
     else if(editFixture && line==='edit-mode'){const m=meta.get('/edit.conf');meta.set('/edit.conf',{...m,mode:0o100600});}
     else if(editFixture && line==='edit-delete')files.delete('/edit.conf');
     else if(editFixture && line==='edit-restore'){files.set('/edit.conf',Buffer.from('\uFEFFимя=A\r\n'));meta.set('/edit.conf',{mode:0o100640,uid:1000,gid:1000,mtime:1700000000});}
+    else if(editFixture && line==='edit-cp1251'){files.set('/edit.conf',Buffer.from([0xE8,0xEC,0xFF,0x3D,0xC6,0x0D,0x0A]));meta.set('/edit.conf',{mode:0o100640,uid:1000,gid:1000,mtime:1700000000});}
+    else if(editFixture && line==='edit-huge'){files.set('/huge.txt',Buffer.alloc(262145,0xFF));meta.set('/huge.txt',{mode:0o100644,uid:1000,gid:1000,mtime:1700000000});}
+    else if(editFixture && line==='huge-len')process.stdout.write(`${files.has('/huge.txt')?files.get('/huge.txt').length:-1}\n`);
+    else if(editFixture && line==='edit-exact'){const line64=('порт'+'x'.repeat(55)+'\n');const text=line64.repeat(4096);if(Buffer.byteLength(text,'utf8')!==262144)throw new Error('exact fixture length');files.set('/exact.txt',Buffer.from(text,'utf8'));meta.set('/exact.txt',{mode:0o100644,uid:1000,gid:1000,mtime:1700000000});}
+    else if(editFixture && line==='exact-len')process.stdout.write(`${files.has('/exact.txt')?files.get('/exact.txt').length:-1}\n`);
     else if(editFixture && line==='save-stats')process.stdout.write(`${extRenames} ${stageOpens} ${stageWrites} ${stageSetstats} ${stageRemoves} ${originalOpens}\n`);
     else if(editFixture && line==='save-hold')holdEditorWrite=true;
     else if(editFixture && line==='save-reject')rejectRename=true;
@@ -499,8 +695,18 @@ process.stdin.on('data', chunk => {
     else if(editFixture && line==='edit-hex')process.stdout.write(`${files.get('/edit.conf').toString('hex')}\n`);
     else if(editFixture && line==='edit-setuid'){const m=meta.get('/edit.conf');meta.set('/edit.conf',{...m,mode:0o104755});}
     else if(editFixture && line==='mutate-on-stage-write')mutateOnStageWrite=true;
+    else if (line === 'download-heal') downloadFault = false;
+    else if (line === 'download-fault') downloadFault = true;
+    else if (line === 'download-replace') { files.set('/faults/resume.bin', Buffer.alloc(70001, 0x22)); meta.set('/faults/resume.bin', { mode: 0o100600, uid: 1000, gid: 1000, mtime: 1700000001 }); }
+    else if (line === 'tree-stats') process.stdout.write(`${mkdirs} ${treeCorrupted?1:0}\n`);
+    else if (line === 'tree-dump') process.stdout.write(JSON.stringify([...files.entries()].filter(([p])=>p.startsWith('/uploaded/')).map(([p,b])=>({path:p,hex:b.toString('hex')})))+'\n');
     else if (line === 'release-tree' && treeFixture) { const go=releaseListing;releaseListing=undefined;go(); }
+    else if (line === 'release-rename') { const complete = delayedRename; delayedRename = undefined; complete(); }
     else if (line === 'release') { const complete = delayedWrite; delayedWrite = undefined; complete(); }
+    else if(modeFixture && line==='mode-stats')process.stdout.write(`${JSON.stringify({requests:modeRequests,refuse:modeRefuse,silent:modeSilent,modes:modeModes})}\n`);
+    else if(modeFixture && line==='mode-refuse'){modeRefuse=true;process.stdout.write('ok\n');}
+    else if(modeFixture && line==='mode-allow'){modeRefuse=false;modeSilent=false;process.stdout.write('ok\n');}
+    else if(modeFixture && line==='mode-silent'){modeSilent=true;process.stdout.write('ok\n');}
     else if (line === 'quit') quit();
     else throw Error('unknown QA command');
   }

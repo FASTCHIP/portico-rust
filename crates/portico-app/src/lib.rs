@@ -1,4 +1,5 @@
 //! In-process application controller. Only the trusted backend has access to the store or sockets.
+mod clipboard;
 mod interchange;
 #[cfg(feature = "desktop")]
 mod launch;
@@ -51,13 +52,28 @@ pub fn start(profile_dir: &Path) -> Result<(CommandSender, Receiver<Event>, Back
     let (events, rx) = mpsc::sync_channel(128);
     let bus = Bus(events);
     bus.send(Event::Snapshot(store.snapshot()))?;
-    let layout = store.layout();
-    // Always reported, even when empty: the UI only persists a layout after it
-    // has seen the stored one, so an empty record must still arm saving.
-    bus.send(Event::Layout(layout))?;
-    // Same contract for the saved forward rules: an empty record is still
-    // reported, so the UI never writes over a list it has not seen.
-    bus.send(Event::Forwards(store.forwards()))?;
+    let layout = store.layout_record();
+    // An absent record arms saving. A failed read must not do so.
+    if let Some(record) = &layout {
+        bus.send(Event::Layout(record.clone()))?;
+    } else {
+        bus.send(Event::Notice(
+            store
+                .snapshot()
+                .settings
+                .language
+                .text(
+                    "Не удалось прочитать раскладку. Автосохранение раскладки отключено.",
+                    "Cannot read the layout. Layout autosave is disabled.",
+                )
+                .into(),
+        ))?;
+    }
+    // Retain the exact bytes shown to the UI, not a re-rendered rule list.
+    let forwards = store.forward_record();
+    bus.send(forward_reply(&forwards))?;
+    // And for the saved key descriptions: same rule, same reason.
+    bus.send(Event::Keys(store.keys()))?;
     let rt = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -65,10 +81,31 @@ pub fn start(profile_dir: &Path) -> Result<(CommandSender, Receiver<Event>, Back
         .build()?;
     let thread = thread::Builder::new()
         .name("portico-controller".into())
-        .spawn(move || drive(rt, commands, bus, Arc::new(Mutex::new(store))))?;
+        .spawn(move || {
+            drive(
+                rt,
+                commands,
+                bus,
+                Arc::new(Mutex::new(store)),
+                forwards,
+                layout,
+            )
+        })?;
     Ok((tx, rx, Backend(thread)))
 }
+fn forward_reply(record: &Option<String>) -> Event {
+    record
+        .clone()
+        .map_or(Event::ForwardsUnavailable, Event::Forwards)
+}
+fn pin_list(rows: &[(String, u16, String)]) -> Event {
+    match portico_model::pins::encode(rows) {
+        Some(record) => Event::RdpPins(Some(record)),
+        None => Event::RdpPinsTooLarge,
+    }
+}
 struct Route {
+    ssh: bool,
     graphical: bool,
     tx: aq::Sender<Op>,
     halt: watch::Sender<bool>,
@@ -106,9 +143,20 @@ struct Controller {
     highest: PaneId,
     bus: Bus,
     store: SharedStore,
+    forwards: Option<String>,
+    layout: Option<String>,
 }
-fn drive(rt: Runtime, commands: CommandReceiver, bus: Bus, store: SharedStore) -> Result<()> {
+fn drive(
+    rt: Runtime,
+    commands: CommandReceiver,
+    bus: Bus,
+    store: SharedStore,
+    forwards: Option<String>,
+    layout: Option<String>,
+) -> Result<()> {
     let mut app = Controller {
+        forwards,
+        layout,
         importer: interchange::Importer::default(),
         panes: HashMap::new(),
         highest: 0,
@@ -170,6 +218,34 @@ fn drive(rt: Runtime, commands: CommandReceiver, bus: Bus, store: SharedStore) -
     Ok(())
 }
 impl Controller {
+    // Distinguish a refused change with a verified value from a failed read.
+    // Release the store lock before sending on the bounded event channel.
+    fn share_reply(
+        &self,
+        request: u64,
+        profile: String,
+        change: impl FnOnce(&mut Store, &str) -> Result<()>,
+    ) -> Result<()> {
+        let result = guard(&self.store).and_then(|mut store| {
+            let error = change(&mut store, &profile).err().map(|e| e.to_string());
+            let root = store.rdp_share(&profile)?;
+            Ok((root, error))
+        });
+        self.bus.send(match result {
+            Ok((root, error)) => Event::RdpShare {
+                request,
+                profile,
+                root,
+                error,
+            },
+            Err(e) => Event::RdpShareUnavailable {
+                request,
+                profile,
+                error: e.to_string(),
+            },
+        })
+    }
+
     fn close(&self, id: PaneId, input_rejected: bool) -> Result<()> {
         if let Some(r) = self.panes.get(&id) {
             r.halt.send_replace(true);
@@ -200,7 +276,7 @@ impl Controller {
     }
     fn input(&self, id: PaneId, op: Op) -> Result<()> {
         let r = self.route(id)?;
-        if r.graphical != matches!(&op, Op::Rdp(_)) {
+        if r.graphical != matches!(&op, Op::Rdp(_) | Op::RdpResize { .. }) {
             bail!("Неверный тип ввода / Wrong input type for this pane");
         }
         if !r.ready.load(Ordering::Acquire) {
@@ -258,6 +334,7 @@ impl Controller {
                 "Interactive login is only available for SSH."
             ));
         }
+        let ssh = meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh);
         let graphical = meta.as_ref().is_some_and(|p| p.protocol == Protocol::Rdp);
         if graphical && self.panes.values().filter(|r| r.graphical).count() >= 4 {
             bail!(lang.text(
@@ -305,6 +382,7 @@ impl Controller {
         self.panes.insert(
             id,
             Route {
+                ssh,
                 graphical,
                 tx,
                 halt,
@@ -339,6 +417,121 @@ impl Controller {
     }
     fn command(&mut self, rt: &Runtime, c: Command) -> Result<()> {
         match c {
+            Command::SaveKeys(text) => {
+                let (result, record) = {
+                    let mut store = guard(&self.store)?;
+                    let result = store.save_keys(&text);
+                    let record = if matches!(&result, Err(portico_profiles::Error::ChangedOnDisk)) {
+                        None
+                    } else {
+                        store.keys()
+                    };
+                    (result, record)
+                };
+                if let Err(e) = result {
+                    self.bus.send(Event::Notice(e.to_string()))?;
+                }
+                self.bus.send(Event::Keys(record))
+            }
+            Command::SaveLayout(text) => {
+                use portico_profiles::Error;
+                let result = guard(&self.store).and_then(|mut store| {
+                    let expected = self.layout.as_deref().ok_or(Error::InvalidStore)?;
+                    store.save_layout_checked(&text, expected)?;
+                    if store.layout_record().as_deref() != Some(text.as_str()) {
+                        return Err(Error::ChangedOnDisk.into());
+                    }
+                    Ok(())
+                });
+                if let Err(e) = &result {
+                    self.bus.send(Event::Notice(e.to_string()))?;
+                } else {
+                    self.layout = Some(text);
+                }
+                self.bus.send(Event::LayoutSaved(result.is_ok()))
+            }
+            Command::SaveForwards(text) => {
+                use portico_profiles::Error;
+                let result = guard(&self.store).and_then(|mut store| {
+                    let expected = self.forwards.as_deref().ok_or(Error::InvalidStore)?;
+                    let saved = store.save_forwards_checked(&text, expected);
+                    // Do not adopt a different (possibly auto-starting) rule
+                    // from an external edit, even after a refused command.
+                    let confirmed = if saved.is_ok() {
+                        text.as_str()
+                    } else {
+                        expected
+                    };
+                    if matches!(saved, Err(Error::ChangedOnDisk))
+                        || store.forward_record().as_deref() != Some(confirmed)
+                    {
+                        return Err(Error::ChangedOnDisk.into());
+                    }
+                    Ok(saved)
+                });
+                let error = match result {
+                    Ok(Ok(())) => {
+                        self.forwards = Some(text);
+                        None
+                    }
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => {
+                        self.forwards = None;
+                        Some(e.to_string())
+                    }
+                };
+                if let Some(message) = error {
+                    self.bus.send(Event::Notice(message))?;
+                }
+                self.bus.send(forward_reply(&self.forwards))
+            }
+            Command::ListRdpPins => {
+                let rows = guard(&self.store)?.rdp_pins();
+                match rows {
+                    Ok(rows) => self.bus.send(pin_list(&rows)),
+                    Err(e) => {
+                        self.bus.send(Event::Notice(e.to_string()))?;
+                        self.bus.send(Event::RdpPins(None))
+                    }
+                }
+            }
+            Command::ForgetRdpPin {
+                host,
+                port,
+                fingerprint,
+            } => {
+                // The store refuses a stale row, a missing row and a malformed
+                // fingerprint on its own. The window only proposes; the record
+                // that comes back is what the store holds now, so a refused
+                // revoke re-renders the same rows instead of a stale list.
+                let (result, record) = {
+                    let mut store = guard(&self.store)?;
+                    let result = store.forget_rdp_pin(&host, port, &fingerprint);
+                    (result, store.rdp_pins())
+                };
+                if let Err(e) = result {
+                    self.bus.send(Event::Notice(e.to_string()))?;
+                }
+                self.bus
+                    .send(record.map_or(Event::RdpPins(None), |rows| pin_list(&rows)))
+            }
+            Command::RdpShareStatus { request, profile } => {
+                self.share_reply(request, profile, |_, _| Ok(()))
+            }
+            Command::SetRdpShare {
+                request,
+                profile,
+                root,
+            } => self.share_reply(request, profile, |store, id| {
+                // Re-selecting the same canonical folder must not rewrite the grant.
+                match (std::fs::canonicalize(&root), store.rdp_share(id)) {
+                    (Ok(picked), Ok(Some(kept))) if kept == picked => Ok(()),
+                    _ => Ok(store.set_rdp_share(id, &root)?),
+                }
+            }),
+            Command::ClearRdpShare { request, profile } => {
+                self.share_reply(request, profile, |store, id| Ok(store.clear_rdp_share(id)?))
+            }
             Command::Interchange(op) => self.importer.handle(rt, &self.bus, &self.store, op),
             Command::OpenLocal { pane, cols, rows } => {
                 self.opening(rt, pane, Requested::Local, cols, rows)
@@ -388,6 +581,30 @@ impl Controller {
                 Ok(())
             }
             Command::RdpInput { pane, events } => self.input(pane, Op::Rdp(events)),
+            Command::RdpResize {
+                pane,
+                width,
+                height,
+            } => self.input(pane, Op::RdpResize { width, height }),
+            Command::Mux {
+                pane,
+                epoch,
+                request,
+            } => {
+                if !self.route(pane)?.ssh {
+                    bail!("Только SSH / SSH only");
+                }
+                if self.input(pane, Op::Mux(epoch, request)).is_err() {
+                    self.bus.send(Event::Mux {
+                        pane,
+                        epoch,
+                        reply: portico_model::mux::Reply::Error(
+                            "Очередь SSH занята / SSH queue busy".into(),
+                        ),
+                    })?;
+                }
+                Ok(())
+            }
             Command::Input { pane, bytes } => self.input(pane, Op::Input(bytes)),
             Command::Resize { pane, cols, rows } => {
                 let size = TerminalSize::new(cols, rows)?;
@@ -462,9 +679,19 @@ impl Controller {
             Command::CheckText { pane, doc, text } => {
                 self.files(pane, FileOp::CheckText { doc, text })
             }
-            Command::SaveText { pane, doc, text } => {
-                self.files(pane, FileOp::SaveText { doc, text })
-            }
+            Command::SaveText {
+                pane,
+                doc,
+                text,
+                encoding,
+            } => self.files(
+                pane,
+                FileOp::SaveText {
+                    doc,
+                    text,
+                    encoding,
+                },
+            ),
             Command::ForgetText { pane, doc } => self.files(pane, FileOp::ForgetText(doc)),
             Command::Upload { pane, dir, local } => self.files(pane, FileOp::Upload { dir, local }),
             Command::Download {
@@ -473,12 +700,63 @@ impl Controller {
                 name,
                 local,
             } => self.files(pane, FileOp::Download { dir, name, local }),
+            Command::PauseTransfer {
+                pane,
+                transfer,
+                paused,
+            } => self.files(pane, FileOp::Pause(transfer, paused)),
+            Command::CancelTransfer { pane, transfer } => {
+                self.files(pane, FileOp::Cancel(transfer))
+            }
             Command::Delete {
                 pane,
                 dir,
                 name,
                 is_dir,
             } => self.files(pane, FileOp::Delete { dir, name, is_dir }),
+            Command::Chmod {
+                pane,
+                dir,
+                name,
+                shown,
+                requested,
+            } => self.files(
+                pane,
+                FileOp::Chmod {
+                    dir,
+                    name,
+                    shown,
+                    requested,
+                },
+            ),
+            Command::CompareDirs {
+                pane,
+                request,
+                path,
+                local,
+            } => self.files(
+                pane,
+                FileOp::Compare {
+                    request,
+                    path,
+                    local,
+                },
+            ),
+            Command::SyncLocal {
+                pane,
+                request,
+                path,
+                local,
+                names,
+            } => self.files(
+                pane,
+                FileOp::Sync {
+                    request,
+                    path,
+                    local,
+                    names,
+                },
+            ),
             c => {
                 let (mut result, snap) = {
                     let mut s = guard(&self.store)?;
@@ -486,8 +764,6 @@ impl Controller {
                         Command::SaveMacro { name, body } => s.save_macro(name, body).map(|_| ()),
                         Command::DeleteMacro(id) => s.remove_macro(&id),
                         Command::SaveSettings(v) => s.save_settings(v),
-                        Command::SaveLayout(text) => s.save_layout(&text),
-                        Command::SaveForwards(text) => s.save_forwards(&text),
                         Command::SaveProfile { draft, password } => {
                             s.save_profile(draft, password).map(|_| ())
                         }

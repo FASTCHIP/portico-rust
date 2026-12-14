@@ -9,7 +9,7 @@ publish = false
 
 [features]
 default = []
-desktop-session = ["dep:portico-model", "dep:ironrdp-blocking", "dep:ironrdp-connector", "dep:ironrdp-session", "dep:ironrdp-graphics", "dep:picky-asn1-der", "dep:picky-asn1-x509", "dep:ring"]
+desktop-session = ["dep:ironrdp-svc", "dep:portico-model", "dep:ironrdp-blocking", "dep:ironrdp-connector", "dep:ironrdp-session", "dep:ironrdp-graphics", "dep:ironrdp-dvc", "dep:ironrdp-displaycontrol", "dep:picky-asn1-der", "dep:picky-asn1-x509", "dep:ring"]
 
 [dependencies]
 portico-model = {path="../portico-model", optional=true}
@@ -17,6 +17,9 @@ ironrdp-blocking = {version="=0.12.0", optional=true}
 ironrdp-connector = {version="=0.12.0", optional=true}
 ironrdp-session = {version="=0.13.0", optional=true}
 ironrdp-graphics = {version="=0.11.0", optional=true}
+ironrdp-dvc = {version="=0.10.0", optional=true}
+ironrdp-svc = {version="=0.10.0", optional=true}
+ironrdp-displaycontrol = {version="=0.10.0", optional=true}
 picky-asn1-der = {version="=0.5.8", optional=true}
 picky-asn1-x509 = {version="=0.16.0", optional=true}
 ring = {version="=0.17.14", optional=true}

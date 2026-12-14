@@ -132,6 +132,9 @@ async fn cancelled_read_closes_handle_and_check_permission_failure_is_not_a_matc
     assert_eq!(s.line(), "false 1");
     assert_eq!(stats(&mut s), [3, 3, 0]);
     s.command(b"edit-deny\n");
+    // The control pipe and SFTP are independent. Wait for the next reply on
+    // that pipe so the denial is in effect before the first metadata check.
+    assert_eq!(stats(&mut s), [3, 3, 0]);
     assert!(matches!(
         ch.check_text(&original).await,
         Err(Error::Sftp(_))
@@ -319,7 +322,7 @@ async fn save_refuses_setuid_oversize_and_foreign_snapshots() {
 /// being silently replaced.
 #[tokio::test]
 async fn cp1251_document_roundtrips_byte_exactly() {
-    let (_s, session) = start().await;
+    let (mut s, session) = start().await;
     let mut ch = session.open_sftp(Default::default()).await.unwrap();
     let mut snap = ch.open_text("/bad.txt").await.unwrap();
     assert_eq!(snap.text(), "я");
@@ -331,10 +334,19 @@ async fn cp1251_document_roundtrips_byte_exactly() {
     assert_eq!(ch.save_text(&mut snap, "\u{98}\n").await.unwrap(), 2);
     assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Unchanged);
     assert_eq!(ch.open_text("/bad.txt").await.unwrap().text(), "\u{98}\n");
+    // "🙂" is not a control character, it simply has no cp1251 byte, so the
+    // refusal must say exactly that instead of blaming the text itself, and it
+    // must not create a staging file either.
+    let before = save_stats(&mut s);
     assert!(matches!(
         ch.save_text(&mut snap, "тест \u{1f642}").await,
-        Err(Error::NotText)
+        Err(Error::Unencodable)
     ));
+    assert_eq!(
+        save_stats(&mut s),
+        before,
+        "a refused transcode may not stage"
+    );
     ch.close().await.unwrap();
     session.close().await.unwrap();
 }

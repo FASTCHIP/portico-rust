@@ -3881,6 +3881,7 @@ name = "portico-app"
 version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "portico-desktop",
  "portico-model",
  "portico-profiles",
@@ -3937,9 +3938,12 @@ dependencies = [
  "ironrdp-blocking",
  "ironrdp-connector",
  "ironrdp-core",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-session",
+ "ironrdp-svc",
  "picky-asn1-der",
  "picky-asn1-x509",
  "portico-model",
@@ -3952,6 +3956,8 @@ dependencies = [
 name = "portico-ssh"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "portico-model",
+ "ring",
  "russh",
  "russh-sftp",
  "sha2",

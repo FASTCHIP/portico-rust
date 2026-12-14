@@ -4,6 +4,7 @@ fn entry(n: &str, dir: bool) -> Entry {
         name: n.into(),
         is_dir: dir,
         size: None,
+        mode: None,
     }
 }
 fn tree() -> Sftp {

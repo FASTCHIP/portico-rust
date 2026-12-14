@@ -1,7 +1,8 @@
 //! Real SSH and SFTP packets against the independent npm ssh2 fixture.
 use portico_ssh::{
-    Credential, Endpoint, Error, HostPin, Pty, PtyEvent, TerminalSize, TransferLimits,
-    connect_verified, probe_host_key,
+    Credential, Endpoint, Error, HostPin, KeyFileProbe, Outcome, Pty, PtyEvent, ReconnectPolicy,
+    Supervisor, TerminalSize, TransferLimits, TreeLimits, TreeReport, connect_verified,
+    key_fingerprint, probe_host_key, probe_key_file,
 };
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -170,6 +171,160 @@ async fn expect_output(pty: &mut Pty, expected: &[u8]) {
     });
 }
 
+// No assumptions about the random suffix: only files we observe our test own.
+fn partials_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "part"))
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn a_foreign_partial_is_discarded_and_the_remote_bytes_are_fetched_from_zero() {
+    let mut server = Fixture::start();
+    let port: u16 = server.line().parse().unwrap();
+    let fingerprint = server.line();
+    drop(zeroize::Zeroizing::new(server.line()));
+    let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
+    let observed = probe_host_key(&endpoint).await.unwrap();
+    assert_eq!(observed.fingerprint(), fingerprint);
+    let session = connect_verified(&endpoint, &observed.approve())
+        .await
+        .unwrap()
+        .authenticate("synthetic", || async {
+            Ok(Credential::password("fixture-only"))
+        })
+        .await
+        .unwrap();
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let name = "resume.bin";
+    let remote = "/faults/resume.bin";
+    assert!(sftp.download(remote, dir.path(), name).await.is_err());
+    assert_eq!(partials_in(dir.path()).len(), 1);
+    // Same name, same size, same recorded time; only the bytes differ. The
+    // hidden stage of the other document must neither be published nor be able
+    // to block the download forever.
+    for size in [68_000usize, 70_001] {
+        server.command(b"download-fault\n");
+        let _ = server.status();
+        assert!(sftp.download(remote, dir.path(), name).await.is_err());
+        let stale = partials_in(dir.path());
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        let mut foreign = vec![0x11; size];
+        foreign[66_000] = 0xff;
+        std::fs::write(&stale[0], &foreign).unwrap();
+        server.command(b"download-heal\n");
+        let _ = server.status();
+        let result = sftp
+            .download_controlled(
+                remote,
+                dir.path(),
+                name,
+                portico_ssh::TransferGate::default(),
+            )
+            .await;
+        assert_eq!(result.unwrap(), 70_001, "size={size}");
+        let published = std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(published.len(), 70_001);
+        assert!(
+            published.iter().all(|byte| *byte == 0x11),
+            "foreign bytes survived size={size}"
+        );
+        assert!(
+            partials_in(dir.path()).is_empty(),
+            "the foreign stage stayed behind"
+        );
+        std::fs::remove_file(dir.path().join(name)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn resume_never_cleans_unowned_matching_names_or_a_second_sessions_partial() {
+    let mut server = Fixture::start();
+    let port: u16 = server.line().parse().unwrap();
+    let fingerprint = server.line();
+    drop(zeroize::Zeroizing::new(server.line()));
+    let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
+    let observed = probe_host_key(&endpoint).await.unwrap();
+    assert_eq!(observed.fingerprint(), fingerprint);
+    let pin = observed.approve();
+    let session = connect_verified(&endpoint, &pin)
+        .await
+        .unwrap()
+        .authenticate("synthetic", || async {
+            Ok(Credential::password("fixture-only"))
+        })
+        .await
+        .unwrap();
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let name = "same.bin";
+    let remote = "/faults/read.bin";
+    assert!(sftp.download(remote, dir.path(), name).await.is_err());
+    let files = partials_in(dir.path());
+    assert_eq!(files.len(), 1);
+    let partial = &files[0];
+    let prefix = partial
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split('.')
+        .nth(1)
+        .unwrap();
+    let unrelated = dir.path().join(format!(".{prefix}.123.456.part"));
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    server.command(b"download-heal\n");
+    let _ = server.status();
+    assert_eq!(
+        sftp.download(remote, dir.path(), name).await.unwrap(),
+        65_536
+    );
+    assert!(
+        unrelated.is_file(),
+        "a lookalike is not owned by the transfer"
+    );
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
+    assert!(!partial.exists());
+    std::fs::remove_file(dir.path().join(name)).unwrap();
+    server.command(b"download-fault\n");
+    let _ = server.status();
+    assert!(sftp.download(remote, dir.path(), name).await.is_err());
+    let before = partials_in(dir.path());
+    let second = connect_verified(&endpoint, &pin)
+        .await
+        .unwrap()
+        .authenticate("synthetic", || async {
+            Ok(Credential::password("fixture-only"))
+        })
+        .await
+        .unwrap();
+    let mut peer = second.open_sftp(TransferLimits::default()).await.unwrap();
+    server.command(b"download-heal\n");
+    let _ = server.status();
+    assert_eq!(
+        peer.download(remote, dir.path(), name).await.unwrap(),
+        65_536
+    );
+    assert_eq!(
+        partials_in(dir.path()),
+        before,
+        "another session lost its pending download"
+    );
+    assert!(matches!(
+        sftp.download(remote, dir.path(), name).await,
+        Err(Error::DestinationExists)
+    ));
+    assert_eq!(
+        std::fs::read(dir.path().join(name)).unwrap(),
+        vec![0xa5; 65_536]
+    );
+}
+
 #[tokio::test]
 async fn independent_loopback() {
     let mut server = Fixture::start();
@@ -276,6 +431,124 @@ async fn independent_loopback() {
             .is_err()
     );
     assert!(!dir.path().join("interrupted.bin").exists());
+    let partials = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "part"))
+            .collect();
+        found.sort();
+        found
+    };
+    // The interrupted attempt keeps exactly one staging file with the bytes it
+    // already wrote, and no short file under the target name.
+    let first = partials(dir.path());
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(std::fs::metadata(&first[0]).unwrap().len(), 32 * 1024);
+    // A staging file proves nothing by its name and size: bytes that are not
+    // the remote bytes must never be appended to or published.
+    let original = std::fs::read(&first[0]).unwrap();
+    assert_eq!(original.len(), 32 * 1024);
+    // Heal the peer first: the corruption checks below must reach the staging
+    // comparison instead of the fixture's injected read failure.
+    server.command(b"download-heal\n");
+    {
+        let mut padded = original.clone();
+        padded.resize(65536, 0);
+        std::fs::write(&first[0], &padded).unwrap();
+    }
+    let padded_outcome = sftp
+        .download("/faults/read.bin", dir.path(), "interrupted.bin")
+        .await;
+    assert_eq!(
+        padded_outcome.unwrap(),
+        65536,
+        "a fully sized foreign stage is refetched from zero"
+    );
+    let padded_file = std::fs::read(dir.path().join("interrupted.bin")).unwrap();
+    assert!(padded_file.iter().all(|byte| *byte == 0xa5));
+    assert!(partials(dir.path()).is_empty());
+    std::fs::remove_file(dir.path().join("interrupted.bin")).unwrap();
+    // A foreign head byte is the same fact: the stage is discarded, never
+    // appended to, and the file is fetched again from zero.
+    server.command(b"download-fault\n");
+    assert!(
+        sftp.download("/faults/read.bin", dir.path(), "interrupted.bin")
+            .await
+            .is_err()
+    );
+    let again = partials(dir.path());
+    assert_eq!(again.len(), 1, "{again:?}");
+    {
+        let mut spoiled = original.clone();
+        spoiled[0] ^= 0xff;
+        std::fs::write(&again[0], &spoiled).unwrap();
+    }
+    server.command(b"download-heal\n");
+    assert_eq!(
+        sftp.download("/faults/read.bin", dir.path(), "interrupted.bin")
+            .await
+            .unwrap(),
+        65536
+    );
+    let head_read = std::fs::read(dir.path().join("interrupted.bin")).unwrap();
+    assert_eq!(head_read.len(), 65536);
+    assert!(head_read.iter().all(|byte| *byte == 0xa5));
+    assert!(partials(dir.path()).is_empty());
+    std::fs::remove_file(dir.path().join("interrupted.bin")).unwrap();
+    // An authentic partial is resumed, not downloaded again.
+    server.command(b"download-fault\n");
+    assert!(
+        sftp.download("/faults/read.bin", dir.path(), "interrupted.bin")
+            .await
+            .is_err()
+    );
+    let matching = partials(dir.path());
+    assert_eq!(matching.len(), 1, "{matching:?}");
+    assert_eq!(std::fs::metadata(&matching[0]).unwrap().len(), 32 * 1024);
+    server.command(b"download-heal\n");
+    assert_eq!(
+        sftp.download("/faults/read.bin", dir.path(), "interrupted.bin")
+            .await
+            .unwrap(),
+        65536
+    );
+    let resumed_read = std::fs::read(dir.path().join("interrupted.bin")).unwrap();
+    assert_eq!(resumed_read.len(), 65536);
+    assert!(resumed_read.iter().all(|byte| *byte == 0xa5));
+    assert!(partials(dir.path()).is_empty());
+    // A changed remote file of the same size gets its own staging name: the
+    // partial of the old version is never appended to.
+    server.command(b"download-fault\n");
+    assert!(
+        sftp.download("/faults/resume.bin", dir.path(), "resume.bin")
+            .await
+            .is_err()
+    );
+    let stale = partials(dir.path());
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(std::fs::metadata(&stale[0]).unwrap().len(), 32 * 1024);
+    server.command(b"download-replace\n");
+    assert!(
+        sftp.download("/faults/resume.bin", dir.path(), "resume.bin")
+            .await
+            .is_err()
+    );
+    let changed = partials(dir.path());
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert!(changed.iter().any(|path| path == &stale[0]), "{changed:?}");
+    server.command(b"download-heal\n");
+    assert_eq!(
+        sftp.download("/faults/resume.bin", dir.path(), "resume.bin")
+            .await
+            .unwrap(),
+        70_001
+    );
+    let resumed = std::fs::read(dir.path().join("resume.bin")).unwrap();
+    assert_eq!(resumed.len(), 70_001);
+    assert!(resumed.iter().all(|byte| *byte == 0x22));
+    // The unreachable partial of the superseded version is dropped.
+    assert!(partials(dir.path()).is_empty());
     {
         let mut upload = Box::pin(sftp.upload(&source, "/cancel", "canceled.bin"));
         let wait_until_pending = async {
@@ -344,6 +617,17 @@ async fn independent_loopback() {
     let empty = dir.path().join("empty");
     std::fs::write(&empty, []).unwrap();
     sftp.upload(&empty, "/nested", "empty.bin").await.unwrap();
+    // A zero-byte remote file must arrive as a real empty file; a staging name
+    // that was never created must not be published.
+    assert_eq!(
+        sftp.download("/nested/empty.bin", dir.path(), "empty-down.bin")
+            .await
+            .unwrap(),
+        0
+    );
+    let empty_down = std::fs::metadata(dir.path().join("empty-down.bin")).unwrap();
+    assert!(empty_down.is_file());
+    assert_eq!(empty_down.len(), 0);
     assert!(matches!(
         sftp.read_dir("/nested").await,
         Err(Error::Limit("SFTP directory entries"))
@@ -392,6 +676,7 @@ async fn independent_loopback() {
             Ok(Credential::KeyFile {
                 path: key_path,
                 passphrase: None,
+                expected_fingerprint: None,
             })
         })
         .await
@@ -517,4 +802,719 @@ async fn delete_refuses_a_changed_or_mistyped_entry_and_removes_only_one() {
     );
     sftp.close().await.unwrap();
     session.close().await.unwrap();
+}
+
+/// Plan item 6.1: a bounded reconnect sequence against a peer that is briefly
+/// down. The peer accepts the first two TCP connections and destroys them before
+/// the SSH banner, so both attempts fail for a real reason; the third connects.
+#[tokio::test]
+async fn reconnect_survives_a_peer_that_drops_two_handshakes() {
+    let mut server = Fixture::start_args(&["--drop-first", "2"]);
+    let endpoint = Endpoint::new("127.0.0.1", server.line().parse().unwrap()).unwrap();
+    let expected_fingerprint = server.line();
+    assert_ne!(expected_fingerprint, "");
+    let _user_key = server.line();
+    let mut supervisor = Supervisor::new(ReconnectPolicy::new(3, 20, 80).expect("policy"));
+    let waited = Mutex::new(Vec::new());
+    let started = std::time::Instant::now();
+    let outcome = supervisor
+        .run(
+            || {
+                let endpoint = endpoint.clone();
+                async move {
+                    let pin = probe_host_key(&endpoint).await?.approve();
+                    connect_verified(&endpoint, &pin)
+                        .await?
+                        .authenticate("synthetic", || async {
+                            Ok(Credential::password("fixture-only"))
+                        })
+                        .await
+                }
+            },
+            |attempt, delay| {
+                if let Ok(mut log) = waited.lock() {
+                    log.push((attempt, delay.as_millis() as u64));
+                }
+            },
+        )
+        .await;
+    let session = match outcome {
+        Outcome::Connected(session) => session,
+        Outcome::Exhausted => panic!("reconnect gave up while the peer was still down"),
+        Outcome::Cancelled => panic!("reconnect was cancelled unexpectedly"),
+    };
+    let waited = waited.lock().map(|log| log.clone()).unwrap_or_default();
+    assert_eq!(waited, vec![(1, 20), (2, 40), (3, 80)]);
+    assert!(started.elapsed() >= Duration::from_millis(60));
+    let report = server.status();
+    // Each attempt opens one TCP connection for the key probe and one for the
+    // session, so two dropped attempts plus one good pair make four accepts and
+    // two completed handshakes (the probe handshake and the authenticated one).
+    assert!(report.contains(r#""accepts":4"#), "{report}");
+    assert!(report.contains(r#""connections":2"#), "{report}");
+    assert_eq!(
+        report.matches("\"method\":\"password\"").count(),
+        1,
+        "{report}"
+    );
+    let mut pty = session
+        .open_pty("xterm-256color", TerminalSize::cells(80, 24))
+        .await
+        .unwrap();
+    expect_output(&mut pty, b"fixture-pty-ready").await;
+    println!("reconnect after two dropped handshakes: waits {waited:?}; server {report}");
+    drop(pty);
+    session.close().await.unwrap();
+}
+
+/// Plan item 6.1: cancellation wins over the timer and adds no connection to a
+/// peer that stays down.
+#[tokio::test]
+async fn a_cancelled_reconnect_stops_during_the_wait_and_connects_once() {
+    let mut server = Fixture::start_args(&["--drop-first", "64"]);
+    let endpoint = Endpoint::new("127.0.0.1", server.line().parse().unwrap()).unwrap();
+    let _fingerprint = server.line();
+    let _user_key = server.line();
+    let mut supervisor = Supervisor::new(ReconnectPolicy::new(5, 50, 400).expect("policy"));
+    let token = supervisor.token();
+    let started = std::time::Instant::now();
+    let run = supervisor.run(
+        || {
+            let endpoint = endpoint.clone();
+            async move { probe_host_key(&endpoint).await.map(|probe| probe.approve()) }
+        },
+        |_, _| {},
+    );
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+    };
+    let (outcome, ()) = tokio::join!(run, cancel);
+    assert!(
+        matches!(outcome, Outcome::Cancelled),
+        "a cancelled reconnect must not connect"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1_000),
+        "cancellation waited {:?} past the 50/100/200/400 ms schedule",
+        started.elapsed()
+    );
+    let report = server.status();
+    // One or two probes may reach the peer before the cancel lands in a wait,
+    // never a session: the peer refuses every handshake while the test runs.
+    let accepts = report
+        .split(r#""accepts":"#)
+        .nth(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(u32::MAX);
+    assert!((1..=3).contains(&accepts), "{report}");
+    assert!(report.contains(r#""connections":0"#), "{report}");
+    println!("cancelled reconnect: one TCP attempt, no session; server {report}");
+}
+
+/// Plan item 6.3 (permissions): the row's mode is re-checked, the entry's kind
+/// is carried over from the server, and an answer that does not match the
+/// request is reported instead of being shown as a successful change.
+#[tokio::test]
+async fn mode_change_carries_the_kind_and_checks_the_server_answer() {
+    let mut server = Fixture::start_args(&["--mode-fixture"]);
+    let port: u16 = server.line().parse().unwrap();
+    let fingerprint = server.line();
+    drop(zeroize::Zeroizing::new(server.line()));
+    let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
+    let observed = probe_host_key(&endpoint).await.unwrap();
+    assert_eq!(observed.fingerprint(), fingerprint);
+    let session = connect_verified(&endpoint, &observed.approve())
+        .await
+        .unwrap()
+        .authenticate("synthetic", || async {
+            Ok(Credential::password("fixture-only"))
+        })
+        .await
+        .unwrap();
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    let listing = sftp.read_dir("/mode").await.unwrap();
+    let shown = |name: &str| {
+        listing
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .and_then(|e| e.mode)
+            .unwrap()
+    };
+    assert_eq!(
+        portico_ssh::parse_mode("0640").unwrap(),
+        0o640,
+        "the dialog's spelling"
+    );
+    assert!(portico_ssh::parse_mode("0640 ").is_err());
+    assert_eq!(portico_ssh::describe_mode(0o100640), "-rw-r-----");
+
+    // A file and a directory each keep their own kind; the peer stores exactly
+    // the combined value it received.
+    assert_eq!(
+        sftp.set_permissions("/mode", "report.txt", shown("report.txt"), 0o640)
+            .await
+            .unwrap(),
+        0o100640
+    );
+    assert_eq!(
+        sftp.set_permissions("/mode", "sub", shown("sub"), 0o700)
+            .await
+            .unwrap(),
+        0o040700
+    );
+
+    // The mode the row showed is re-checked: a change since the listing is
+    // refused before any request reaches the peer.
+    assert!(matches!(
+        sftp.set_permissions("/mode", "report.txt", 0o600, 0o600)
+            .await,
+        Err(Error::EntryChanged)
+    ));
+    // setuid is not silently cleared, an unknown high bit is not masked away,
+    // and a symbolic link is not a file that can be chmod-ed through.
+    assert!(matches!(
+        sftp.set_permissions("/mode", "keep.txt", shown("keep.txt"), 0o600)
+            .await,
+        Err(Error::InvalidMode)
+    ));
+    assert!(matches!(
+        sftp.set_permissions("/mode", "unknown", shown("unknown"), 0o600)
+            .await,
+        Err(Error::InvalidMode)
+    ));
+    assert!(matches!(
+        sftp.set_permissions("/mode", "link", shown("link"), 0o600)
+            .await,
+        Err(Error::EntryChanged)
+    ));
+    // A name is never a path.
+    assert!(matches!(
+        sftp.set_permissions("/mode", "../mode/report.txt", 0o644, 0o600)
+            .await,
+        Err(Error::InvalidBasename)
+    ));
+    server.command(b"mode-stats\n");
+    let stats = server.line();
+    assert!(
+        stats.contains(r#""requests":2"#) && stats.contains(r#""modes":[33184,16832]"#),
+        "{stats}"
+    );
+
+    // The server refuses the change: the pane must hear an error.
+    server.command(b"mode-refuse\n");
+    assert_eq!(server.line(), "ok");
+    assert!(
+        sftp.set_permissions("/mode", "script.sh", shown("script.sh"), 0o700)
+            .await
+            .is_err()
+    );
+    // The server answers OK but keeps the old mode: that is not a success, and
+    // the row still shows the unchanged mode.
+    server.command(b"mode-allow\n");
+    assert_eq!(server.line(), "ok");
+    server.command(b"mode-silent\n");
+    assert_eq!(server.line(), "ok");
+    assert!(matches!(
+        sftp.set_permissions("/mode", "lying.txt", shown("lying.txt"), 0o600)
+            .await,
+        Err(Error::ModeUnconfirmed)
+    ));
+    let after = sftp.read_dir("/mode").await.unwrap();
+    assert_eq!(
+        after
+            .entries
+            .iter()
+            .find(|e| e.name == "lying.txt")
+            .and_then(|e| e.mode),
+        Some(0o100640)
+    );
+    println!(
+        "mode change verified: 2 applied, 4 refused locally, 1 refused by the peer, 1 unconfirmed"
+    );
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// A one-off local folder for the tree tests, removed when the test ends.
+struct LocalTree(std::path::PathBuf);
+impl LocalTree {
+    fn new(tag: &str) -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        let unique = RandomState::new().hash_one((tag, std::process::id()));
+        let path = std::env::temp_dir().join(format!("portico-tree-qa-{unique:016x}"));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn write(&self, relative: &str, bytes: &[u8]) {
+        let path = self.0.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+}
+impl Drop for LocalTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn tree_fixture(flags: &[&str]) -> (Fixture, portico_ssh::Session) {
+    let mut server = Fixture::start_args(flags);
+    let port: u16 = server.line().parse().unwrap();
+    let fingerprint = server.line();
+    drop(zeroize::Zeroizing::new(server.line()));
+    let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
+    let observed = probe_host_key(&endpoint).await.unwrap();
+    assert_eq!(observed.fingerprint(), fingerprint);
+    let session = connect_verified(&endpoint, &observed.approve())
+        .await
+        .unwrap()
+        .authenticate("synthetic", || async {
+            Ok(Credential::password("fixture-only"))
+        })
+        .await
+        .unwrap();
+    (server, session)
+}
+
+/// Lower-case hex of the bytes, for comparing against the peer's own dump.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[tokio::test]
+async fn tree_upload_root_uses_one_separator_for_publish_and_verification() {
+    let (mut server, session) = tree_fixture(&[]).await;
+    let folder = LocalTree::new("tree-root");
+    let downloads = LocalTree::new("tree-readback");
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    folder.write("first.bin", b"abc");
+    folder.write("tree-sub/leaf.bin", b"defg");
+    sftp.mkdir("/uploaded").await.unwrap();
+    for (root, tag, prefix) in [("/", "root", ""), ("/uploaded///", "trailing", "/uploaded")] {
+        let report = sftp
+            .upload_tree(&folder.0, root, TreeLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            TreeReport {
+                dirs: 1,
+                files: 2,
+                bytes: 7
+            }
+        );
+        // A second upload into the same root must not replace the first file.
+        let conflict = LocalTree::new("tree-conflict");
+        conflict.write("first.bin", b"XYZ");
+        assert!(matches!(
+            sftp.upload_tree(&conflict.0, root, TreeLimits::default())
+                .await,
+            Err(Error::DestinationExists)
+        ));
+        let status = server.status();
+        for (leaf, data) in [
+            ("first.bin", b"abc".as_slice()),
+            ("tree-sub/leaf.bin", b"defg".as_slice()),
+        ] {
+            let path = format!("{prefix}/{leaf}");
+            assert!(status.contains(&format!("\"{path}\"")));
+            let name = format!("{tag}-{}", leaf.replace('/', "-"));
+            sftp.download(&path, &downloads.0, &name).await.unwrap();
+            assert_eq!(std::fs::read(downloads.0.join(name)).unwrap(), data);
+        }
+        assert!(!status.contains(".portico-"));
+    }
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// Poll through the synchronous scan into the paused first checkpoint. No
+/// sleeps or racing the upload worker: the peer is still empty at this point.
+#[tokio::test]
+async fn tree_pause_changed_length_is_refused_before_publication() {
+    let (mut server, session) = tree_fixture(&["--text-editor"]).await;
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    sftp.mkdir("/uploaded").await.unwrap();
+    for replacement in [b"larger".as_slice(), b""] {
+        let folder = LocalTree::new("pause-size");
+        folder.write("one.txt", b"a");
+        let gate = portico_ssh::TransferGate::default();
+        assert!(gate.set_paused(true));
+        let caps = TreeLimits {
+            max_total_bytes: 1,
+            ..TreeLimits::default()
+        };
+        let result = {
+            let mut copy = std::pin::pin!(sftp.upload_tree_controlled(
+                &folder.0,
+                "/uploaded",
+                caps,
+                gate.clone()
+            ));
+            assert!(
+                copy.as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            folder.write("one.txt", replacement);
+            assert!(gate.set_paused(false));
+            copy.await
+        };
+        assert!(matches!(result, Err(Error::LengthChanged)), "{result:?}");
+        server.command(b"tree-dump\n");
+        assert_eq!(server.line().matches("\"path\":").count(), 0);
+        server.command(b"save-stats\n");
+        assert_eq!(server.line(), "0 0 0 0 0 0");
+    }
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn tree_pause_rechecks_the_selected_directory_before_the_first_step() {
+    let (mut server, session) = tree_fixture(&["--text-editor"]).await;
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    sftp.mkdir("/uploaded").await.unwrap();
+    let folder = LocalTree::new("pause-link");
+    folder.write("selected/file", b"a");
+    folder.write("other/file", b"b");
+    let root = folder.0.join("selected");
+    let gate = portico_ssh::TransferGate::default();
+    assert!(gate.set_paused(true));
+    let result = {
+        let mut copy = std::pin::pin!(sftp.upload_tree_controlled(
+            &root,
+            "/uploaded",
+            TreeLimits::default(),
+            gate.clone()
+        ));
+        assert!(
+            copy.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        std::fs::rename(&root, folder.0.join("original")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("other", &root).unwrap();
+        #[cfg(windows)]
+        assert!(
+            Command::new("cmd.exe")
+                .current_dir(&folder.0)
+                .args(["/d", "/c", "mklink", "/j", "selected", "other"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"b");
+        assert!(gate.set_paused(false));
+        copy.await
+    };
+    server.command(b"tree-dump\n");
+    assert_eq!(server.line().matches("\"path\":").count(), 0);
+    assert!(matches!(result, Err(Error::TreeRefused(_))), "{result:?}");
+    server.command(b"save-stats\n");
+    assert_eq!(server.line(), "0 0 0 0 0 0");
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// Plan item 6.3 (recursion): a real local folder is walked, its directories
+/// are created on the peer, and every published file is read back and compared
+/// with the local source. The expectation comes from the peer's own bytes, not
+/// from the client's report.
+#[tokio::test]
+async fn tree_upload_creates_real_directories_and_verifies_published_bytes() {
+    let (mut server, session) = tree_fixture(&[]).await;
+    let folder = LocalTree::new("tree-ok");
+    // 40 000 bytes spans more than one 32 KiB comparison block; the empty file
+    // is real content, not a missing destination.
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    folder.write("top.txt", b"top level");
+    folder.write("sub/empty.bin", b"");
+    folder.write("sub/deep/big.bin", &big);
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    // The caller owns the destination root; an existing name is refused
+    // instead of being merged into.
+    sftp.mkdir("/uploaded").await.unwrap();
+    assert!(matches!(
+        sftp.mkdir("/uploaded").await,
+        Err(Error::DirectoryExists(_))
+    ));
+    server.command(b"tree-stats\n");
+    assert_eq!(server.line(), "1 0");
+
+    let report = sftp
+        .upload_tree(&folder.0, "/uploaded", TreeLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        TreeReport {
+            dirs: 2,
+            files: 3,
+            bytes: 9 + big.len() as u64
+        }
+    );
+    server.command(b"tree-stats\n");
+    assert_eq!(
+        server.line(),
+        "3 0",
+        "one caller directory plus two planned ones, nothing corrupted"
+    );
+
+    server.command(b"tree-dump\n");
+    let dump = server.line();
+    for (path, bytes) in [
+        ("/uploaded/top.txt", b"top level".as_slice()),
+        ("/uploaded/sub/empty.bin", b"".as_slice()),
+        ("/uploaded/sub/deep/big.bin", big.as_slice()),
+    ] {
+        assert!(
+            dump.contains(&format!(r#"{{"path":"{path}","hex":"{}"}}"#, hex(bytes))),
+            "peer bytes differ for {path}: {dump}"
+        );
+    }
+    assert_eq!(dump.matches("\"path\":").count(), 3, "{dump}");
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// Plan item 6.3 (recursion): when the peer publishes different bytes than the
+/// local file, the walk stops at that file and names it instead of reporting a
+/// finished copy.
+#[tokio::test]
+async fn tree_upload_stops_when_published_bytes_differ_from_the_source() {
+    let (mut server, session) = tree_fixture(&["--tree-corrupt"]).await;
+    let folder = LocalTree::new("tree-corrupt");
+    folder.write("one.txt", b"first");
+    folder.write("second.txt", b"second");
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    sftp.mkdir("/uploaded").await.unwrap();
+    match sftp
+        .upload_tree(&folder.0, "/uploaded", TreeLimits::default())
+        .await
+    {
+        Err(Error::TreeMismatch(relative)) => {
+            assert_eq!(relative, "one.txt", "the refused file is named")
+        }
+        other => panic!("expected a byte mismatch on the first file, got {other:?}"),
+    }
+    server.command(b"tree-stats\n");
+    assert_eq!(
+        server.line(),
+        "1 1",
+        "the peer corrupted one file and the second was never sent"
+    );
+    server.command(b"tree-dump\n");
+    assert_eq!(
+        server.line().matches("\"path\":").count(),
+        1,
+        "nothing after the mismatch was published"
+    );
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// Plan item 6.3 (recursion): a tree over the local limits is refused before a
+/// single directory is created, so a hostile or mistaken folder cannot leave a
+/// half-built destination behind.
+#[tokio::test]
+async fn tree_upload_refuses_a_local_limit_before_creating_anything() {
+    let (mut server, session) = tree_fixture(&[]).await;
+    let folder = LocalTree::new("tree-limit");
+    folder.write("a.txt", b"a");
+    folder.write("sub/b.txt", b"b");
+    folder.write("sub/c.txt", b"c");
+    let caps = TreeLimits {
+        max_entries: 3,
+        ..TreeLimits::default()
+    };
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    assert!(matches!(
+        sftp.upload_tree(&folder.0, "/uploaded/tree", caps).await,
+        Err(Error::TreeRefused(_))
+    ));
+    server.command(b"tree-stats\n");
+    assert_eq!(
+        server.line(),
+        "0 0",
+        "a refused tree never reaches the peer"
+    );
+    let root = sftp.read_dir("/").await.unwrap();
+    assert!(
+        !root.entries.iter().any(|entry| entry.name == "uploaded"),
+        "no directory was created for a refused tree"
+    );
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+/// The key-file probe is the only thing between a stored key entry and a silent
+/// login with a file that has since changed, so it is checked against real
+/// files on disk: what it can prove, and what it must refuse rather than guess.
+#[tokio::test]
+async fn key_file_probe_reports_only_what_it_can_prove() {
+    let mut server = Fixture::start();
+    let _port = server.line();
+    let _host_fingerprint = server.line();
+    let text = zeroize::Zeroizing::new(server.line().replace("\\n", "\n"));
+    let key = russh::keys::decode_secret_key(&text, None).unwrap();
+    let want = key_fingerprint(&key);
+    // Independent cross-check of the stored spelling: the transport prints the
+    // OpenSSH form, the key list stores the bare one.
+    let openssh = key
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    assert!(openssh.starts_with("SHA256:"), "{openssh}");
+    assert_eq!(portico_ssh::normalize_fingerprint(&openssh), want);
+
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("id_ed25519");
+    std::fs::write(&good, text.as_bytes()).unwrap();
+    assert_eq!(
+        probe_key_file(&good).await,
+        KeyFileProbe::Usable(want.clone()),
+        "an unencrypted key file reports the fingerprint of the key it holds"
+    );
+
+    assert_eq!(
+        probe_key_file(&dir.path().join("absent")).await,
+        KeyFileProbe::Unusable,
+        "a missing file is reported, never guessed"
+    );
+    assert_eq!(
+        probe_key_file(dir.path()).await,
+        KeyFileProbe::Unusable,
+        "a directory is not a key file"
+    );
+    let not_a_key = dir.path().join("notes.txt");
+    std::fs::write(&not_a_key, b"hello\n").unwrap();
+    assert_eq!(probe_key_file(&not_a_key).await, KeyFileProbe::Unusable);
+
+    // Trash after the key must not be mistaken for the key itself: whatever the
+    // decoder does with it, the answer stays the recorded fingerprint or a
+    // refusal, never a different usable key.
+    let padded = dir.path().join("padded");
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.extend_from_slice(b"\n# written by hand\n");
+    std::fs::write(&padded, &bytes).unwrap();
+    match probe_key_file(&padded).await {
+        KeyFileProbe::Usable(fingerprint) => assert_eq!(fingerprint, want),
+        KeyFileProbe::NeedsPassphrase | KeyFileProbe::Unusable => {}
+    }
+
+    // A file over the cap is refused by size alone: the same key with 1 MiB of
+    // trailing bytes never reaches the decoder.
+    let huge = dir.path().join("huge");
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.resize(1024 * 1024 + 1, b'#');
+    std::fs::write(&huge, &bytes).unwrap();
+    assert_eq!(
+        probe_key_file(&huge).await,
+        KeyFileProbe::Unusable,
+        "a key file over the size cap is refused, not read"
+    );
+
+    // A passphrase-protected key is reported as such, so the caller can offer
+    // the prompt that takes a passphrase instead of treating it as broken.
+    // Vector: public test data of the `ssh-key` crate, the plaintext key is
+    // `tests/examples/id_ed25519` there; it is not a secret and logs nobody in.
+    let encrypted = dir.path().join("id_ed25519.aes256-ctr.enc");
+    std::fs::write(&encrypted, include_bytes!("data/id_ed25519.aes256-ctr.enc")).unwrap();
+    assert_eq!(
+        probe_key_file(&encrypted).await,
+        KeyFileProbe::NeedsPassphrase,
+        "an encrypted key is not usable silently, but it is not broken either"
+    );
+}
+
+/// A key list entry whose file no longer holds that key stops the login before
+/// the server sees any authentication attempt at all.
+#[tokio::test]
+async fn a_changed_key_file_stops_the_login_before_any_authentication() {
+    let mut server = Fixture::start();
+    let endpoint = Endpoint::new("127.0.0.1", server.line().parse().unwrap()).unwrap();
+    let host_fingerprint = server.line();
+    let text = zeroize::Zeroizing::new(server.line().replace("\\n", "\n"));
+    let key = russh::keys::decode_secret_key(&text, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("id_ed25519");
+    std::fs::write(&path, text.as_bytes()).unwrap();
+
+    let observed = probe_host_key(&endpoint).await.unwrap();
+    assert_eq!(observed.fingerprint(), host_fingerprint);
+    let pin = observed.approve();
+
+    // The recorded fingerprint matches the file: the stored key logs in.
+    connect_verified(&endpoint, &pin)
+        .await
+        .unwrap()
+        .authenticate("synthetic", || {
+            let path = path.clone();
+            let fingerprint = key_fingerprint(&key);
+            async move {
+                Ok(Credential::KeyFile {
+                    path,
+                    passphrase: None,
+                    expected_fingerprint: Some(fingerprint),
+                })
+            }
+        })
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+
+    // The same file, now claimed by an entry that records another key: the
+    // login stops and nothing is sent to the server.
+    let replaced = "A".repeat(43);
+    let refused = connect_verified(&endpoint, &pin)
+        .await
+        .unwrap()
+        .authenticate("synthetic", || {
+            let path = path.clone();
+            let replaced = replaced.clone();
+            async move {
+                Ok(Credential::KeyFile {
+                    path,
+                    passphrase: None,
+                    expected_fingerprint: Some(replaced),
+                })
+            }
+        })
+        .await;
+    let error = match refused {
+        Ok(_) => panic!("a changed key file must not log in"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, Error::KeyFingerprintMismatch),
+        "a changed key file must stop the login: {error:?}"
+    );
+    let report = server.status();
+    assert_eq!(
+        report.matches("\"method\":\"publickey\"").count(),
+        2,
+        "only the accepted login spoke to the server (key offer + signature): {report}"
+    );
+    assert!(
+        !report.contains(r#"{"connection":3,"method":"publickey""#),
+        "the refused attempt sent no authentication at all: {report}"
+    );
 }

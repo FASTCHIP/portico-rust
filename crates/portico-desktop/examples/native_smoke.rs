@@ -84,6 +84,7 @@ fn main() -> eframe::Result<()> {
                             name: "fixture.txt".into(),
                             is_dir: false,
                             size: None,
+                            mode: None,
                         }],
                     });
                 }

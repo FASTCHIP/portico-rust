@@ -43,8 +43,17 @@ impl Workspace {
                 .filter_map(|id| self.tabs.iter().position(|tab| tab.id == *id))
                 .take(MAX_GROUP_PANES)
                 .collect();
-            if panes.is_empty() || groups.len() == MAX_GROUPS {
+            if panes.is_empty() {
                 continue;
+            }
+            let is_active = self.active.is_some_and(|id| group.panes.contains(&id));
+            if groups.len() == MAX_GROUPS {
+                if !is_active {
+                    continue;
+                }
+                // Trade the last saved group for the active one without
+                // changing the record limit or the order of earlier groups.
+                groups.pop();
             }
             let focus = panes
                 .iter()
@@ -60,7 +69,7 @@ impl Workspace {
                 panes,
                 profile: group.target.as_ref().map(|p| p.id.clone()),
             });
-            if self.active.is_some_and(|id| group.panes.contains(&id)) {
+            if is_active {
                 active = groups.len() - 1;
             }
         }
@@ -72,10 +81,11 @@ impl Workspace {
         encode(&self.saved_layout())
     }
 
-    /// Called once per UI frame: writes the record only after a structural change.
-    /// A busy or closed backend is not an error; the dirty flag keeps the next frame trying.
+    /// Keep a newer change dirty while a save is in flight. A busy queue
+    /// retries next frame; a refused write waits for a new change.
     pub fn sync_layout(&mut self) {
-        if !self.layout_ready || !self.layout_dirty {
+        if !self.layout_ready || !self.layout_dirty || self.layout_pending.is_some() || self.offline
+        {
             return;
         }
         let record = self.layout_record();
@@ -84,7 +94,7 @@ impl Workspace {
             return;
         }
         if self.tx.send(Command::SaveLayout(record.clone())).is_ok() {
-            self.layout_saved = record;
+            self.layout_pending = Some(record);
             self.layout_dirty = false;
         }
     }
@@ -103,8 +113,8 @@ impl Workspace {
         let Some(saved) = decode(text) else {
             return;
         };
-        let mut pushed = 0usize;
-        for group in &saved.groups {
+        let mut selected = false;
+        for (index, group) in saved.groups.iter().enumerate() {
             let target = match &group.profile {
                 Some(id) => match self.snapshot.profiles.iter().find(|p| &p.id == id) {
                     Some(profile) => Some(profile.clone()),
@@ -127,6 +137,7 @@ impl Workspace {
                     message: String::new(),
                     content: Content::Empty,
                     sftp: Sftp::default(),
+                    mux: Default::default(),
                     metrics: None,
                     journal: None,
                     style: super::Tab::new_style(&self.snapshot.settings),
@@ -146,13 +157,12 @@ impl Workspace {
                 target,
                 interactive: false,
             });
-            pushed += 1;
-        }
-        if pushed > 0 {
-            self.active = self
-                .groups
-                .get(saved.active.min(pushed - 1))
-                .map(|group| group.focus);
+            // Keep the last earlier fallback until the saved group or its
+            // first surviving successor is reached in the original order.
+            if !selected {
+                self.active = Some(focus);
+                selected = index >= saved.active;
+            }
         }
         self.layout_dirty = true;
         self.sync_layout();
@@ -169,10 +179,32 @@ impl Workspace {
         if !usable {
             return;
         }
-        let Some(group) = self.group(pane) else {
+        let Some(index) = self.groups.iter().position(|g| g.panes.contains(&pane)) else {
             return;
         };
-        let target = group.target.clone();
+        let group = &self.groups[index];
+        let target = if let Some(previous) = &group.target {
+            let Some(current) = self
+                .snapshot
+                .profiles
+                .iter()
+                .find(|p| p.same_destination(previous))
+            else {
+                self.notice = self
+                    .snapshot
+                    .settings
+                    .language
+                    .text(
+                        "Профиль удалён или назначение изменилось. Выберите профиль заново.",
+                        "Profile removed or destination changed. Select the profile again.",
+                    )
+                    .into();
+                return;
+            };
+            Some(current.clone())
+        } else {
+            None
+        };
         let interactive = group.interactive;
         let (cols, rows) = self.geometry;
         let command = match &target {
@@ -202,12 +234,19 @@ impl Workspace {
             ))),
         };
         if let Some(tab) = self.tab_mut(pane) {
+            if let Some(profile) = &target {
+                tab.title.clone_from(&profile.name);
+            }
             tab.content = content;
             tab.stage = Stage::Connecting;
             tab.message.clear();
             tab.metrics = None;
             tab.interactive = interactive.then(interactive::Login::default);
         }
+        if let Some(profile) = &target {
+            self.track_session(pane, profile);
+        }
+        self.groups[index].target = target;
     }
 }
 
@@ -257,6 +296,8 @@ pub(super) fn decode(text: &str) -> Option<SavedLayout> {
     let header = lines.next()?;
     let active: usize = header.strip_prefix(MAGIC)?.trim().parse().ok()?;
     let mut groups: Vec<SavedGroup> = Vec::new();
+    // Indices refer to the shared tabs list, not to positions in one group.
+    let mut seen = [false; MAX_PANE_INDEX + 1];
     for line in lines {
         if line.trim().is_empty() {
             continue;
@@ -266,19 +307,18 @@ pub(super) fn decode(text: &str) -> Option<SavedLayout> {
             return None;
         }
         let split: u8 = parts[0].trim().parse().ok()?;
-        if !(1..=4).contains(&split) {
-            return None;
-        }
+        let capacity = split_from(split)?.count().min(MAX_GROUP_PANES);
         let focus: usize = parts[1].trim().parse().ok()?;
         let mut panes: Vec<usize> = Vec::new();
         for token in parts[2].split(',') {
             let index: usize = token.trim().parse().ok()?;
-            if index > MAX_PANE_INDEX || panes.contains(&index) {
+            if panes.len() >= capacity || index > MAX_PANE_INDEX || seen[index] {
                 return None;
             }
+            seen[index] = true;
             panes.push(index);
         }
-        if panes.is_empty() || panes.len() > MAX_GROUP_PANES || focus >= panes.len() {
+        if panes.is_empty() || focus >= panes.len() {
             return None;
         }
         let profile = match parts[3] {
@@ -308,6 +348,22 @@ pub(super) fn decode(text: &str) -> Option<SavedLayout> {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn decode_enforces_split_capacity_without_requiring_full_groups() {
+        for group in ["1;0;0,1;", "2;0;0,1,2;", "3;2;0,1,2;", "4;4;0,1,2,3,4;"] {
+            let record = format!("{MAGIC}0\n{group}");
+            assert!(decode(&record).is_none(), "{group}");
+            let (mut ws, commands) = workspace();
+            ws.restore_layout(&record);
+            assert!(ws.tabs.is_empty() && ws.groups.is_empty() && ws.active.is_none());
+            assert!(commands.try_iter().next().is_none());
+        }
+        for group in ["1;0;3;", "2;0;3;", "3;1;0,3;", "4;1;0,3;", "4;3;0,1,2,3;"] {
+            let record = format!("{MAGIC}0\n{group}");
+            assert_eq!(encode(&decode(&record).unwrap()), record);
+        }
+    }
 
     fn sample() -> SavedLayout {
         SavedLayout {
@@ -407,6 +463,168 @@ mod tests {
     }
 
     #[test]
+    fn restored_session_is_timed_only_after_explicit_connection() {
+        let (mut ws, commands) = workspace();
+        ws.snapshot.profiles.push(profile("p1", "Fixture"));
+        ws.restore_layout(&format!("{MAGIC}0\n1;0;0;p1"));
+        let pane = ws.active.unwrap();
+        assert!(ws.sessions.is_empty() && ws.recent.is_empty());
+        ws.connect_pane(pane);
+        assert!(matches!(commands.try_recv(), Ok(Command::ConnectChecked {pane:p,..}) if p==pane));
+        assert_eq!(ws.recent, ["p1"]);
+        ws.event(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        });
+        ws.close(pane);
+        assert!(ws.durations.get("p1").is_some());
+    }
+
+    #[test]
+    fn rdp_reconnect_replaces_ended_pane_at_max_panes() {
+        let (mut ws, commands) = workspace();
+        let mut target = profile("desk", "Fixture");
+        target.protocol = Protocol::Rdp;
+        target.port = Protocol::Rdp.default_port();
+        ws.snapshot.profiles.push(target);
+        ws.restore_layout(&format!("{MAGIC}0\n1;0;0;desk"));
+        let old = ws.active.unwrap();
+        ws.connect_pane(old);
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::ConnectChecked { pane, .. }) if pane == old)
+        );
+        ws.tab_mut(old).unwrap().stage = Stage::Failed;
+        for _ in ws.tabs.len()..MAX_PANES {
+            ws.local();
+        }
+        assert_eq!(commands.try_iter().count(), MAX_PANES - 1);
+        ws.focus(old);
+        ws.local();
+        assert!(commands.try_recv().is_err());
+        let before = ws.layout_record();
+        let mut ids: Vec<_> = ws.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), MAX_PANES);
+        ws.reconnect_rdp(old);
+        let fresh = ws.active.unwrap();
+        assert_ne!(fresh, old);
+        assert!(ws.tab(old).is_none() && !ws.sessions.contains_key(&old));
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::ConnectChecked { pane, .. }) if pane == fresh)
+        );
+        assert!(commands.try_recv().is_err());
+        ids[0] = fresh;
+        assert_eq!(ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), ids);
+        assert_eq!(ws.layout_record(), before);
+        ws.tab_mut(fresh).unwrap().stage = Stage::Closed;
+        drop(commands);
+        ws.reconnect_rdp(fresh);
+        assert!(ws.offline && ws.sessions.contains_key(&fresh));
+        assert_eq!(ws.active, Some(fresh));
+        assert_eq!(ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), ids);
+        assert_eq!(ws.layout_record(), before);
+    }
+
+    #[test]
+    fn rdp_reconnect_replaces_only_the_active_slot_between_neighboring_splits() {
+        for middle in ["1;0;2;desk", "2;0;2,3;desk", "2;1;2,3;desk"] {
+            let (mut ws, commands) = workspace();
+            let mut target = profile("desk", "Fixture");
+            target.protocol = Protocol::Rdp;
+            target.port = Protocol::Rdp.default_port();
+            ws.snapshot.profiles.push(target);
+            ws.restore_layout(&format!("{MAGIC}1\n2;1;0,1;\n{middle}\n3;0;4,5;"));
+            let old = ws.active.unwrap();
+            ws.connect_pane(old);
+            assert!(
+                matches!(commands.try_recv(), Ok(Command::ConnectChecked { pane, .. }) if pane == old)
+            );
+            ws.tab_mut(old).unwrap().stage = Stage::Failed;
+            let before = ws.layout_record();
+            let mut ids: Vec<_> = ws.tabs.iter().map(|t| t.id).collect();
+            let i = ids.iter().position(|&id| id == old).unwrap();
+            ws.reconnect_rdp(old);
+            let fresh = ws.active.unwrap();
+            assert_ne!(fresh, old);
+            assert!(
+                matches!(commands.try_recv(), Ok(Command::ConnectChecked { pane, .. }) if pane == fresh)
+            );
+            assert!(commands.try_recv().is_err());
+            ids[i] = fresh;
+            assert_eq!(ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), ids);
+            assert_eq!(ws.layout_record(), before);
+            assert_eq!(ws.groups[1].focus, fresh);
+            assert_eq!(ws.groups[1].id, ws.groups[1].panes[0]);
+            assert!(ws.tab(old).is_none() && !ws.sessions.contains_key(&old));
+            assert!(ws.sessions.contains_key(&fresh));
+
+            // Refusal by the command sink must leave the old slot in place.
+            ws.tab_mut(fresh).unwrap().stage = Stage::Closed;
+            drop(commands);
+            ws.reconnect_rdp(fresh);
+            assert!(ws.offline);
+            assert_eq!(ws.active, Some(fresh));
+            assert_eq!(ws.layout_record(), before);
+            assert_eq!(ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), ids);
+            assert!(ws.sessions.contains_key(&fresh));
+        }
+    }
+
+    #[test]
+    fn saved_layout_keeps_the_active_split_beyond_the_group_limit() {
+        let (mut ws, _commands) = workspace();
+        for _ in 0..MAX_GROUPS {
+            ws.local();
+        }
+        let target = profile("p1", "Fixture");
+        ws.snapshot.profiles.push(target.clone());
+        ws.open(Some(target.clone()));
+        ws.change_layout(ws.active.unwrap(), Split::Columns, true);
+        let second = ws.groups[MAX_GROUPS].panes[1];
+        ws.local(); // The active group need not be last.
+        ws.focus(second);
+        let record = ws.layout_record();
+        let saved = decode(&record).unwrap();
+        assert_eq!(saved.groups.len(), MAX_GROUPS);
+        assert_eq!(saved.active, MAX_GROUPS - 1);
+        for (index, group) in saved.groups[..saved.active].iter().enumerate() {
+            assert_eq!(group.panes, [index]);
+        }
+        let split = &saved.groups[saved.active];
+        assert_eq!(split.panes, [MAX_GROUPS, MAX_GROUPS + 1]);
+        assert_eq!(split.profile.as_deref(), Some("p1"));
+        let (mut restored, commands) = workspace();
+        restored.snapshot.profiles.push(target);
+        restored.restore_layout(&record);
+        let last = restored.groups.last().unwrap();
+        assert_eq!(last.split, Split::Columns);
+        assert_eq!(restored.active, Some(last.panes[1]));
+        assert!(
+            commands
+                .try_iter()
+                .all(|c| matches!(c, Command::SaveLayout(_)))
+        );
+
+        ws.focus(ws.groups[3].focus);
+        let saved = decode(&ws.layout_record()).unwrap();
+        assert_eq!(saved.active, 3);
+        assert_eq!(saved.groups.len(), MAX_GROUPS);
+        assert_eq!(saved.groups.last().unwrap().panes, [MAX_GROUPS - 1]);
+    }
+
+    #[test]
+    fn restore_rejects_repeated_panes_across_groups_before_creating_tabs() {
+        let valid = format!("{MAGIC}1\n2;0;31,2;\n2;1;17,0;");
+        assert_eq!(encode(&decode(&valid).unwrap()), valid);
+        let invalid = format!("{MAGIC}1\n2;0;31,2;\n2;1;17,31;");
+        let (mut ws, commands) = workspace();
+        ws.restore_layout(&invalid);
+        assert!(ws.tabs.is_empty() && ws.groups.is_empty() && ws.active.is_none());
+        assert!(commands.try_iter().next().is_none());
+        assert_eq!(decode(&invalid), None);
+    }
+
+    #[test]
     fn restore_rebuilds_panes_without_any_connection() {
         let (mut ws, commands) = workspace();
         ws.snapshot.profiles.push(profile("p1", "Fixture"));
@@ -446,6 +664,28 @@ mod tests {
     }
 
     #[test]
+    fn restore_selects_by_original_index_when_profiles_disappear() {
+        for (active, expected) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)] {
+            let (mut ws, commands) = workspace();
+            ws.snapshot
+                .profiles
+                .extend([profile("a", "A"), profile("b", "B")]);
+            ws.restore_layout(&format!(
+                "{MAGIC}{active}\n1;0;0;old\n2;1;1,2;a\n1;0;3;gone\n2;1;4,5;b\n1;0;6;last"
+            ));
+            assert_eq!(ws.groups.len(), 2);
+            assert_eq!(ws.active, Some(ws.groups[expected].panes[1]), "{active}");
+            assert_eq!(decode(&ws.layout_record()).unwrap().active, expected);
+            assert!(ws.tabs.iter().all(|t| t.stage == Stage::Closed));
+            assert!(
+                commands
+                    .try_iter()
+                    .all(|c| matches!(c, Command::SaveLayout(_)))
+            );
+        }
+    }
+
+    #[test]
     fn restore_applies_only_once_per_process() {
         let (mut ws, _commands) = workspace();
         ws.snapshot.profiles.push(profile("p1", "Fixture"));
@@ -479,6 +719,52 @@ mod tests {
     }
 
     #[test]
+    fn restored_pane_rechecks_the_destination_before_sending() {
+        let (mut ws, commands) = workspace();
+        let original = profile("p1", "Before");
+        ws.snapshot.profiles.push(original.clone());
+        ws.restore_layout(&format!("{MAGIC}0\n1;0;0;p1\n1;0;1;"));
+        let pane = ws.active.unwrap();
+        let local = ws.groups[1].focus;
+        let saved = ws.layout_record();
+        commands.try_iter().for_each(drop);
+        let mut edited = original;
+        edited.port += 1;
+        for (lang, profiles, expected) in [
+            (Language::En, vec![], "Profile"),
+            (
+                Language::Ru,
+                vec![edited, profile("other", "Before")],
+                "Профиль",
+            ),
+        ] {
+            ws.snapshot.settings.language = lang;
+            ws.snapshot.profiles = profiles;
+            ws.notice.clear();
+            ws.connect_pane(pane);
+            assert!(commands.try_recv().is_err());
+            assert!(ws.notice.starts_with(expected));
+            let tab = ws.tab(pane).unwrap();
+            assert!(matches!(tab.content, Content::Empty) && tab.stage == Stage::Closed);
+            assert_eq!(ws.layout_record(), saved);
+        }
+        let renamed = profile("p1", "After");
+        ws.snapshot.profiles = vec![renamed.clone()];
+        ws.connect_pane(pane);
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::ConnectChecked {pane: id, target, ..}) if id == pane && target == renamed)
+        );
+        assert_eq!(ws.tab(pane).unwrap().title, renamed.name);
+        assert_eq!(ws.group(pane).unwrap().target.as_ref(), Some(&renamed));
+        ws.focus(local);
+        ws.connect_pane(local);
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::OpenLocal {pane: id, ..}) if id == local)
+        );
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn restored_pane_connects_only_on_request() {
         let (mut ws, commands) = workspace();
         ws.snapshot.profiles.push(profile("p1", "Fixture"));
@@ -509,6 +795,24 @@ mod tests {
     }
 
     #[test]
+    fn layout_disk_unrecognized_text_does_not_arm_saving_on_later_edits() {
+        for data in ["foreign", "portico-layout;1;0\n1;0;0,1;"] {
+            let (mut ws, commands) = workspace();
+            ws.event(Event::Layout(data.into()));
+            assert!(!ws.notice.is_empty());
+            ws.event(Event::Layout(String::new()));
+            ws.open(Some(profile("p1", "Fixture")));
+            ws.sync_layout();
+            assert!(!ws.layout_ready && ws.layout_pending.is_none());
+            assert!(
+                !commands
+                    .try_iter()
+                    .any(|cmd| matches!(cmd, Command::SaveLayout(_)))
+            );
+        }
+    }
+
+    #[test]
     fn layout_is_written_only_after_backend_reports_its_record() {
         let (mut ws, commands) = workspace();
         ws.snapshot.profiles.push(profile("p1", "Fixture"));
@@ -526,6 +830,96 @@ mod tests {
     }
 
     #[test]
+    fn layout_ack_does_not_confirm_enqueue_or_send_a_second_record_while_waiting() {
+        let (mut ws, commands) = workspace();
+        ws.event(Event::Layout(String::new()));
+        ws.open(Some(profile("p1", "Fixture")));
+        commands.try_iter().for_each(drop);
+        ws.sync_layout();
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::SaveLayout(record)) if record == ws.layout_record())
+        );
+        assert!(
+            ws.layout_saved.is_empty(),
+            "enqueue is not a disk acknowledgement"
+        );
+        ws.close(ws.active.unwrap());
+        ws.sync_layout();
+        assert!(ws.layout_dirty);
+        assert!(
+            !commands
+                .try_iter()
+                .any(|c| matches!(c, Command::SaveLayout(_)))
+        );
+    }
+
+    #[test]
+    fn layout_ack_preserves_reverts_new_edits_and_refusal_without_retrying() {
+        for (saved, revert) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (mut ws, commands) = workspace();
+            let initial = ws.layout_record();
+            ws.event(Event::Layout(initial.clone()));
+            ws.event(Event::LayoutSaved(true));
+            assert_eq!(commands.try_iter().count(), 0);
+            ws.open(Some(profile("p1", "First")));
+            let sent = ws.layout_record();
+            ws.sync_layout();
+            assert!(
+                commands
+                    .try_iter()
+                    .any(|c| matches!(c, Command::SaveLayout(record) if record == sent))
+            );
+            if revert {
+                ws.close(ws.active.unwrap());
+            } else {
+                ws.open(Some(profile("p2", "Second")));
+            }
+            let latest = ws.layout_record();
+            assert_eq!(latest == initial, revert);
+            ws.sync_layout();
+            assert!(
+                !commands
+                    .try_iter()
+                    .any(|c| matches!(c, Command::SaveLayout(_)))
+            );
+            ws.event(Event::LayoutSaved(saved));
+            assert_eq!(ws.layout_saved, if saved { sent } else { initial });
+            ws.sync_layout();
+            if latest != ws.layout_saved {
+                assert!(
+                    matches!(commands.try_recv(), Ok(Command::SaveLayout(record)) if record == latest)
+                );
+                ws.event(Event::LayoutSaved(false));
+                assert_ne!(ws.layout_saved, latest);
+            }
+            ws.sync_layout();
+            assert!(ws.layout_pending.is_none() && !ws.layout_dirty);
+            assert_eq!(commands.try_iter().count(), 0);
+        }
+    }
+
+    #[test]
+    fn layout_ack_busy_does_not_consume_the_change() {
+        use portico_model::command_queue::{self, Delivery};
+        let (tx, commands) = command_queue::channel(1);
+        let (_events, rx) = channel();
+        let mut ws = Workspace::new(tx, rx);
+        ws.event(Event::Layout(String::new()));
+        ws.open(Some(profile("p1", "Fixture")));
+        ws.sync_layout();
+        assert!(ws.layout_dirty && ws.layout_pending.is_none());
+        assert!(matches!(
+            commands.recv(),
+            Delivery::Command(Command::ConnectChecked { .. })
+        ));
+        ws.sync_layout();
+        assert_eq!(ws.layout_pending, Some(ws.layout_record()));
+        assert!(
+            matches!(commands.recv(), Delivery::Command(Command::SaveLayout(record)) if record == ws.layout_record())
+        );
+    }
+
+    #[test]
     fn layout_is_written_once_per_change() {
         let (mut ws, commands) = workspace();
         ws.snapshot.profiles.push(profile("p1", "Fixture"));
@@ -537,6 +931,8 @@ mod tests {
         let first = commands.try_iter().collect::<Vec<Command>>();
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(matches!(first[0], Command::SaveLayout(_)));
+        ws.event(Event::LayoutSaved(true));
+        assert_eq!(ws.layout_saved, ws.layout_record());
         ws.sync_layout();
         assert_eq!(commands.try_iter().count(), 0);
         ws.close(ws.active.unwrap());

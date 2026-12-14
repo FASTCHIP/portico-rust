@@ -57,7 +57,7 @@ pub fn with_verified_loopback_tls<T>(
     Ok(after_verified(&mut session))
 }
 
-fn read_pin(profile: &Path) -> Result<CertificateDer<'static>, Error> {
+pub(super) fn read_pin(profile: &Path) -> Result<CertificateDer<'static>, Error> {
     let file = File::open(profile.join("server-cert.der")).map_err(Error::PinIo)?;
     if !file.metadata().map_err(Error::PinIo)?.is_file() {
         return Err(Error::InvalidPin);

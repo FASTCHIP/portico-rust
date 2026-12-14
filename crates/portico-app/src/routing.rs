@@ -93,6 +93,7 @@ pub(crate) enum FileOp {
     SaveText {
         doc: u64,
         text: SecretText,
+        encoding: portico_model::EditorEncoding,
     },
     ForgetText(u64),
     List {
@@ -108,10 +109,38 @@ pub(crate) enum FileOp {
         name: String,
         local: PathBuf,
     },
+    /// Stop one transfer of this lane. It travels on a separate, unbounded
+    /// channel: a cancel must never be dropped because the job queue is full,
+    /// and it must still arrive while another transfer is running.
+    Cancel(u64),
+    Pause(u64, bool),
     Delete {
         dir: String,
         name: String,
         is_dir: bool,
+    },
+    /// Change permissions of one entry. `shown` is the mode the row displayed;
+    /// `requested` holds only the nine permission bits.
+    Chmod {
+        dir: String,
+        name: String,
+        shown: u32,
+        requested: u32,
+    },
+    /// Compare one remote directory with one local folder. Read-only on both
+    /// sides: no staging file, no upload, no delete.
+    Compare {
+        request: u64,
+        path: String,
+        local: PathBuf,
+    },
+    /// Send the confirmed names of a comparison. Creates only: an existing
+    /// remote entry is refused, nothing is overwritten or deleted.
+    Sync {
+        request: u64,
+        path: String,
+        local: PathBuf,
+        names: Vec<String>,
     },
 }
 impl FileOp {
@@ -134,12 +163,28 @@ impl FileOp {
                 request: *request,
                 message,
             },
+            Self::Compare { request, .. } => Event::CompareFailed {
+                pane,
+                request: *request,
+                message,
+            },
+            Self::Sync { request, .. } => Event::SyncFailed {
+                pane,
+                request: *request,
+                message,
+            },
             _ => Event::Transfer { pane, message },
         }
     }
 }
 pub(crate) enum Op {
+    Mux(u64, portico_model::mux::Request),
     Rdp(Vec<portico_model::rdp::Input>),
+    /// Ask the Display Control channel to switch the remote desktop size.
+    RdpResize {
+        width: u16,
+        height: u16,
+    },
     Input(Vec<u8>),
     Resize(TerminalSize),
     File(FileOp),

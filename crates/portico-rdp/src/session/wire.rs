@@ -27,6 +27,7 @@ pub(super) struct Wire<S> {
     stream: S,
     epoch: Instant,
     pub(super) bytes: Vec<u8>,
+    pending: Vec<Vec<u8>>,
 }
 
 impl<S: Read + Write> Wire<S> {
@@ -35,7 +36,40 @@ impl<S: Read + Write> Wire<S> {
             stream,
             epoch: Instant::now(),
             bytes: Vec::new(),
+            pending: Vec::new(),
         }
+    }
+
+    /// Keeps a frame that belongs to a static channel until the desktop loop runs.
+    ///
+    /// The connector only decodes activation PDUs. A channel frame that arrives
+    /// before the activation finished (a server may send Capabilities and
+    /// Monitor Ready right after the channel join) would be handed to the
+    /// connector, ignored as an unexpected PDU, and dropped together with the
+    /// buffer — the desktop would then never see the server's first channel
+    /// bytes. Replaying the preserved frames in arrival order keeps them.
+    pub(super) fn stash(&mut self) {
+        if !self.bytes.is_empty() {
+            self.pending.push(std::mem::take(&mut self.bytes));
+        }
+    }
+
+    /// Next frame preserved during activation, oldest first.
+    pub(super) fn take_pending(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
+    }
+
+    /// Whether the buffered frame is a static channel PDU addressed to one of `channels`.
+    ///
+    /// Only such a frame is worth preserving: the activation sequence decodes no
+    /// channel payload, so anything else in the buffer must still reach it.
+    pub(super) fn carries_static_channel_frame(&self, channels: &[u16]) -> bool {
+        ironrdp_pdu::mcs::decode_send_data_indication(&self.bytes)
+            .is_ok_and(|ctx| channels.contains(&ctx.channel_id))
     }
 
     pub(super) fn received_at(&self) -> MonotonicInstant {
@@ -181,6 +215,64 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn channel_frame(channel_id: u16, user_data: &[u8]) -> Vec<u8> {
+        use ironrdp_core::{WriteBuf, encode_buf};
+        use ironrdp_pdu::mcs::SendDataIndication;
+        use ironrdp_pdu::x224::X224;
+        let mut buffer = WriteBuf::new();
+        encode_buf(
+            &X224(SendDataIndication {
+                initiator_id: 1002,
+                channel_id,
+                user_data: std::borrow::Cow::Borrowed(user_data),
+            }),
+            &mut buffer,
+        )
+        .expect("a channel frame encodes");
+        buffer.into_inner()
+    }
+
+    #[test]
+    fn a_static_channel_frame_is_kept_and_replayed_byte_for_byte() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let first = channel_frame(1003, &[0x05, 0x00, 0x00, 0x0c]);
+        let second = channel_frame(1003, &[0x07, 0x00, 0x00, 0x04]);
+        let script = first.iter().chain(&second).copied().map(Some).collect();
+        let mut wire = Wire::new(Script(script));
+        assert!(wire.read_activation(deadline).is_ok());
+        assert!(wire.carries_static_channel_frame(&[1003]));
+        assert_eq!(wire.bytes, first);
+        wire.stash();
+        assert!(wire.bytes.is_empty());
+        // Clearing the buffer for the connector does not lose the next frame.
+        assert!(wire.read_activation(deadline).is_ok());
+        assert_eq!(wire.bytes, second);
+        wire.stash();
+        assert_eq!(wire.take_pending().as_deref(), Some(first.as_slice()));
+        assert_eq!(wire.take_pending().as_deref(), Some(second.as_slice()));
+        assert_eq!(wire.take_pending(), None);
+    }
+
+    #[test]
+    fn only_a_data_indication_for_one_of_our_channels_is_kept() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let ours = channel_frame(1003, &[0x0d, 0x00, 0x00, 0x00]);
+        let mut wire = Wire::new(Script(ours.iter().copied().map(Some).collect()));
+        assert!(wire.read_activation(deadline).is_ok());
+        assert!(wire.carries_static_channel_frame(&[1003, 1004]));
+        // The IO channel and a channel we did not negotiate are not ours to keep.
+        assert!(!wire.carries_static_channel_frame(&[1002]));
+        assert!(!wire.carries_static_channel_frame(&[]));
+        // Anything that is not a Data Indication must still reach the connector.
+        const CAPABILITY_EXCHANGE: [u8; 12] =
+            [3, 0, 0, 12, 2, 0xf0, 0x80, 0x7f, 0x66, 0x82, 0x80, 0];
+        let mut other = Wire::new(Script(
+            CAPABILITY_EXCHANGE.iter().copied().map(Some).collect(),
+        ));
+        assert!(other.read_activation(deadline).is_ok());
+        assert!(!other.carries_static_channel_frame(&[1003]));
     }
 
     #[test]

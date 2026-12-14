@@ -53,6 +53,23 @@ impl PorticoApp {
             {
                 self.dialog = Some(Dialog::Tools(Tool::line(active)));
             }
+            if let Some(tab) = self.ws.tab_mut(active).filter(|t| t.connected_ssh()) {
+                let label = if tab.mux.token != 0 {
+                    t("● Фоновые сеансы", "● Background sessions")
+                } else {
+                    t("Фоновые сеансы", "Background sessions")
+                };
+                if ui
+                    .add_enabled(!blocked, egui::Button::new(label).selected(tab.mux.visible))
+                    .clicked()
+                {
+                    tab.mux.visible = !tab.mux.visible;
+                    if tab.mux.visible && tab.mux.token == 0 {
+                        self.ws
+                            .mux_request(active, portico_model::mux::Request::Refresh);
+                    }
+                }
+            }
             if self.ws.active_tab().is_some_and(Tab::connected_ssh)
                 && ui.add(raised(t("Туннель…", "Tunnel…"))).clicked()
             {
@@ -89,7 +106,9 @@ impl PorticoApp {
             }
             ui.ctx().request_repaint();
         }
-        let obstructed = blocked || self.dialog.is_some();
+        let blocked = blocked || self.dialog.is_some();
+        let mux_focus = self.mux_bar(ui, active, lang, blocked);
+        let obstructed = blocked || mux_focus;
         // A search panel owns its whole input frame, including the frame that dismisses it.
         // Otherwise Escape + queued text can reach the newly focused terminal together.
         let searching = self.ws.tab(active).is_some_and(Tab::is_searching);
@@ -186,12 +205,26 @@ impl PorticoApp {
                 ui.label(&tab.message);
             }
         }
+        let mut lost_resize = false;
         if connected {
-            let events = desktop.show(ui, pane, lang, !blocked);
-            self.ws.send_rdp(pane, events);
+            let shown = desktop.show(ui, pane, lang, !blocked);
+            self.ws.send_rdp(pane, shown.inputs);
+            if let Some((width, height)) = shown.resize {
+                // The size still has to be handed to the worker; do that after
+                // this borrow of the pane ends, because a pane without a live
+                // session keeps it and must forget the request instead.
+                lost_resize = !self.ws.send_rdp_resize(pane, width, height);
+            }
         } else if reconnect {
             self.ws.reconnect_rdp(pane);
             ui.ctx().request_repaint();
+        }
+        if lost_resize
+            && let Some(tab) = self.ws.tab_mut(pane)
+            && let crate::state::Content::Desktop(desktop) = &mut tab.content
+        {
+            // Nothing was asked: the same viewport may ask again after a reconnect.
+            desktop.resize_lost();
         }
     }
 

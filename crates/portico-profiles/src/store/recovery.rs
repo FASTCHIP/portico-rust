@@ -55,7 +55,7 @@ impl Store {
     /// The caller can remove this path only after the remote operation is acknowledged.
     pub fn save_editor_recovery(&self, bytes: &[u8]) -> Result<PathBuf> {
         if bytes.len() > MAX {
-            return Err(Error::Limit);
+            return Err(Error::DraftTooLarge);
         }
         let dir = self.root.join("editor-recovery");
         let mut opts = fs::DirBuilder::new();

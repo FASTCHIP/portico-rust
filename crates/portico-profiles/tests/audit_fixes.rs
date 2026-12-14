@@ -21,6 +21,11 @@ fn default_format_reopens_in_empty_store_with_all_rdp_options() {
         styles: false,
         smoothing: false,
         composition: true,
+        // Текстовый канал буфера обмена тоже обязан пережить экспорт и импорт.
+        clipboard: portico_model::rdp::clipboard::Policy {
+            to_remote: true,
+            to_local: false,
+        },
     };
     src.save_profile(
         ProfileDraft {
@@ -187,4 +192,129 @@ fn audit_recovery_quota_counts_only_real_drafts_and_preserves_after_drop() {
         b"empty-suffix"
     );
     assert!(rec_dir.join("draft-subdir.dpapi").is_dir());
+}
+
+/// Свойства текстового канала буфера: направление переживает сохранение,
+/// а профиль старого формата без ключа `clipboard` читается как выключенный.
+#[test]
+fn clipboard_directions_survive_save_and_reopen() {
+    use portico_model::rdp::clipboard::Policy;
+    let h = tempfile::tempdir().unwrap();
+    let root = h.path().join("store");
+    {
+        let mut s = Store::open(&root).unwrap();
+        s.save_profile(
+            draft_with(Policy {
+                to_remote: true,
+                to_local: false,
+            }),
+            PasswordChange::Clear,
+        )
+        .unwrap();
+    }
+    let p = Store::open(&root).unwrap().snapshot().profiles.remove(0);
+    assert_eq!(
+        p.rdp_options.clipboard,
+        Policy {
+            to_remote: true,
+            to_local: false
+        }
+    );
+}
+
+#[test]
+fn profile_without_clipboard_key_loads_with_both_directions_off() {
+    use portico_model::rdp::clipboard::Policy;
+    let h = tempfile::tempdir().unwrap();
+    let root = h.path().join("store");
+    {
+        let mut s = Store::open(&root).unwrap();
+        s.save_profile(
+            draft_with(Policy {
+                to_remote: true,
+                to_local: true,
+            }),
+            PasswordChange::Clear,
+        )
+        .unwrap();
+    }
+    // Профиль старой версии: ключа `clipboard` в сохранённых параметрах нет.
+    let path = root.join("profiles-v1.json");
+    let mut db: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let options = db["profiles"][0]["fields"]["rdp_options"]
+        .as_object_mut()
+        .expect("rdp_options записаны, потому что отличаются от умолчаний");
+    assert!(
+        options.remove("clipboard").is_some(),
+        "предпосылка теста: ключ был записан"
+    );
+    fs::write(&path, serde_json::to_vec(&db).unwrap()).unwrap();
+
+    let p = Store::open(&root).unwrap().snapshot().profiles.remove(0);
+    assert_eq!(
+        p.rdp_options.clipboard,
+        Policy::default(),
+        "без ключа — оба направления выключены"
+    );
+    assert!(!p.rdp_options.wallpaper, "остальные параметры не сброшены");
+    assert_eq!(p.resolution, Resolution::FullHd);
+}
+
+#[test]
+fn partial_clipboard_object_keeps_the_other_options() {
+    use portico_model::rdp::clipboard::Policy;
+    let h = tempfile::tempdir().unwrap();
+    let root = h.path().join("store");
+    {
+        let mut s = Store::open(&root).unwrap();
+        s.save_profile(
+            draft_with(Policy {
+                to_remote: false,
+                to_local: true,
+            }),
+            PasswordChange::Clear,
+        )
+        .unwrap();
+    }
+    let path = root.join("profiles-v1.json");
+    let mut db: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    db["profiles"][0]["fields"]["rdp_options"]["clipboard"] =
+        serde_json::json!({ "to_local": true });
+    fs::write(&path, serde_json::to_vec(&db).unwrap()).unwrap();
+    let p = Store::open(&root).unwrap().snapshot().profiles.remove(0);
+    assert_eq!(
+        p.rdp_options.clipboard,
+        Policy {
+            to_remote: false,
+            to_local: true
+        }
+    );
+    assert!(p.rdp_options.dragging && p.rdp_options.animations);
+}
+
+fn draft_with(policy: portico_model::rdp::clipboard::Policy) -> ProfileDraft {
+    ProfileDraft {
+        gateway: None,
+        icon: None,
+        rdp_options: Options {
+            strict_name: true,
+            depth: Depth::Bpp24,
+            wallpaper: false,
+            dragging: true,
+            animations: true,
+            styles: true,
+            smoothing: true,
+            composition: false,
+            clipboard: policy,
+        },
+        resolution: Resolution::FullHd,
+        id: None,
+        name: "QA".into(),
+        folder: String::new(),
+        protocol: Protocol::Rdp,
+        host: "qa.invalid".into(),
+        port: 3389,
+        username: "qa".into(),
+        tags: Vec::new(),
+    }
 }

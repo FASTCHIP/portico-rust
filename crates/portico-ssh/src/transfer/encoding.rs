@@ -9,9 +9,13 @@
 //! `Encoding::encode` is the exact inverse of `decode` for every byte sequence
 //! and returns `None` only for text that cp1251 cannot spell.
 
-/// Text encoding a remote file was read with.
+/// Text encoding a remote file was read with, and that a save may target.
+///
+/// Public because the editor shows it and lets the user pick the encoding the
+/// next save writes: a document opened as windows-1251 can be saved as UTF-8 and
+/// the other way round, byte for byte, with no silent replacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Encoding {
+pub enum Encoding {
     /// The bytes were valid UTF-8.
     Utf8,
     /// The bytes were not valid UTF-8 and were read as windows-1251.

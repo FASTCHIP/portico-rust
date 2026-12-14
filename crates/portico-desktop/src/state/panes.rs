@@ -69,7 +69,7 @@ impl Workspace {
         {
             return;
         }
-        let target = group.target.clone();
+        let original = group.target.as_ref();
         let interactive = group.interactive;
         let panes = group.panes.clone();
         let count = split.count();
@@ -83,9 +83,15 @@ impl Workspace {
                     .into();
                 return;
             }
-            if let Some(t) = &target
-                && !self.snapshot.profiles.iter().any(|p| p.same_destination(t))
-            {
+            let target = original
+                .and_then(|t| {
+                    self.snapshot
+                        .profiles
+                        .iter()
+                        .find(|p| p.same_destination(t))
+                })
+                .cloned();
+            if original.is_some() && target.is_none() {
                 self.notice = self
                     .snapshot
                     .settings
@@ -113,6 +119,13 @@ impl Workspace {
                 g.panes.push(id);
                 opened.push(id);
             }
+            // A partial expansion is rolled back above. Only committed panes
+            // may affect recent profiles or start a duration record.
+            if let Some(profile) = &target {
+                for id in opened {
+                    self.track_session(id, profile);
+                }
+            }
         } else if count < panes.len() {
             for id in &panes[count..] {
                 self.close(*id);
@@ -137,6 +150,42 @@ impl Workspace {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+    #[test]
+    fn closing_split_owner_keeps_layout_controls_live() {
+        for focus_index in [0, 2] {
+            let (t, cmd) = channel();
+            let (_e, rx) = channel();
+            let mut w = Workspace::new(t, rx);
+            w.local();
+            let old = w.active.unwrap();
+            w.change_layout(old, Split::Grid, false);
+            let panes = w.group(old).unwrap().panes.clone();
+            assert_eq!(cmd.try_iter().count(), 4);
+            w.focus(panes[focus_index]);
+            w.close(old);
+            assert!(matches!(cmd.try_recv(), Ok(Command::Close(id)) if id == old));
+            let owner = panes[1];
+            let focus = panes[focus_index.max(1)];
+            assert_eq!(w.active, Some(focus));
+            assert_eq!(w.group(focus).unwrap().focus, focus);
+            w.change_layout(old, Split::One, true);
+            w.close_group(old);
+            assert_eq!(cmd.try_iter().count(), 0);
+            let group = w.group(focus).unwrap();
+            assert_eq!(group.panes, panes[1..]);
+            assert_eq!(group.id, owner);
+            assert!(w.needs_confirmation(owner, Split::Rows));
+            w.change_layout(owner, Split::Rows, false);
+            assert_eq!(cmd.try_iter().count(), 0);
+            w.change_layout(owner, Split::Rows, true);
+            assert!(matches!(cmd.try_recv(), Ok(Command::Close(id)) if id == panes[3]));
+            assert_eq!(cmd.try_iter().count(), 0);
+            assert_eq!(w.group(owner).unwrap().split, Split::Rows);
+            assert_eq!(w.group(owner).unwrap().panes, panes[1..3]);
+            assert_eq!(w.active, Some(focus));
+        }
+    }
+
     #[test]
     fn layout_does_not_duplicate_input_or_close_the_other_tab() {
         let (t, cmd) = channel();
@@ -175,11 +224,185 @@ mod tests {
         assert!(w.tab(b).is_some());
     }
     #[test]
-    fn remote_expansion_requires_exact_identity_and_confirmation() {
-        let (t, cmd) = channel();
+    fn expanding_ssh_uses_current_metadata_only_for_new_panes() {
+        for interactive in [false, true] {
+            let (t, cmd) = channel();
+            let (_e, rx) = channel();
+            let mut w = Workspace::new(t, rx);
+            let old = ssh_profile();
+            w.snapshot.profiles.push(old.clone());
+            w.open_with_mode(Some(old.clone()), interactive);
+            let owner = w.active.unwrap();
+            cmd.try_recv().unwrap();
+            w.snapshot.profiles.clear();
+            w.change_layout(owner, Split::Columns, true);
+            assert!(cmd.try_recv().is_err());
+            let mut current = old.clone();
+            current.name = "renamed".into();
+            current.folder = "moved".into();
+            w.snapshot.profiles.push(current.clone());
+            w.change_layout(owner, Split::Grid, true);
+            let group = w.group(owner).unwrap();
+            assert_eq!(group.panes.len(), 4);
+            assert_eq!(w.tab(owner).unwrap().title, old.name);
+            for id in &group.panes[1..] {
+                let (pane, target) = match cmd.try_recv().unwrap() {
+                    Command::ConnectChecked { pane, target, .. } if !interactive => (pane, target),
+                    Command::ConnectInteractive { pane, target, .. } if interactive => {
+                        (pane, target)
+                    }
+                    _ => panic!("wrong connection mode"),
+                };
+                assert_eq!(pane, *id);
+                assert_eq!(target, current);
+                assert_eq!(w.tab(*id).unwrap().title, current.name);
+            }
+            assert!(cmd.try_recv().is_err());
+        }
+    }
+    #[test]
+    fn removed_profile_cannot_inherit_a_live_sessions_duration_on_id_reuse() {
+        let (tx, commands) = channel();
+        let (_events, rx) = channel();
+        let mut w = Workspace::new(tx, rx);
+        let a = ssh_profile();
+        let mut b = a.clone();
+        b.id = "other".into();
+        let snapshot = |profiles| {
+            Event::Snapshot(Snapshot {
+                profiles,
+                ..Default::default()
+            })
+        };
+        w.event(snapshot(vec![a.clone(), b.clone()]));
+        let open = |w: &mut Workspace, profile| {
+            w.open(Some(profile));
+            let pane = w.active.unwrap();
+            assert!(
+                matches!(commands.try_recv(),Ok(Command::ConnectChecked{pane:id,..}) if id==pane)
+            );
+            w.event(Event::State {
+                pane,
+                stage: Stage::Connected,
+                message: String::new(),
+            });
+            pane
+        };
+        let old = open(&mut w, a.clone());
+        let sibling = open(&mut w, b.clone());
+        b.name = "renamed".into();
+        w.event(snapshot(vec![b.clone()]));
+        w.event(snapshot(vec![a.clone(), b]));
+        assert!(w.tab(old).unwrap().connected_ssh() && w.tab(sibling).unwrap().connected_ssh());
+        assert!(commands.try_recv().is_err());
+        w.close(old);
+        assert!(w.durations.get(&a.id).is_none());
+        w.close(sibling);
+        assert!(w.durations.get("other").is_some());
+        assert_eq!(commands.try_iter().count(), 2);
+        let fresh = open(&mut w, a.clone());
+        w.close(fresh);
+        assert!(w.durations.get(&a.id).is_some());
+    }
+
+    #[test]
+    fn terminal_duration_is_recorded_once_before_the_tab_is_closed() {
+        for terminal in [Some(Stage::Closed), Some(Stage::Failed), None] {
+            let (tx, _commands) = channel();
+            let (events, rx) = channel();
+            let mut w = Workspace::new(tx, rx);
+            let state = |pane, stage| Event::State {
+                pane,
+                stage,
+                message: String::new(),
+            };
+            w.open(Some(ssh_profile()));
+            let failed = w.active.unwrap();
+            w.event(state(failed, Stage::Failed));
+            w.close(failed);
+            assert_eq!(w.durations.get("q"), None);
+
+            w.open(Some(ssh_profile()));
+            let pane = w.active.unwrap();
+            w.event(state(pane, Stage::Connected));
+            w.sessions.get_mut(&pane).unwrap().since =
+                Some(Instant::now() - std::time::Duration::from_secs(5));
+            if let Some(stage) = terminal {
+                w.event(state(pane, stage));
+            } else {
+                drop(events);
+                w.poll();
+            }
+            assert!(w.tab(pane).unwrap().ended());
+            assert!(w.durations.get("q").is_some_and(|ms| ms >= 5_000));
+            assert!(!w.sessions.contains_key(&pane));
+            w.durations.record("q", 123, 10);
+            w.event(state(pane, Stage::Closed));
+            w.close(pane);
+            assert_eq!(w.durations.get("q"), Some(123));
+        }
+    }
+
+    #[test]
+    fn duration_starts_at_the_first_connected_event() {
+        let (tx, _commands) = channel();
         let (_e, rx) = channel();
-        let mut w = Workspace::new(t, rx);
-        let p = ProfileMeta {
+        let mut w = Workspace::new(tx, rx);
+        w.open(Some(ssh_profile()));
+        let pane = w.active.unwrap();
+        let connected = || Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        };
+        assert!(w.sessions[&pane].since.is_none());
+        let before = Instant::now();
+        w.event(connected());
+        let started = w.sessions[&pane].since.unwrap();
+        assert!(started >= before);
+        w.event(connected());
+        assert_eq!(w.sessions[&pane].since, Some(started));
+    }
+
+    #[test]
+    fn split_session_history_commits_only_after_the_whole_expansion() {
+        use portico_model::command_queue::{self, Delivery};
+        let (tx, commands) = command_queue::channel(1);
+        let (_e, rx) = channel();
+        let mut w = Workspace::new(tx, rx);
+        let profile = ssh_profile();
+        w.snapshot.profiles.push(profile.clone());
+        w.open(Some(profile));
+        let owner = w.active.unwrap();
+        assert!(matches!(
+            commands.recv(),
+            Delivery::Command(Command::ConnectChecked { .. })
+        ));
+        w.recent.insert(0, "other".into());
+        // One slot: Grid accepts one open before the next hits Busy.
+        w.change_layout(owner, Split::Grid, true);
+        assert_eq!(w.group(owner).unwrap().panes, [owner]);
+        assert_eq!(w.recent, ["other", "q"]);
+        assert_eq!(w.sessions.len(), 1);
+        assert!(w.durations.get("q").is_none());
+        w.change_layout(owner, Split::Columns, true);
+        let child = w.group(owner).unwrap().panes[1];
+        assert!(
+            matches!(commands.recv(), Delivery::Command(Command::ConnectChecked {pane,..}) if pane==child)
+        );
+        w.event(Event::State {
+            pane: child,
+            stage: Stage::Connected,
+            message: String::new(),
+        });
+        w.close(child);
+        assert!(w.durations.get("q").is_some());
+        assert_eq!(w.recent, ["q", "other"]);
+        assert_eq!(w.sessions.len(), 1);
+    }
+
+    fn ssh_profile() -> ProfileMeta {
+        ProfileMeta {
             icon: None,
             resolution: Default::default(),
             rdp_options: Default::default(),
@@ -193,7 +416,14 @@ mod tests {
             username: "qa".into(),
             has_password: false,
             tags: Vec::new(),
-        };
+        }
+    }
+    #[test]
+    fn remote_expansion_requires_exact_identity_and_confirmation() {
+        let (t, cmd) = channel();
+        let (_e, rx) = channel();
+        let mut w = Workspace::new(t, rx);
+        let p = ssh_profile();
         w.snapshot.profiles.push(p.clone());
         w.open(Some(p));
         let a = w.active.unwrap();

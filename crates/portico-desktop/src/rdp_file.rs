@@ -178,6 +178,160 @@ impl Export {
         Ok(())
     }
 }
+
+/// Reads a local `.rdp` file the user picked, as an explicit source of tab
+/// parameters. The file is decoded and checked by the model; this view only
+/// chooses the path, calls it and says in the form what was applied and what
+/// this build left alone.
+#[derive(Default)]
+pub(crate) struct Import {
+    path: crate::picker::Selection,
+    note: Option<Note>,
+}
+
+struct Note {
+    ok: bool,
+    text: String,
+}
+
+/// A file that could not be used, with the reason the form prints.
+enum Refusal {
+    Parse(portico_model::rdp::file::FileError),
+    Unreadable,
+}
+
+impl Import {
+    /// Returns the parameters once, on the press that read them, so the form
+    /// applies them exactly then and never again on redraw.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: Language,
+    ) -> Option<portico_model::rdp::file::Imported> {
+        let t = |a, b| l.text(a, b);
+        ui.strong(t("Параметры из файла .rdp", "Parameters from a .rdp file"));
+        ui.small(t(
+            "Файл читается только локально и только как источник параметров: пароль из него не берётся, устройства и каналы не включаются.",
+            "The file is read locally and only as a source of parameters: its password is not used and no device or channel is switched on.",
+        ));
+        self.path.ui(ui, l, None, true);
+        let path = self.path.path();
+        let pressed = ui
+            .add_enabled(
+                path.is_some(),
+                egui::Button::new(t("Прочитать параметры", "Read the parameters")),
+            )
+            .clicked();
+        let mut imported = None;
+        if pressed && let Some(path) = path {
+            match Self::read(&path) {
+                Ok(params) => {
+                    self.note = Some(Note {
+                        ok: true,
+                        text: Self::report(&params, l),
+                    });
+                    imported = Some(params);
+                }
+                Err(refusal) => {
+                    self.note = Some(Note {
+                        ok: false,
+                        text: full(
+                            t("Файл не прочитан: ", "The file was not read: "),
+                            &refusal.text(l),
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(note) = &self.note {
+            if note.ok {
+                ui.small(&note.text);
+            } else {
+                crate::forms::warning(ui, &note.text);
+            }
+        }
+        imported
+    }
+
+    fn read(path: &Path) -> Result<portico_model::rdp::file::Imported, Refusal> {
+        let too_big = std::fs::metadata(path)
+            .map(|m| m.len() > portico_model::rdp::file::MAX_BYTES as u64)
+            .unwrap_or(false);
+        if too_big {
+            return Err(Refusal::Parse(
+                portico_model::rdp::file::FileError::TooLarge,
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|_| Refusal::Unreadable)?;
+        portico_model::rdp::file::parse(&bytes).map_err(Refusal::Parse)
+    }
+
+    /// What the form says after a successful read: how much was applied, which
+    /// keys were left alone, and a size the tab cannot request.
+    fn report(params: &portico_model::rdp::file::Imported, l: Language) -> String {
+        let t = |a, b| l.text(a, b);
+        let applied = params.applied.len();
+        let mut text = match l {
+            Language::Ru => format!("Прочитано, применено параметров: {applied}"),
+            Language::En => format!("Read; parameters applied: {applied}"),
+        };
+        if !params.not_applied.is_empty() {
+            const SHOWN: usize = 8;
+            let mut names = params
+                .not_applied
+                .iter()
+                .take(SHOWN)
+                .cloned()
+                .collect::<Vec<_>>();
+            let rest = params.not_applied.len().saturating_sub(SHOWN);
+            if rest > 0 {
+                names.push(format!("+{rest}"));
+            }
+            text = full(
+                text,
+                &match l {
+                    Language::Ru => format!("; не применено этой версией: {}", names.join(", ")),
+                    Language::En => {
+                        format!("; not applied by this build: {}", names.join(", "))
+                    }
+                },
+            );
+        }
+        if let (Some((w, h)), None) = (params.desktop, params.resolution) {
+            text = full(
+                text,
+                &match l {
+                    Language::Ru => format!(
+                        ". Размер {w} × {h} эта версия не запрашивает: останется выбранный."
+                    ),
+                    Language::En => {
+                        format!(". This build cannot request {w} × {h}: the chosen size stays.")
+                    }
+                },
+            );
+        }
+        let _ = t;
+        text
+    }
+}
+
+impl Refusal {
+    fn text(&self, l: Language) -> String {
+        match self {
+            Self::Parse(e) => e.text(l),
+            Self::Unreadable => l
+                .text(
+                    "не удалось прочитать локальный файл",
+                    "the local file could not be read",
+                )
+                .to_owned(),
+        }
+    }
+}
+
+fn full(head: impl AsRef<str>, tail: &str) -> String {
+    format!("{}{tail}", head.as_ref())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

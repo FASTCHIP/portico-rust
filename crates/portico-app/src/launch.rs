@@ -8,12 +8,32 @@ use std::{
     sync::mpsc,
     thread,
 };
-const USAGE: &str = "Portico (Rust)\n  portico [--profile-dir <absolute local directory>]\n  portico --recover-draft <absolute .dpapi file> <new absolute plaintext file>\n  portico --list-drafts <absolute profile directory>\n  portico --delete-draft <absolute draft file> --confirm\n  portico --version | --help\n";
+const USAGE: &str = "Portico (Rust)\n  portico [--profile-dir <absolute local directory>]\n  portico --recover-draft <absolute .dpapi file> <new absolute plaintext file>\n  portico --list-drafts <absolute profile directory>\n  portico --delete-draft <absolute draft file> --confirm\n  portico --list-rdp-pins <absolute profile directory> [--full]\n  portico --forget-rdp-pin <absolute profile directory> <host> <port> <SHA256:hex> --confirm\n  portico --set-rdp-share <absolute profile directory> <profile id> <absolute folder>\n  portico --clear-rdp-share <absolute profile directory> <profile id> --confirm\n  portico --diagnostics <absolute profile directory>\n  portico --version | --help\n";
 enum Action {
     Run(PathBuf),
     Recover(PathBuf, PathBuf),
     List(PathBuf),
     Delete(PathBuf),
+    Diagnostics(PathBuf),
+    ListPins {
+        dir: PathBuf,
+        full: bool,
+    },
+    ForgetPin {
+        dir: PathBuf,
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
+    SetShare {
+        dir: PathBuf,
+        id: String,
+        folder: PathBuf,
+    },
+    ClearShare {
+        dir: PathBuf,
+        id: String,
+    },
     Help,
     Version,
 }
@@ -50,40 +70,139 @@ fn validate_local_absolute(path: &Path, label: &str) -> Result<()> {
     }
     Ok(())
 }
+/// Normalize a user-supplied SHA-256 fingerprint to the store's own form:
+/// `SHA256:` followed by 64 lowercase hex digits. Uppercase hex is accepted
+/// because it is the same value; anything else is a usage error, not a store
+/// decision, so a typo never rewrites a trust file.
+fn normalized_pin(fp: &str) -> Result<String> {
+    let body = fp
+        .strip_prefix("SHA256:")
+        .or_else(|| fp.strip_prefix("sha256:"))
+        .ok_or_else(|| anyhow!("Fingerprint must be SHA256:<64 hex>"))?;
+    let body = body.to_ascii_lowercase();
+    if body.len() != 64
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        bail!("Fingerprint must be SHA256:<64 hex>");
+    }
+    Ok(format!("SHA256:{body}"))
+}
+/// Host shape accepted by the profile store; checked here so a typo is a usage
+/// error rather than a lookup miss.
+fn checked_host(host: &str) -> Result<String> {
+    if host.is_empty()
+        || host.len() > 255
+        || !host.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'[' | b']' | b'-')
+        })
+    {
+        bail!("Host must be non-empty and contain only letters, digits, . _ : [ ] -");
+    }
+    Ok(host.to_owned())
+}
+/// A profile id as the store writes it: a lowercase hyphenated UUID version 4.
+/// Checked here so a typo is refused as an argument instead of being looked up.
+fn checked_profile_id(id: &str) -> Result<String> {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b) || *b == b'-')
+        || ![8, 13, 18, 23].iter().all(|i| bytes[*i] == b'-')
+    {
+        bail!("Profile id must be a lowercase hyphenated UUID");
+    }
+    Ok(id.to_owned())
+}
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> {
-    let mut args = args.into_iter();
-    match (args.next(), args.next(), args.next()) {
+    let args: Vec<OsString> = args.into_iter().collect();
+    match args.as_slice() {
+        // no args → default home
+        [] => Ok(Action::Run(default_home()?)),
+        // --version / --help
+        [a] if a == "--version" => Ok(Action::Version),
+        [a] if a == "--help" || a == "-h" => Ok(Action::Help),
+        // --profile-dir <dir>
+        [a, p] if a == "--profile-dir" => {
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "profile directory")?;
+            Ok(Action::Run(p))
+        }
+        // --list-drafts <profile-dir>
+        [a, p] if a == "--list-drafts" => {
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "profile directory")?;
+            Ok(Action::List(p))
+        }
+        // --diagnostics <profile-dir>
+        [a, p] if a == "--diagnostics" => {
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "profile directory")?;
+            Ok(Action::Diagnostics(p))
+        }
+        // --list-rdp-pins <profile-dir> [--full]
+        [a, p] if a == "--list-rdp-pins" => {
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "profile directory")?;
+            Ok(Action::ListPins {
+                dir: p,
+                full: false,
+            })
+        }
+        [a, p, f] if a == "--list-rdp-pins" && f == "--full" => {
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "profile directory")?;
+            Ok(Action::ListPins { dir: p, full: true })
+        }
         // --recover-draft <src> <dst>
-        (Some(a), Some(s), Some(d)) if a == "--recover-draft" && args.next().is_none() => {
+        [a, s, d] if a == "--recover-draft" => {
             let (s, d) = (PathBuf::from(s), PathBuf::from(d));
             validate_local_absolute(&s, "source draft")?;
             validate_local_absolute(&d, "destination file")?;
             Ok(Action::Recover(s, d))
         }
-        // --list-drafts <profile-dir>
-        (Some(a), Some(p), None) if a == "--list-drafts" => {
-            let p = PathBuf::from(p);
-            validate_local_absolute(&p, "profile directory")?;
-            Ok(Action::List(p))
-        }
         // --delete-draft <file> --confirm
-        (Some(a), Some(p), Some(c))
-            if a == "--delete-draft" && c == "--confirm" && args.next().is_none() =>
-        {
+        [a, p, c] if a == "--delete-draft" && c == "--confirm" => {
             let p = PathBuf::from(p);
             validate_local_absolute(&p, "draft file")?;
             Ok(Action::Delete(p))
         }
-        // no args → default home
-        (None, None, None) => Ok(Action::Run(default_home()?)),
-        // --version / --help
-        (Some(a), None, None) if a == "--version" => Ok(Action::Version),
-        (Some(a), None, None) if a == "--help" || a == "-h" => Ok(Action::Help),
-        // --profile-dir <dir>
-        (Some(a), Some(p), None) if a == "--profile-dir" => {
+        // --forget-rdp-pin <dir> <host> <port> <fingerprint> --confirm
+        [a, p, h, port, fp, c] if a == "--forget-rdp-pin" && c == "--confirm" => {
             let p = PathBuf::from(p);
             validate_local_absolute(&p, "profile directory")?;
-            Ok(Action::Run(p))
+            let host = checked_host(&h.to_string_lossy())?;
+            let port: u16 = port
+                .to_string_lossy()
+                .parse()
+                .map_err(|_| anyhow!("Port must be a number from 1 to 65535"))?;
+            if port == 0 {
+                bail!("Port must be a number from 1 to 65535");
+            }
+            let fingerprint = normalized_pin(&fp.to_string_lossy())?;
+            Ok(Action::ForgetPin {
+                dir: p,
+                host,
+                port,
+                fingerprint,
+            })
+        }
+        // --set-rdp-share <dir> <profile id> <absolute folder>
+        [a, p, id, folder] if a == "--set-rdp-share" => {
+            let (p, folder) = (PathBuf::from(p), PathBuf::from(folder));
+            validate_local_absolute(&p, "profile directory")?;
+            validate_local_absolute(&folder, "shared folder")?;
+            let id = checked_profile_id(&id.to_string_lossy())?;
+            Ok(Action::SetShare { dir: p, id, folder })
+        }
+        // --clear-rdp-share <dir> <profile id> --confirm
+        [a, p, id, c] if a == "--clear-rdp-share" && c == "--confirm" => {
+            let p = PathBuf::from(p);
+            validate_local_absolute(&p, "profile directory")?;
+            let id = checked_profile_id(&id.to_string_lossy())?;
+            Ok(Action::ClearShare { dir: p, id })
         }
         _ => bail!("Invalid arguments. {USAGE}"),
     }
@@ -104,6 +223,135 @@ fn secure_dir(path: &Path) -> Result<()> {
             bail!("The profile directory must be private (0700)");
         }
     }
+    Ok(())
+}
+/// Eight leading and four trailing hex digits of a `SHA256:` fingerprint,
+/// grouped by bytes. The middle of the value never reaches a screen or a log
+/// line; the full form is printed only when the user asks for `--full` to
+/// compare it with an administrator.
+fn mask_pin(fingerprint: &str) -> String {
+    let hex = fingerprint.strip_prefix("SHA256:").unwrap_or(fingerprint);
+    if hex.len() != 64 {
+        return "SHA256:invalid".to_owned();
+    }
+    let group = |s: &str| {
+        s.as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap_or("??"))
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    format!("SHA256:{}…{}", group(&hex[..8]), group(&hex[60..]))
+}
+/// Rows for the security command: one line per pin, sorted by host and port,
+/// tab separated. Masked by default; an empty store prints nothing.
+fn pins_report(dir: &Path, full: bool) -> Result<String> {
+    if !dir.is_dir() {
+        bail!("Profile directory not found: {}", dir.display());
+    }
+    let store = portico_profiles::Store::open(dir)?;
+    let mut out = String::new();
+    for (host, port, fingerprint) in store.rdp_pins()? {
+        let shown = if full {
+            fingerprint
+        } else {
+            mask_pin(&fingerprint)
+        };
+        out.push_str(&format!("{host}\t{port}\t{shown}\n"));
+    }
+    Ok(out)
+}
+/// The security report the CLI prints: what is configured, never what it holds.
+///
+/// The store is read once, the password columns are never touched — only the
+/// `has_password` flag the profile list already exposes — and every address goes
+/// through [`portico_model::diagnostics::mask_host`]. A full fingerprint reaches
+/// the report only through `pins::mask`, which keeps eight and four digits.
+fn diagnostics_report(dir: &Path) -> Result<String> {
+    if !dir.is_dir() {
+        bail!("Profile directory not found: {}", dir.display());
+    }
+    let store = portico_profiles::Store::open(dir)?;
+    let snapshot = store.snapshot();
+    let pins = store.rdp_pins()?;
+    let mut rows: Vec<portico_model::diagnostics::Row> = Vec::new();
+    for profile in &snapshot.profiles {
+        let protocol = match profile.protocol {
+            portico_model::Protocol::Ssh => "ssh",
+            portico_model::Protocol::Telnet => "telnet",
+            portico_model::Protocol::Rdp => "rdp",
+        };
+        let pin = pins
+            .iter()
+            .find(|(host, port, _)| host == &profile.host && *port == profile.port)
+            .map(|(_, _, fingerprint)| portico_model::pins::mask(fingerprint));
+        rows.push(portico_model::diagnostics::Row {
+            kind: "profile",
+            protocol,
+            host_masked: portico_model::diagnostics::mask_host(&profile.host),
+            port: profile.port,
+            stored_auth: profile.has_password,
+            pin_masked: pin,
+        });
+    }
+    let label = portico_model::build_label();
+    let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    let profiles = snapshot.profiles.len().to_string();
+    let folders = snapshot.folders.len().to_string();
+    let pinned = pins.len().to_string();
+    Ok(portico_model::diagnostics::render(
+        &[
+            ("app", &label),
+            ("platform", &platform),
+            ("profiles", &profiles),
+            ("folders", &folders),
+            ("rdp_pins", &pinned),
+        ],
+        &rows,
+        portico_model::diagnostics::MAX_LINES,
+    ))
+}
+/// Revoke exactly one pin. The store itself refuses a stale row, a missing row
+/// and a malformed fingerprint, so the command cannot widen the blast radius.
+fn forget_pin(dir: &Path, host: &str, port: u16, fingerprint: &str) -> Result<()> {
+    if !dir.is_dir() {
+        bail!("Profile directory not found: {}", dir.display());
+    }
+    let mut store = portico_profiles::Store::open(dir)?;
+    store.forget_rdp_pin(host, port, fingerprint)?;
+    Ok(())
+}
+/// Record one explicit folder choice for one RDP profile. The store canonicalizes
+/// the path and refuses a relative path, a plain file and an unknown identity, so
+/// this command cannot grant more than one existing directory; the volume name is
+/// the same fixed one the session announces.
+fn set_share(dir: &Path, id: &str, folder: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        bail!("Profile directory not found: {}", dir.display());
+    }
+    if !folder.is_absolute() {
+        bail!("The shared folder must be an absolute path");
+    }
+    let mut store = portico_profiles::Store::open(dir)?;
+    store.set_rdp_share(id, folder)?;
+    let root = store
+        .rdp_share(id)?
+        .ok_or_else(|| anyhow!("The folder choice was not recorded"))?;
+    println!(
+        "{}\t{}",
+        portico_profiles::RDP_SHARE_DOS_NAME,
+        root.display()
+    );
+    Ok(())
+}
+/// Revoke the grant. A profile without one is not an error: the decision on disk
+/// stays as it was, which is what the caller asked for.
+fn clear_share(dir: &Path, id: &str) -> Result<()> {
+    if !dir.is_dir() {
+        bail!("Profile directory not found: {}", dir.display());
+    }
+    let mut store = portico_profiles::Store::open(dir)?;
+    store.clear_rdp_share(id)?;
     Ok(())
 }
 fn show_start_failure(message: String) {
@@ -151,6 +399,52 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         },
         Action::Delete(path) => match portico_profiles::Store::delete_editor_copy(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Action::Diagnostics(dir) => match diagnostics_report(&dir) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Action::ListPins { dir, full } => match pins_report(&dir, full) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Action::ForgetPin {
+            dir,
+            host,
+            port,
+            fingerprint,
+        } => match forget_pin(&dir, &host, port, &fingerprint) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Action::SetShare { dir, id, folder } => match set_share(&dir, &id, &folder) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Action::ClearShare { dir, id } => match clear_share(&dir, &id) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");
@@ -227,5 +521,269 @@ mod tests {
         assert!(parse(["--pass".into(), "not-a-feature".into()]).is_err());
         assert!(parse(["--version".into(), "extra".into()]).is_err());
         assert!(matches!(parse(["--help".into()]), Ok(Action::Help)));
+    }
+    const PIN_A: &str = "SHA256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const PIN_B: &str = "SHA256:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "portico-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn pin_commands_refuse_bad_input_before_touching_a_store() {
+        let dir = scratch_dir("pins-parse");
+        let d = dir.to_string_lossy().into_owned();
+        for args in [
+            vec!["--forget-rdp-pin", &d, "host", "3389", PIN_A],
+            vec!["--forget-rdp-pin", &d, "host", "3389", PIN_A, "yes"],
+            vec!["--forget-rdp-pin", &d, "", "3389", PIN_A, "--confirm"],
+            vec!["--forget-rdp-pin", &d, "ho st", "3389", PIN_A, "--confirm"],
+            vec!["--forget-rdp-pin", &d, "host", "0", PIN_A, "--confirm"],
+            vec!["--forget-rdp-pin", &d, "host", "65536", PIN_A, "--confirm"],
+            vec!["--forget-rdp-pin", &d, "host", "abc", PIN_A, "--confirm"],
+            vec!["--forget-rdp-pin", &d, "host", "3389", "0011", "--confirm"],
+            vec![
+                "--forget-rdp-pin",
+                &d,
+                "host",
+                "3389",
+                PIN_A,
+                "--confirm",
+                "extra",
+            ],
+            vec!["--list-rdp-pins", "relative", "--full"],
+        ] {
+            assert!(parse(args.into_iter().map(OsString::from)).is_err(), "{d}");
+        }
+        let upper = PIN_A.to_uppercase();
+        let ok = parse(
+            ["--forget-rdp-pin", &d, "host", "3389", &upper, "--confirm"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        // Uppercase hex is the same value, so it is normalized rather than
+        // refused: the store only ever sees `SHA256:` plus lowercase hex.
+        assert!(matches!(
+            ok,
+            Ok(Action::ForgetPin { ref fingerprint, .. }) if fingerprint == PIN_A
+        ));
+        let ok = parse(
+            ["--forget-rdp-pin", &d, "host", "3389", PIN_A, "--confirm"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert!(matches!(ok, Ok(Action::ForgetPin { port: 3389, .. })));
+    }
+    #[test]
+    fn share_commands_refuse_bad_paths_a_foreign_id_and_a_missing_confirm() {
+        let dir = scratch_dir("share-parse");
+        let d = dir.to_string_lossy().into_owned();
+        let uuid = "00000000-0000-4000-8000-000000000000";
+        for args in [
+            vec!["--set-rdp-share", &d, uuid],
+            vec!["--set-rdp-share", "relative", uuid, &d],
+            vec!["--set-rdp-share", &d, "not-a-uuid", &d],
+            vec!["--set-rdp-share", &d, uuid, "relative"],
+            vec!["--clear-rdp-share", &d, uuid],
+            vec!["--clear-rdp-share", &d, uuid, "yes"],
+            vec!["--clear-rdp-share", "relative", uuid, "--confirm"],
+            vec!["--clear-rdp-share", &d, "not-a-uuid", "--confirm"],
+        ] {
+            assert!(
+                parse(args.clone().into_iter().map(OsString::from)).is_err(),
+                "{args:?}"
+            );
+        }
+        let ok = parse(
+            ["--set-rdp-share", &d, uuid, &d]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert!(matches!(ok, Ok(Action::SetShare { ref id, .. }) if id == uuid));
+        let ok = parse(
+            ["--clear-rdp-share", &d, uuid, "--confirm"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert!(matches!(ok, Ok(Action::ClearShare { ref id, .. }) if id == uuid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_share_is_recorded_only_for_an_existing_folder_and_can_be_revoked() {
+        let dir = scratch_dir("share-cli");
+        let folder = scratch_dir("share-cli-folder");
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, b"not a folder").unwrap();
+        let id = {
+            let mut store = portico_profiles::Store::open(&dir).unwrap();
+            store
+                .save_profile(
+                    portico_model::ProfileDraft {
+                        icon: None,
+                        resolution: Default::default(),
+                        rdp_options: Default::default(),
+                        gateway: None,
+                        tags: Vec::new(),
+                        id: None,
+                        name: "QA Share".to_owned(),
+                        folder: String::new(),
+                        protocol: portico_model::Protocol::Rdp,
+                        host: "localhost".to_owned(),
+                        port: 3389,
+                        username: "synthetic".to_owned(),
+                    },
+                    portico_model::PasswordChange::Clear,
+                )
+                .unwrap()
+                .id
+        };
+        let grant_file = |dir: &Path| {
+            std::fs::read_dir(dir).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("rdp-shares")
+            })
+        };
+        // Nothing is granted by default, and every refusal leaves no file behind.
+        assert!(!grant_file(&dir));
+        assert!(set_share(&dir, &id, &plain).is_err());
+        assert!(set_share(&dir, &id, &dir.join("absent")).is_err());
+        assert!(set_share(&dir, &id, Path::new("relative")).is_err());
+        assert!(set_share(&dir, "00000000-0000-4000-8000-000000000000", &folder).is_err());
+        assert!(!grant_file(&dir));
+        // Revoking a profile without a grant is not an error and writes nothing.
+        clear_share(&dir, &id).unwrap();
+        assert!(!grant_file(&dir));
+        set_share(&dir, &id, &folder).unwrap();
+        let canonical = std::fs::canonicalize(&folder).unwrap();
+        {
+            let store = portico_profiles::Store::open(&dir).unwrap();
+            assert_eq!(store.rdp_share(&id).unwrap(), Some(canonical));
+        }
+        // The grant survives a reopen, and the revoke is on disk as well.
+        clear_share(&dir, &id).unwrap();
+        {
+            let store = portico_profiles::Store::open(&dir).unwrap();
+            assert_eq!(store.rdp_share(&id).unwrap(), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    #[test]
+    fn pin_mask_shows_eight_and_four_digits_and_hides_the_middle() {
+        let mask = mask_pin(PIN_A);
+        assert_eq!(mask, "SHA256:00:11:22:33…ee:ff");
+        assert!(!mask.contains("44556677"));
+        assert!(!mask.contains(&PIN_A[7..]));
+        assert_eq!(mask_pin("SHA256:short"), "SHA256:invalid");
+    }
+    #[test]
+    fn a_missing_profile_directory_is_refused_instead_of_created() {
+        let dir = scratch_dir("pins-missing");
+        let missing = dir.join("not-a-profile");
+        assert!(pins_report(&missing, false).is_err());
+        assert!(forget_pin(&missing, "host", 3389, PIN_A).is_err());
+        assert!(
+            !missing.exists(),
+            "read-only commands must not create a profile"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn pins_are_listed_sorted_masked_and_revoked_one_at_a_time() {
+        let dir = scratch_dir("pins-cli");
+        {
+            let mut store = portico_profiles::Store::open(&dir).unwrap();
+            store.pin_rdp_leaf("b.example", 3389, PIN_B).unwrap();
+            store.pin_rdp_leaf("a.example", 3390, PIN_A).unwrap();
+        }
+        let masked = pins_report(&dir, false).unwrap();
+        let lines: Vec<&str> = masked.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("a.example\t3390\tSHA256:00:11:22:33…ee:ff"));
+        assert!(lines[1].starts_with("b.example\t3389\tSHA256:ff:ee:dd:cc…11:00"));
+        let full = pins_report(&dir, true).unwrap();
+        assert!(full.contains(PIN_A) && full.contains(PIN_B));
+        // A stale row is refused: the pin is still there and the neighbour is
+        // untouched.
+        assert!(forget_pin(&dir, "a.example", 3390, PIN_B).is_err());
+        assert_eq!(pins_report(&dir, true).unwrap().lines().count(), 2);
+        forget_pin(&dir, "a.example", 3390, PIN_A).unwrap();
+        let left = pins_report(&dir, true).unwrap();
+        assert_eq!(left.lines().count(), 1);
+        assert!(left.contains("b.example"));
+        assert!(forget_pin(&dir, "a.example", 3390, PIN_A).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn diagnostics_report_masks_every_value_and_reads_no_password() {
+        let dir = scratch_dir("diag-cli");
+        {
+            let mut store = portico_profiles::Store::open(&dir).unwrap();
+            let draft = portico_model::ProfileDraft {
+                icon: None,
+                resolution: Default::default(),
+                rdp_options: Default::default(),
+                gateway: None,
+                tags: Vec::new(),
+                id: None,
+                name: "Проект Лира".to_owned(),
+                folder: String::new(),
+                protocol: portico_model::Protocol::Rdp,
+                host: "srv01.corp.example.lan".to_owned(),
+                port: 3389,
+                username: "operator17".to_owned(),
+            };
+            store
+                .save_profile(
+                    draft,
+                    portico_model::PasswordChange::New(portico_model::SecretText::new(
+                        "Pw-marker-42".to_owned(),
+                    )),
+                )
+                .unwrap();
+            store
+                .pin_rdp_leaf("srv01.corp.example.lan", 3389, PIN_A)
+                .unwrap();
+        }
+        let report = diagnostics_report(&dir).unwrap();
+        assert!(report.starts_with(portico_model::diagnostics::HEADER));
+        assert!(report.contains("items: 1"), "{report}");
+        assert!(
+            report.contains("s***.c***.e***.lan:3389 stored_auth=yes"),
+            "{report}"
+        );
+        assert!(report.contains("pin=SHA256:00:11:22:33…ee:ff"), "{report}");
+        let local = dir.to_string_lossy().into_owned();
+        for forbidden in [
+            "Проект",
+            "operator17",
+            "Pw-marker-42",
+            "srv01",
+            "corp",
+            "example.lan",
+            PIN_A,
+            local.as_str(),
+        ] {
+            assert!(!report.contains(forbidden), "{forbidden} leaked: {report}");
+        }
+        assert!(!report.contains("password="));
+        // The same store always produces the same bytes, and a missing profile
+        // directory is refused instead of being created.
+        assert_eq!(report, diagnostics_report(&dir).unwrap());
+        let missing = dir.join("not-a-profile");
+        assert!(diagnostics_report(&missing).is_err());
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,8 +3,8 @@
 //! changed. No egui and no I/O here; `editor.rs` draws this and writes the
 //! result back into the draft.
 //!
-//! All three texts arrive with `\n` line endings and without a BOM (the draft
-//! is normalised before it is shown), so nothing is re-normalised here.
+//! The editor removes the BOM and normalises uniform CRLF. Mixed endings
+//! remain literal in the draft and must survive outside replaced blocks.
 use portico_model::ConflictBlock;
 /// Which side wins one conflict block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,12 +20,14 @@ pub(crate) struct MergeView {
     remote: Vec<String>,
     blocks: Vec<ConflictBlock>,
     choices: Vec<Side>,
-    /// The local text ended with a newline; the result must keep that fact.
+    /// Only relevant to the combination that failed to apply.
+    pub(super) over_limit: bool,
+    /// Keep a local final newline if at least one line survives.
     local_trailing_nl: bool,
 }
 impl MergeView {
     /// `None` when a block does not fit its own text or the blocks are not
-    /// ascending and disjoint in base or local coordinates: a wrong comparison
+    /// ascending and disjoint in all three coordinate spaces: a wrong comparison
     /// is worse than none.
     pub(crate) fn new(
         base: &str,
@@ -34,7 +36,9 @@ impl MergeView {
         blocks: Vec<ConflictBlock>,
     ) -> Option<Self> {
         let base_lines: Vec<String> = base.lines().map(String::from).collect();
-        let local_lines: Vec<String> = local.lines().map(String::from).collect();
+        // Keep the CR of mixed endings in the draft: lines() would silently
+        // rewrite untouched CRLF lines to LF when we join the result.
+        let local_lines: Vec<String> = local.split_terminator('\n').map(String::from).collect();
         let remote_lines: Vec<String> = remote.lines().map(String::from).collect();
         let fits = |r: (u32, u32), len: usize| r.0 <= r.1 && (r.1 as usize) <= len;
         for b in &blocks {
@@ -50,7 +54,7 @@ impl MergeView {
         let ordered = |f: fn(&ConflictBlock) -> (u32, u32)| {
             blocks.windows(2).all(|w| f(&w[0]).1 <= f(&w[1]).0)
         };
-        if !ordered(|b| b.base) || !ordered(|b| b.local) {
+        if !ordered(|b| b.base) || !ordered(|b| b.local) || !ordered(|b| b.remote) {
             return None;
         }
         let choices = vec![Side::Local; blocks.len()];
@@ -60,6 +64,7 @@ impl MergeView {
             remote: remote_lines,
             blocks,
             choices,
+            over_limit: false,
             local_trailing_nl: local.ends_with('\n'),
         })
     }
@@ -91,12 +96,18 @@ impl MergeView {
     }
     /// Choose a side for block `i`; an out-of-range index is a no-op.
     pub(crate) fn choose(&mut self, i: usize, side: Side) {
-        if let Some(slot) = self.choices.get_mut(i) {
+        if let Some(slot) = self.choices.get_mut(i)
+            && *slot != side
+        {
             *slot = side;
+            self.over_limit = false;
         }
     }
     pub(crate) fn choose_all(&mut self, side: Side) {
-        self.choices.fill(side);
+        if self.choices.iter().any(|&old| old != side) {
+            self.choices.fill(side);
+            self.over_limit = false;
+        }
     }
     /// How many blocks currently resolve to the server side.
     pub(crate) fn remote_count(&self) -> usize {
@@ -126,10 +137,9 @@ impl MergeView {
         }
         out.extend(self.local[cursor..].iter().map(String::as_str));
         let mut text = out.join("\n");
-        // A local text of "\n" is one empty line: the join gives an empty
-        // string, so the newline is restored unconditionally, not only for a
-        // non-empty result.
-        if self.local_trailing_nl {
+        // Both [] and [""] join to "". Only the retained blank line needs
+        // its terminator; deleting every line must not leave a phantom line.
+        if !out.is_empty() && self.local_trailing_nl {
             text.push('\n');
         }
         text
@@ -143,6 +153,22 @@ mod tests {
             base,
             local,
             remote,
+        }
+    }
+    #[test]
+    fn merge_deleting_every_line_differs_from_retaining_one_blank_line() {
+        for (server, count, expected) in [("", 0, ""), ("\n", 1, "\n"), ("new\n", 1, "new\n")] {
+            let mut view = MergeView::new(
+                "base\n",
+                "mine\n",
+                server,
+                vec![block((0, 1), (0, 1), (0, count))],
+            )
+            .unwrap();
+            view.choose_all(Side::Remote);
+            assert_eq!(view.merged().as_bytes(), expected.as_bytes());
+            view.choose_all(Side::Local);
+            assert_eq!(view.merged(), "mine\n");
         }
     }
     #[test]
@@ -225,6 +251,20 @@ mod tests {
         assert!(MergeView::new(text, text, text, overlapping_local).is_none());
         let valid = vec![block((0, 1), (0, 1), (0, 1))];
         assert!(MergeView::new(text, text, text, valid).is_some());
+    }
+    #[test]
+    fn remote_ranges_cannot_repeat_or_reorder_server_lines() {
+        let build = |first, second| {
+            let blocks = vec![block((0, 1), (0, 1), first), block((1, 2), (1, 2), second)];
+            MergeView::new("a\nb", "A\nB", "X\nY\nZ", blocks)
+        };
+        assert!(build((0, 2), (1, 3)).is_none());
+        assert!(build((2, 3), (0, 1)).is_none());
+        for (second, expected) in [((1, 3), "X\nY\nZ"), ((1, 1), "X")] {
+            let mut view = build((0, 1), second).expect("adjacent ranges");
+            view.choose_all(Side::Remote);
+            assert_eq!(view.merged(), expected);
+        }
     }
     #[test]
     fn empty_blocks_keep_the_local_text() {

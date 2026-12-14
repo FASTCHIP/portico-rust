@@ -1,10 +1,11 @@
 mod interactive;
 mod jump;
+mod mux;
 mod reconnect;
 use crate::{TransferLimits, TransferSession};
 pub use interactive::{InteractiveField, InteractiveRequest};
 pub use jump::JumpRoute;
-pub use reconnect::{Attempts, PolicyError, ReconnectPolicy};
+pub use reconnect::{Attempts, CancelToken, Outcome, PolicyError, ReconnectPolicy, Supervisor};
 pub use russh::keys::ssh_key::{PrivateKey, PublicKey};
 use russh::{
     Channel, ChannelMsg, Disconnect, client,
@@ -50,6 +51,8 @@ pub enum Error {
     Timeout(&'static str),
     #[error("SSH authentication rejected")]
     AuthenticationRejected,
+    #[error("selected SSH key does not match the fingerprint of its key-list entry")]
+    KeyFingerprintMismatch,
     #[error("invalid SSH interactive reply")]
     InvalidInteractiveReply,
     #[error("operation canceled")]
@@ -64,6 +67,8 @@ pub enum Error {
     NotAFile,
     #[error("file is not UTF-8 editor text")]
     NotText,
+    #[error("text has a character the target encoding cannot store")]
+    Unencodable,
     #[error("editor snapshot belongs to another SFTP session")]
     WrongEditSession,
     #[error("source file no longer exists")]
@@ -76,10 +81,22 @@ pub enum Error {
     ReplaceUnsupported,
     #[error("staging file is not a new private regular file")]
     StageNotPrivate,
+    #[error("partial download no longer matches the file it was started from")]
+    StageChanged,
     #[error("server did not confirm the staging file's content, mode or owner")]
     StageUnconfirmed,
     #[error("remote entry changed or is not the confirmed type")]
     EntryChanged,
+    #[error("the remote directory already exists: {0}")]
+    DirectoryExists(String),
+    #[error("a local tree was refused: {0}")]
+    TreeRefused(String),
+    #[error("uploaded bytes did not match the local file: {0}")]
+    TreeMismatch(String),
+    #[error("use three octal digits; setuid, setgid and sticky bits are not accepted here")]
+    InvalidMode,
+    #[error("server did not confirm the requested permissions")]
+    ModeUnconfirmed,
     #[error("destination already exists")]
     DestinationExists,
     #[error("server did not confirm publication; check the destination before retrying: {0}")]
@@ -146,6 +163,74 @@ impl HostPin {
 fn fingerprint(key: &PublicKey) -> String {
     key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
         .to_string()
+}
+
+/// Strips the `SHA256:` prefix and `=` padding, the spelling the key list
+/// stores, so a stored entry and a live key can be compared directly.
+pub fn normalize_fingerprint(text: &str) -> String {
+    let text = text.trim();
+    let text = text.strip_prefix("SHA256:").unwrap_or(text);
+    text.trim_end_matches('=').to_owned()
+}
+
+/// Stored-form fingerprint of a decoded private key.
+pub fn key_fingerprint(key: &PrivateKey) -> String {
+    normalize_fingerprint(&fingerprint(key.public_key()))
+}
+
+/// What a key file can do without a passphrase.
+///
+/// Reading a key file is the only way to know whether it is encrypted, so this
+/// function reads at most [`MAX_KEY_BYTES`] of it, is never called for a path
+/// outside the user's own drive, and returns no key material and no path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeyFileProbe {
+    /// The file decodes without a passphrase; the value is the stored-form
+    /// fingerprint of the decoded key.
+    Usable(String),
+    /// A valid key that needs a passphrase the caller has not supplied.
+    NeedsPassphrase,
+    /// Missing, not a file, too large, or not a private key at all.
+    Unusable,
+}
+
+/// Decides whether a key file can be used for a login without asking the user
+/// for a passphrase. A file that is missing or unreadable is reported, never
+/// guessed at, and a decode failure other than "encrypted" is `Unusable`.
+pub async fn probe_key_file(path: &std::path::Path) -> KeyFileProbe {
+    let metadata = match tokio::fs::metadata(path).await {
+        Ok(m) if m.is_file() => m,
+        _ => return KeyFileProbe::Unusable,
+    };
+    if metadata.len() > MAX_KEY_BYTES as u64 {
+        return KeyFileProbe::Unusable;
+    }
+    let file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(_) => return KeyFileProbe::Unusable,
+    };
+    let mut text = Zeroizing::new(Vec::new());
+    if file
+        .take((MAX_KEY_BYTES + 1) as u64)
+        .read_to_end(&mut text)
+        .await
+        .is_err()
+        || text.len() > MAX_KEY_BYTES
+    {
+        return KeyFileProbe::Unusable;
+    }
+    let decoded = tokio::task::spawn_blocking(move || {
+        let Ok(encoded) = std::str::from_utf8(&text) else {
+            return KeyFileProbe::Unusable;
+        };
+        match russh::keys::decode_secret_key(encoded, None) {
+            Ok(key) => KeyFileProbe::Usable(key_fingerprint(&key)),
+            Err(russh::keys::Error::KeyIsEncrypted) => KeyFileProbe::NeedsPassphrase,
+            Err(_) => KeyFileProbe::Unusable,
+        }
+    })
+    .await;
+    decoded.unwrap_or(KeyFileProbe::Unusable)
 }
 
 /// A key observed on a rejected connection. It is not a trusted pin.
@@ -289,6 +374,10 @@ pub enum Credential {
     KeyFile {
         path: PathBuf,
         passphrase: Option<Zeroizing<String>>,
+        /// Fingerprint recorded for this key in the key list. When present the
+        /// decoded key must produce exactly this fingerprint, otherwise the
+        /// login stops before any authentication attempt.
+        expected_fingerprint: Option<String>,
     },
 }
 
@@ -329,7 +418,11 @@ impl VerifiedConnection {
                 .await?
             }
             Credential::PrivateKey(key) => self.authenticate_key(username, *key).await?,
-            Credential::KeyFile { path, passphrase } => {
+            Credential::KeyFile {
+                path,
+                passphrase,
+                expected_fingerprint,
+            } => {
                 if !control("key path metadata", tokio::fs::metadata(&path))
                     .await?
                     .is_file()
@@ -362,6 +455,11 @@ impl VerifiedConnection {
                     .map_err(std::io::Error::other)?
                 })
                 .await?;
+                if let Some(expected) = expected_fingerprint
+                    && key_fingerprint(&key) != normalize_fingerprint(&expected)
+                {
+                    return Err(Error::KeyFingerprintMismatch);
+                }
                 self.authenticate_key(username, key).await?
             }
         };
@@ -376,6 +474,8 @@ impl VerifiedConnection {
             handle: self.handle,
             gateway: self.gateway,
             pty_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            mux_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            probe_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             sftp_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -411,6 +511,8 @@ pub struct Session {
     gateway: Option<jump::Gateway>,
     handle: client::Handle<HostCheck>,
     pty_slot: Arc<tokio::sync::Semaphore>,
+    mux_slot: Arc<tokio::sync::Semaphore>,
+    probe_slot: Arc<tokio::sync::Semaphore>,
     sftp_slot: Arc<tokio::sync::Semaphore>,
 }
 impl Session {

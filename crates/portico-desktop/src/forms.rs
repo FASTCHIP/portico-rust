@@ -6,7 +6,7 @@ use portico_model::{
     AccountMeta, Command, Language, PasswordChange, ProfileDraft, ProfileMeta, Protocol,
     SecretText, Settings, Theme, UI_SCALE_PERCENTAGES, UiFontWeight,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 mod plan;
@@ -189,12 +189,115 @@ enum RdpPage {
     General,
     Display,
     Experience,
+    Share,
     Export,
     Security,
 }
+/// The "Local folder" page: an empty picker until the person chooses a folder,
+/// and the profile whose grant the store was already asked about.
+struct ShareDraft {
+    pick: crate::picker::Selection,
+    asked: Option<String>,
+    /// The folder this page showed last for `shown.0`, so a change made in
+    /// another window can be named instead of silently swapping the folder.
+    shown: Option<(String, Option<PathBuf>)>,
+    /// The profile whose answer this page caused by its own write: a change it
+    /// made itself must not be reported as somebody else's.
+    written: Option<String>,
+    /// A local queue refusal has no matching store reply. Keep it visible
+    /// until another explicit action instead of retrying on each repaint.
+    refused: Option<ShareDispatch>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShareDispatch {
+    Read,
+    Write,
+}
+/// Whether the grant page may offer a revoke right now. A revoke while the
+/// system dialog is still running would race its late answer: the folder would
+/// come straight back as a fresh write without a new confirmation, so a person
+/// who took the grant away would see it return. A command already queued by
+/// this page refuses the second one too, so one frame never carries two writes.
+fn revoke_offered(known: bool, has_folder: bool, dialog_running: bool, queued: bool) -> bool {
+    known && has_folder && !dialog_running && !queued
+}
+/// Whether the grant page may ask the store again right now. "Refresh" is the
+/// only control here that produces a read, and a read is not free: it marks the
+/// answer as pending, so the page drops back to "reading" and the folder picker
+/// is disabled. Asking it while this page's system dialog is running hides the
+/// very choice being made and makes that choice wait for a second answer;
+/// asking it in the same frame as a queued write puts two answers into the one
+/// slot the page compares against, and only the first one that arrives is kept.
+/// Both are refused instead of quietly losing what the person did.
+fn refresh_offered(known: bool, dialog_running: bool, queued: bool) -> bool {
+    known && !dialog_running && !queued
+}
+
+/// Whether the folder the person just picked is the one the store already
+/// holds, so the page may leave without writing.
+///
+/// A write for a folder that is already in effect costs a full round trip: the
+/// page drops back to "Reading the grant…" for an answer it is already showing,
+/// and a store that cannot be written at this moment (a read-only volume, a file
+/// held by a backup) answers with a refusal for a folder that is still shared.
+/// The comparison is therefore the narrowest one that can only make two
+/// spellings of one path equal — the `\\?\` and `\\?\UNC\` prefixes the system
+/// dialog may add against the canonical form the store keeps, trailing
+/// separators, and, on Windows where the filesystem ignores case, ASCII case.
+/// Anything else, including a folder that merely looks similar, is a new choice
+/// and goes to the store, which stays the only judge of what it keeps.
+fn same_folder(stored: Option<&Path>, picked: &Path) -> bool {
+    let Some(stored) = stored else {
+        return false;
+    };
+    let kept = comparable(stored);
+    let chosen = comparable(picked);
+    if cfg!(windows) {
+        kept.eq_ignore_ascii_case(&chosen)
+    } else {
+        kept == chosen
+    }
+}
+
+/// The bytes of `path` with exactly those spelling differences the filesystem
+/// itself ignores removed, and nothing else.
+fn comparable(path: &Path) -> Vec<u8> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut out = match bytes.strip_prefix(br"\\?\") {
+        Some(rest)
+            if rest
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case(br"UNC\")) =>
+        {
+            let mut unc = br"\\".to_vec();
+            unc.extend_from_slice(&rest[4..]);
+            unc
+        }
+        Some(rest) => rest.to_vec(),
+        None => bytes.to_vec(),
+    };
+    while out.len() > 1 && matches!(out.last(), Some(b'\\' | b'/')) {
+        // "C:\" is the root of a drive; "C:" alone is that drive's current
+        // folder, so the separator is part of the meaning there.
+        if out.len() == 3 && out[1] == b':' {
+            break;
+        }
+        out.pop();
+    }
+    out
+}
+
 pub(crate) struct ProfileForm {
     rdp_page: RdpPage,
+    /// The grant page's own state: the folder picker, the profile the store was
+    /// already asked about, and the write the page produced. Boxed because the
+    /// details window keeps this form inside an enum where size matters.
+    share: Box<ShareDraft>,
+    /// A command produced by a page rather than by the Save button (the grant
+    /// write); it takes the same one-command-per-frame path as Save.
+    pending: Option<Box<Command>>,
     export: Box<crate::rdp_file::Export>,
+    import: Box<crate::rdp_file::Import>,
     had_password: bool,
     focus_name: bool,
     draft: ProfileDraft,
@@ -207,6 +310,12 @@ pub(crate) struct ProfileForm {
     password: Secret,
 }
 impl ProfileForm {
+    /// Tests only: count the grant page's system dialog as running, so the page
+    /// can be driven without opening a real window.
+    #[cfg(test)]
+    pub(crate) fn pretend_dialog(&mut self) {
+        self.share.pick.pretend_dialog();
+    }
     pub fn new(meta: Option<ProfileMeta>, folder: String) -> Self {
         let had_password = meta.as_ref().is_some_and(|p| p.has_password);
         let (draft, original) = match meta {
@@ -265,7 +374,16 @@ impl ProfileForm {
             focus_name: true,
             had_password,
             rdp_page: RdpPage::General,
+            share: Box::new(ShareDraft {
+                pick: crate::picker::Selection::folder(),
+                asked: None,
+                shown: None,
+                written: None,
+                refused: None,
+            }),
+            pending: None,
             export: Default::default(),
+            import: Default::default(),
             original_gateway: draft.gateway.clone(),
             port: draft.port.to_string(),
             tags_text,
@@ -276,12 +394,71 @@ impl ProfileForm {
             password: Secret::default(),
         }
     }
+    /// Applies what a `.rdp` file said, key by key. Only keys the file really
+    /// carried are applied, the tab's own clipboard policy is never touched, and
+    /// a size the tab cannot request leaves the chosen one in place.
+    fn apply_import(&mut self, params: portico_model::rdp::file::Imported) {
+        let set = |key: &str| params.applied.iter().any(|k| k == key);
+        if let Some(host) = params.host {
+            self.draft.host = host;
+        }
+        if let Some(port) = params.port {
+            self.port = port.to_string();
+        }
+        if let Some(user) = params.username {
+            self.draft.username = user;
+        }
+        if let Some(resolution) = params.resolution {
+            self.draft.resolution = resolution;
+        }
+        let o = &mut self.draft.rdp_options;
+        if let Some(depth) = params.depth {
+            o.depth = depth;
+        }
+        if set("authentication level") {
+            o.strict_name = params.options.strict_name;
+        }
+        for (key, value, slot) in [
+            (
+                "disable wallpaper",
+                params.options.wallpaper,
+                &mut o.wallpaper,
+            ),
+            (
+                "disable full window drag",
+                params.options.dragging,
+                &mut o.dragging,
+            ),
+            (
+                "disable menu anims",
+                params.options.animations,
+                &mut o.animations,
+            ),
+            ("disable themes", params.options.styles, &mut o.styles),
+            (
+                "allow font smoothing",
+                params.options.smoothing,
+                &mut o.smoothing,
+            ),
+            (
+                "allow desktop composition",
+                params.options.composition,
+                &mut o.composition,
+            ),
+        ] {
+            if set(key) {
+                *slot = value;
+            }
+        }
+    }
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         lang: Language,
         accounts: &[AccountMeta],
         profiles: &[ProfileMeta],
+        share: &crate::state::RdpShare,
+        drive: &crate::state::RdpDrive,
     ) -> Option<Command> {
         let t = |a, b| lang.text(a, b);
         let rdp = self.draft.protocol == Protocol::Rdp;
@@ -292,6 +469,7 @@ impl ProfileForm {
                     (RdpPage::General, t("Общие", "General"), 78.),
                     (RdpPage::Display, t("Экран", "Display"), 76.),
                     (RdpPage::Experience, t("Взаимодействие", "Experience"), 132.),
+                    (RdpPage::Share, t("Локальная папка", "Local folder"), 132.),
                     (
                         RdpPage::Export,
                         t("Ресурсы (.rdp)", "Resources (.rdp)"),
@@ -305,8 +483,12 @@ impl ProfileForm {
                             Button::new(name).selected(self.rdp_page == page),
                         )
                         .clicked()
+                        && self.rdp_page != page
                     {
                         self.rdp_page = page;
+                        // Re-entering the grant page asks the store again instead
+                        // of showing what another window may have changed since.
+                        self.share.asked = None;
                     }
                 }
             });
@@ -545,7 +727,286 @@ impl ProfileForm {
                     "Сервер может ограничить эффекты своей политикой.",
                     "Server policy may restrict effects.",
                 ));
+                ui.separator();
+                ui.strong(t(
+                    "Буфер обмена встроенной вкладки",
+                    "Clipboard of the built-in tab",
+                ));
+                ui.checkbox(
+                    &mut o.clipboard.to_remote,
+                    t(
+                        "Копирование из Portico в удалённый сеанс",
+                        "Copying from Portico to the remote session",
+                    ),
+                );
+                ui.checkbox(
+                    &mut o.clipboard.to_local,
+                    t(
+                        "Вставка из удалённого сеанса в Portico",
+                        "Pasting from the remote session into Portico",
+                    ),
+                );
+                use portico_model::rdp::clipboard::Caution;
+                let note = match o.clipboard.caution() {
+                    Some(Caution::NotAdvertised) => t(
+                        "Выключено: канал не объявляется и ни один байт не передаётся.",
+                        "Off: the channel is not advertised and no byte is transferred.",
+                    ),
+                    Some(Caution::LocalPasteBlocked) => t(
+                        "Теперь только в удалённый сеанс: вставка из него запрещена политикой, а не сервером.",
+                        "Only to the remote session: pasting from it is blocked by policy, not by the server.",
+                    ),
+                    Some(Caution::RemotePasteBlocked) => t(
+                        "Теперь только из удалённого сеанса: копирование в него запрещено политикой, а не сервером.",
+                        "Only from the remote session: copying to it is blocked by policy, not by the server.",
+                    ),
+                    None => t(
+                        "Разрешено в обе стороны; канал объявляется серверу при следующем входе.",
+                        "Both directions allowed; the channel is advertised to the server at the next login.",
+                    ),
+                };
+                ui.small(note);
+                ui.small(t(
+                                    "Только текст (CF_UNICODETEXT), до 256 КиБ. Файлы и изображения не передаются, буфер обмена Windows не используется.",
+                                    "Plain text only (CF_UNICODETEXT), up to 256 KiB. Files and images are not transferred and the Windows clipboard is not used.",
+                                ));
+            } else if self.rdp_page == RdpPage::Share {
+                ui.strong(t(
+                    "Папка, доступная серверу",
+                    "Folder available to the server",
+                ));
+                ui.label(t(
+                    "Один каталог этого компьютера можно подключить к сеансу как диск PCO. Согласие относится только к этому профилю: копия, импорт и повторный вход его не наследуют. Пока папка не выбрана, диск серверу не объявляется.",
+                    "One folder on this computer can appear in the session as drive PCO. The grant belongs to this profile alone: a copy, an import and a reconnect never inherit it. While no folder is chosen, no disk is advertised to the server.",
+                ));
+                match self.draft.id.clone() {
+                    None => {
+                        ui.small(t(
+                            "Сначала сохраните профиль: согласие привязано к его идентификатору.",
+                            "Save the profile first: the grant belongs to its identifier.",
+                        ));
+                    }
+                    Some(id) => {
+                        // A grant can change under this page: another window
+                        // revokes the folder or picks another one, and the next
+                        // read comes back different. That is named instead of
+                        // quietly swapping what is on screen, so nobody believes
+                        // the folder they chose is still shared. The answer to
+                        // this page's own write is not somebody else's change.
+                        let read_refused = self.share.refused == Some(ShareDispatch::Read);
+                        let answered = share.describes(&id);
+                        let known = !read_refused && answered && !share.unknown();
+                        let mut changed: Option<(&'static str, &'static str)> = None;
+                        if known {
+                            if self.share.written.as_deref() == Some(id.as_str()) {
+                                self.share.written = None;
+                            } else if let Some(before) = self
+                                .share
+                                .shown
+                                .as_ref()
+                                .filter(|(profile, _)| profile == &id)
+                                .map(|(_, folder)| folder.clone())
+                                && before.as_ref() != share.root()
+                            {
+                                changed = Some(match (before.is_some(), share.root()) {
+                                    (true, None) => (
+                                        "Согласие отозвано в другом окне: папка больше не передаётся.",
+                                        "The grant was revoked in another window: the folder is no longer shared.",
+                                    ),
+                                    (true, Some(_)) => (
+                                        "Согласие изменено в другом окне: показана папка, которую хранит хранилище.",
+                                        "The grant was changed in another window: the folder shown is the one the store holds.",
+                                    ),
+                                    _ => (
+                                        "Папка выдана в другом окне: показана та, что записана в согласии.",
+                                        "The folder was granted in another window: the one shown is the granted folder.",
+                                    ),
+                                });
+                            }
+                            self.share.shown = Some((id.clone(), share.root().cloned()));
+                        }
+                        if self.share.refused == Some(ShareDispatch::Write) {
+                            warning(
+                                ui,
+                                t(
+                                    "Изменение не отправлено. Повторите действие.",
+                                    "Change not sent. Try again.",
+                                ),
+                            );
+                        }
+                        if read_refused {
+                            warning(
+                                ui,
+                                t(
+                                    "Запрос папки не отправлен. Нажмите «Обновить».",
+                                    "Folder request not sent. Click Refresh.",
+                                ),
+                            );
+                            if let Some(root) = share.root().filter(|_| answered) {
+                                ui.label(t("Последняя известная папка:", "Last known folder:"));
+                                ui.monospace(root.display().to_string());
+                            }
+                        } else if !answered {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(t("Чтение согласия…", "Reading the grant…"));
+                            });
+                        } else if !known {
+                            ui.label(t("Статус папки неизвестен.", "Folder status unknown."));
+                            if let Some(root) = share.root() {
+                                ui.label(t("Последняя известная папка:", "Last known folder:"));
+                                ui.monospace(root.display().to_string());
+                            }
+                            if let Some(error) = share.error() {
+                                warning(ui, error);
+                            }
+                        } else {
+                            match share.root() {
+                                Some(root) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(t("Диск PCO:", "Drive PCO:"));
+                                        ui.monospace(root.display().to_string());
+                                    });
+                                }
+                                None => {
+                                    ui.label(t(
+                                        "Диск не передаётся: папка не выбрана.",
+                                        "No disk is shared: no folder is chosen.",
+                                    ));
+                                }
+                            }
+                            if let Some(error) = share.error() {
+                                ui.small(t("Без изменений.", "Unchanged."));
+                                warning(ui, error);
+                            }
+                            // Said out loud, not implied: the folder changed
+                            // while this page was open.
+                            if let Some((ru, en)) = changed {
+                                ui.small(t(ru, en));
+                            }
+                            // What the last session measured, never what the folder
+                            // setting suggests: a grant and a confirmed channel are
+                            // two different facts.
+                            match drive.outcome(&id, share.root()) {
+                                Some(crate::state::DriveOutcome::Attached) => {
+                                    ui.small(t(
+                                        "Последний сеанс: сервер подтвердил канал диска, папка была доступна как диск PCO.",
+                                        "Last session: the server confirmed the drive channel, so the folder was available as drive PCO.",
+                                    ));
+                                }
+                                Some(crate::state::DriveOutcome::Unconfirmed(state)) => warning(
+                                    ui,
+                                    &format!(
+                                        "{} [{state}]",
+                                        t(
+                                            "Последний сеанс: сервер не подтвердил канал диска, папка осталась недоступной.",
+                                            "Last session: the server did not confirm the drive channel, so the folder stayed unavailable.",
+                                        )
+                                    ),
+                                ),
+                                // Whether the channel was measured is only shown
+                                // together with a folder the page can point at:
+                                // after a revoke there is nothing to promise, and
+                                // the line above already says no disk is shared.
+                                None if share.root().is_some() => {
+                                    ui.small(t(
+                                        "Состояние канала появится после первого сеанса с этой папкой.",
+                                        "The channel state appears after the first session with this folder.",
+                                    ));
+                                }
+                                None => {}
+                            }
+                        }
+                        ui.add_enabled_ui(known, |ui| {
+                            self.share.pick.ui(ui, lang, None, known);
+                        });
+                        // One confirmation in the system dialog is the whole
+                        // choice; the store canonicalizes it and answers with
+                        // what it kept, so nothing is shown until then. A path
+                        // only becomes a write against the answer this page is
+                        // showing for this very profile: while another read is
+                        // in flight the choice waits for it instead of writing
+                        // blind, and then leaves exactly once.
+                        if let Some(root) = self.share.pick.path().filter(|_| known) {
+                            self.share.pick = crate::picker::Selection::folder();
+                            // The folder that is still in effect is not a new
+                            // consent: writing it again would drop this page
+                            // back to "Reading the grant…" for an answer it
+                            // already shows. Only a different folder becomes a
+                            // write; the choice itself is never kept, so a
+                            // late answer cannot replay it.
+                            if !same_folder(share.root().map(PathBuf::as_path), &root) {
+                                self.share.written = Some(id.clone());
+                                self.pending = Some(Box::new(Command::SetRdpShare {
+                                    request: 0, // Assigned by Workspace on dispatch.
+                                    profile: id.clone(),
+                                    root,
+                                }));
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            let has_folder = share.root().is_some();
+                            let dialog_running = self.share.pick.waiting();
+                            let refresh = refresh_offered(
+                                answered || read_refused,
+                                dialog_running,
+                                self.pending.is_some(),
+                            );
+                            if ui
+                                .add_enabled(
+                                    revoke_offered(
+                                        known,
+                                        has_folder,
+                                        dialog_running,
+                                        self.pending.is_some(),
+                                    ),
+                                    Button::new(t("Отозвать", "Revoke")),
+                                )
+                                .clicked()
+                            {
+                                self.share.written = Some(id.clone());
+                                self.pending = Some(Box::new(Command::ClearRdpShare {
+                                    request: 0, // Assigned by Workspace on dispatch.
+                                    profile: id.clone(),
+                                }));
+                            }
+                            if ui
+                                .add_enabled(refresh, Button::new(t("Обновить", "Refresh")))
+                                .clicked()
+                            {
+                                self.share.asked = None;
+                            }
+                        });
+                        // Said out loud instead of leaving a grey button without a
+                        // reason: the revoke is unavailable only while the system
+                        // dialog of this very page is running.
+                        if self.share.pick.waiting() && share.root().is_some() {
+                            ui.small(t(
+                                "Пока открыт системный диалог выбора, отзыв недоступен: сначала отмените или завершите выбор.",
+                                "The grant cannot be revoked while the system folder dialog is open: cancel or finish the choice first.",
+                            ));
+                        }
+                        // The same honesty for the only read on this page: a
+                        // refresh during a choice or a write would hide the
+                        // folder the person just picked. With an answer on
+                        // screen this is exactly the gate's negation.
+                        if known && (self.share.pick.waiting() || self.pending.is_some()) {
+                            ui.small(t(
+                                "«Обновить» недоступно, пока идёт выбор папки или не завершена запись согласия: повторное чтение скрыло бы выбранное.",
+                                "Refresh is unavailable while a folder is being chosen or the grant write has not finished: a second read would hide the folder you picked.",
+                            ));
+                        }
+                    }
+                }
+                ui.small(t(
+                    "Диск подключается при следующем входе. Целиком диск компьютера не передаётся: только выбранный каталог.",
+                    "The disk is attached at the next login. The whole computer is never shared, only the chosen folder.",
+                ));
             } else if self.rdp_page == RdpPage::Export {
+                if let Some(params) = self.import.ui(ui, lang) {
+                    self.apply_import(params);
+                }
+                ui.separator();
                 self.export.ui(
                     ui,
                     lang,
@@ -586,6 +1047,11 @@ impl ProfileForm {
                 .show(ui, |ui| body(ui));
         } else {
             body(ui);
+        }
+        // A page command (the grant write) leaves through the same path as Save:
+        // one command per frame, so a save and a grant write never interleave.
+        if let Some(command) = self.pending.take() {
+            return Some(*command);
         }
         let port = self.port.trim().parse::<u16>().ok().filter(|p| *p != 0);
         let binding_changed = self
@@ -648,6 +1114,46 @@ impl ProfileForm {
             Some(Command::SaveProfile { draft, password })
         } else {
             None
+        }
+    }
+
+    /// The profile whose folder grant this form still has to ask about. Asked
+    /// once per opening of the page (and again after "Refresh"), so the read is
+    /// not repeated every frame, and never for a profile that is not saved yet.
+    pub fn share_pending(&mut self) -> Option<String> {
+        if self.draft.protocol != Protocol::Rdp || self.rdp_page != RdpPage::Share {
+            // Leaving the page drops the read: coming back asks the store again
+            // instead of showing what another window may have changed since.
+            self.share.asked = None;
+            return None;
+        }
+        let id = self.draft.id.clone()?;
+        if self.share.asked.as_deref() == Some(id.as_str()) {
+            return None;
+        }
+        self.share.asked = Some(id.clone());
+        self.share.refused = None;
+        Some(id)
+    }
+
+    pub fn share_read_refused(&mut self) {
+        self.share.refused = Some(ShareDispatch::Read);
+    }
+
+    pub fn share_write_dispatched(&mut self, sent: bool) {
+        self.share.refused = (!sent).then_some(ShareDispatch::Write);
+        if !sent {
+            self.share.written = None;
+        }
+    }
+
+    /// The workspace refused the read because the answer for this profile is
+    /// still out. Ask again on the next frame instead of leaving the page
+    /// waiting for an answer it never sent; the read that is in flight finishes
+    /// first, and the retry then shows whatever the store says at that point.
+    pub fn share_retry(&mut self, profile: &str) {
+        if self.share.asked.as_deref() == Some(profile) {
+            self.share.asked = None;
         }
     }
 }
@@ -997,6 +1503,63 @@ impl AccountForm {
     }
 }
 
+/// Editing state of the key manager dialog. It never holds key bytes, a
+/// passphrase or an agent handle: the fields only describe a file the user
+/// already owns, and the path is stored, not opened.
+#[derive(Default)]
+pub(crate) struct KeysForm {
+    pub label: String,
+    /// Index into [`KEY_ALGORITHMS`].
+    pub algorithm: usize,
+    pub fingerprint: String,
+    pub path: String,
+    pub comment: String,
+    /// Entry loaded into the fields; `None` means the fields describe a new one.
+    pub selected: Option<u64>,
+}
+
+/// Algorithms the manager offers, in display order. The list is closed on
+/// purpose: an unknown algorithm is refused by the model, never guessed.
+pub(crate) const KEY_ALGORITHMS: [portico_model::keys::Algorithm; 5] = [
+    portico_model::keys::Algorithm::Ed25519,
+    portico_model::keys::Algorithm::EcdsaP256,
+    portico_model::keys::Algorithm::EcdsaP384,
+    portico_model::keys::Algorithm::Rsa2048,
+    portico_model::keys::Algorithm::Rsa4096,
+];
+
+impl KeysForm {
+    /// Loads one saved entry into the fields for editing.
+    pub fn edit(&mut self, entry: &portico_model::keys::KeyEntry) {
+        self.label = entry.label.clone();
+        self.algorithm = KEY_ALGORITHMS
+            .iter()
+            .position(|a| *a == entry.algorithm)
+            .unwrap_or(0);
+        self.fingerprint = entry.fingerprint.clone();
+        self.path = entry.path.clone();
+        self.comment = entry.comment.clone();
+        self.selected = Some(entry.id);
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// State of the pinned-certificate window (plan items 7.1 and 8.1). The rows
+/// themselves come from the store through `Event::RdpPins`; this holds only
+/// what the person is doing with them.
+#[derive(Default)]
+pub(crate) struct TrustForm {
+    /// Show the full SHA-256 values instead of eight-plus-four.
+    pub full: bool,
+    /// The exact row awaiting the second click. It holds the address and the
+    /// fingerprint the person saw, so a refreshed list can never move the
+    /// confirmation onto a different certificate.
+    pub confirm: Option<(String, u16, String)>,
+}
+
 pub(crate) enum Dialog {
     About,
     Tools(crate::tools::Tool),
@@ -1035,17 +1598,42 @@ pub(crate) enum Dialog {
         name: String,
         is_dir: bool,
     },
+    /// Change the permissions of one entry the listing showed. `shown` is the
+    /// whole mode from that row (type bits included) and `input` is the octal
+    /// the person is typing; nothing is sent until the value parses.
+    Mode {
+        pane: u64,
+        dir: String,
+        name: String,
+        shown: u32,
+        input: String,
+    },
     Transfer {
         pane: u64,
         dir: String,
         name: Option<String>,
         local: crate::picker::Selection,
     },
+    /// Confirmed upload of the names a comparison reported as existing only
+    /// locally. `rows` holds one name each with its checkbox; nothing is sent
+    /// until the person presses the button, and only ticked names are sent.
+    Sync {
+        pane: u64,
+        comparison: u64,
+        path: String,
+        local: std::path::PathBuf,
+        rows: Vec<(String, bool)>,
+    },
     /// Explicit consent for a content-free session journal of one SSH pane.
     Journal {
         pane: u64,
         consent: bool,
     },
+    /// Saved SSH key descriptions: list, add, rename, comment, remove, default.
+    Keys(KeysForm),
+    /// Pinned RDP certificates: list with masked fingerprints and a two-step
+    /// revoke. The store refuses a stale row, so the window only proposes.
+    Trust(TrustForm),
 }
 
 pub(crate) enum DialogAction {
@@ -1057,6 +1645,14 @@ pub(crate) enum DialogAction {
     Close,
     Open(Dialog),
     Send(Command),
+    /// Send the names the person ticked in the synchronisation dialog. The
+    /// workspace re-checks each one against the comparison it still holds, so
+    /// the dialog only proposes.
+    Sync {
+        pane: u64,
+        comparison: u64,
+        names: Vec<String>,
+    },
     /// Start recording the pane's session; the consent checkbox was ticked.
     JournalStart(u64),
     /// Stop recording and close the journal file.
@@ -1066,6 +1662,15 @@ pub(crate) enum DialogAction {
     /// One edit of the saved tunnel rules; applied by the workspace, which
     /// persists the list only after the store delivered its record.
     Forwards(ForwardsEdit),
+    /// One edit of the saved key descriptions; persisted the same way.
+    Keys(crate::state::KeyEdit),
+    /// Propose one revoke of a pinned RDP certificate. The workspace sends it
+    /// and the store decides; nothing is written by the dialog itself.
+    ForgetPin {
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
 }
 
 /// What the tunnel dialog may change in the saved rule list. Nothing here
@@ -1277,9 +1882,34 @@ pub(crate) fn settings_ui(ui: &mut egui::Ui, form: &mut Settings, lang: Language
     }
 }
 pub(crate) fn valid_local(path: &str) -> Option<PathBuf> {
-    let path = path.trim();
+    // Check the literal suffix before Path normalises a trailing slash or /.
+    // Never trim a typed filename into a different document.
+    if path.chars().any(char::is_control)
+        || path.ends_with(std::path::is_separator)
+        || path
+            .strip_suffix('.')
+            .is_some_and(|s| s.ends_with(std::path::is_separator))
+        || crate::state::has_windows_path_alias(path)
+    {
+        return None;
+    }
     let p = PathBuf::from(path);
-    (p.is_absolute() && p.file_name().is_some() && !path.chars().any(char::is_control)).then_some(p)
+    (p.is_absolute() && p.file_name().is_some()).then_some(p)
+}
+/// A folder the grant page may redirect, typed by hand. The system dialog
+/// already answers with a drive root for a folder, so a root typed by hand has
+/// to be accepted as well: it has no file name, but it is a real directory.
+pub(crate) fn valid_local_folder(path: &str) -> Option<PathBuf> {
+    if crate::state::has_windows_path_alias(path) {
+        return None;
+    }
+    let p = PathBuf::from(path);
+    let root = p
+        .components()
+        .next_back()
+        .is_some_and(|c| c == std::path::Component::RootDir);
+    (p.is_absolute() && (root || p.file_name().is_some()) && !path.chars().any(char::is_control))
+        .then_some(p)
 }
 pub(crate) fn warning(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(if ui.visuals().dark_mode {
@@ -1482,5 +2112,322 @@ mod template_form_tests {
         assert_eq!(form.draft.folder, "Сеансы");
         assert_eq!(form.draft.tags, vec!["prod".to_string()]);
         assert_eq!(form.tags_text, "prod");
+    }
+
+    /// The "Local folder" page asks the store once per opening instead of every
+    /// frame, and never for a profile that has no identifier yet.
+    #[test]
+    fn the_grant_page_asks_the_store_once_per_opening_and_only_for_a_saved_rdp_profile() {
+        let mut form = ProfileForm::new(None, String::new());
+        form.draft.protocol = Protocol::Rdp;
+        form.rdp_page = RdpPage::Share;
+        assert_eq!(form.share_pending(), None, "an unsaved profile has no id");
+        form.draft.id = Some("p1".into());
+        assert_eq!(form.share_pending().as_deref(), Some("p1"));
+        assert_eq!(form.share_pending(), None, "the same opening asks once");
+        form.rdp_page = RdpPage::General;
+        assert_eq!(form.share_pending(), None, "other pages never read it");
+        form.rdp_page = RdpPage::Share;
+        assert_eq!(
+            form.share_pending().as_deref(),
+            Some("p1"),
+            "coming back asks again"
+        );
+        form.draft.protocol = Protocol::Ssh;
+        assert_eq!(form.share_pending(), None, "SSH has no RDP drive");
+    }
+}
+
+#[cfg(test)]
+mod rdp_import_tests {
+    use super::*;
+    use portico_model::rdp::{Depth, Resolution, file};
+
+    fn form() -> ProfileForm {
+        let mut form = ProfileForm::new(None, String::new());
+        form.draft.protocol = Protocol::Rdp;
+        form
+    }
+
+    #[test]
+    fn an_imported_file_changes_only_the_keys_it_carried() {
+        let mut form = form();
+        let before = form.draft.rdp_options;
+        let params = file::parse(
+            b"full address:s:rdp.example:3390\r\ndesktopwidth:i:1920\r\ndesktopheight:i:1080\r\n\
+              session bpp:i:24\r\ndisable wallpaper:i:1\r\nredirectclipboard:i:1\r\n",
+        )
+        .unwrap();
+        form.apply_import(params);
+        assert_eq!(form.draft.host, "rdp.example");
+        assert_eq!(form.port, "3390");
+        assert_eq!(form.draft.resolution, Resolution::FullHd);
+        assert_eq!(form.draft.rdp_options.depth, Depth::Bpp24);
+        assert!(!form.draft.rdp_options.wallpaper);
+        assert_eq!(
+            form.draft.rdp_options.styles, before.styles,
+            "keys the file did not carry keep their value"
+        );
+        assert_eq!(
+            form.draft.rdp_options.clipboard, before.clipboard,
+            "redirectclipboard is listed as not applied and never switches the tab's channel on"
+        );
+        assert!(
+            form.draft.username.is_empty(),
+            "an absent username is not invented"
+        );
+    }
+
+    #[test]
+    fn a_size_the_tab_cannot_request_keeps_the_chosen_one_and_the_name_comes_through() {
+        let mut form = form();
+        let chosen = form.draft.resolution;
+        let params = file::parse(
+            b"full address:s:10.1.2.3\r\nusername:s:qa\r\ndesktopwidth:i:1366\r\n\
+              desktopheight:i:768\r\n",
+        )
+        .unwrap();
+        assert_eq!(params.port, Some(3389), "the format's default port");
+        form.apply_import(params);
+        assert_eq!(form.draft.resolution, chosen);
+        assert_eq!(form.draft.username, "qa");
+        assert_eq!(form.port, "3389");
+    }
+}
+/// The "Local folder" page driven as a page, not as a state object: a real
+/// egui pass over its own widgets, with the system dialog replaced by the answer
+/// it would have returned. This is the closest evidence available without a
+/// window: the product's own page code decides what leaves for the backend.
+#[cfg(test)]
+mod rdp_share_page_tests {
+    use super::*;
+    use crate::state::{RdpDrive, RdpShare};
+
+    fn grant_form() -> ProfileForm {
+        let mut form = ProfileForm::new(None, String::new());
+        form.draft.protocol = Protocol::Rdp;
+        form.draft.id = Some("p1".into());
+        form.draft.name = "s".into();
+        form.draft.host = "h".into();
+        form.draft.username = "u".into();
+        form.port = "3389".into();
+        form.rdp_page = RdpPage::Share;
+        form
+    }
+
+    /// One egui pass over the page, collecting whatever it sent.
+    fn frame(form: &mut ProfileForm, share: &RdpShare) -> Vec<Command> {
+        let drive = RdpDrive::default();
+        let mut sent = Vec::new();
+        egui::__run_test_ui(|ui| {
+            if let Some(command) = form.ui(ui, Language::Ru, &[], &[], share, &drive) {
+                sent.push(command);
+            }
+        });
+        sent
+    }
+
+    fn written_root(command: &Command, profile: &str) -> Option<std::path::PathBuf> {
+        match command {
+            Command::SetRdpShare {
+                profile: id, root, ..
+            } if id == profile => Some(root.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn grant_rejected_choice_is_not_a_pending_write_or_replayed() {
+        let mut form = grant_form();
+        let share = RdpShare::answered("p1".into(), Some("old".into()), None);
+        assert_eq!(form.share_pending().as_deref(), Some("p1"));
+        form.share.pick.inject(std::env::temp_dir());
+        let sent = frame(&mut form, &share);
+        assert!(matches!(sent.as_slice(), [Command::SetRdpShare { .. }]));
+        form.share_write_dispatched(false);
+        assert!(form.share.written.is_none());
+        for _ in 0..3 {
+            assert!(form.share_pending().is_none());
+            assert!(frame(&mut form, &share).is_empty());
+            assert!(form.share.refused == Some(ShareDispatch::Write));
+        }
+        form.share.pick.inject(std::env::temp_dir());
+        assert_eq!(frame(&mut form, &share).len(), 1);
+        form.share_write_dispatched(true);
+        assert!(form.share.refused.is_none());
+    }
+
+    /// An already outstanding request defers the read until a later frame.
+    #[test]
+    fn a_read_deferred_by_an_inflight_request_can_be_asked_again() {
+        let mut form = grant_form();
+        assert_eq!(form.share_pending().as_deref(), Some("p1"));
+        assert!(
+            form.share_pending().is_none(),
+            "asked once, not every frame"
+        );
+        form.share_retry("p1");
+        assert_eq!(
+            form.share_pending().as_deref(),
+            Some("p1"),
+            "the refused read is retried"
+        );
+        form.share_retry("p2");
+        assert!(
+            form.share_pending().is_none(),
+            "a retry for another profile leaves this one asked"
+        );
+    }
+
+    /// The owner's criterion for this page: one choice, one write. Two choices
+    /// in a row give two writes, and the same answer is never sent twice.
+    #[test]
+    fn a_choice_on_the_grant_page_sends_exactly_one_write() {
+        let mut form = grant_form();
+        let share = RdpShare::answered("p1".into(), None, None);
+        let dir = std::env::temp_dir();
+        form.share.pick.inject(dir.clone());
+        let first = frame(&mut form, &share);
+        assert_eq!(first.len(), 1, "one answer, one command");
+        assert_eq!(
+            written_root(&first[0], "p1").as_deref(),
+            Some(dir.as_path()),
+            "the page must send the folder it was given"
+        );
+        assert!(
+            frame(&mut form, &share).is_empty(),
+            "the same choice must not be sent twice"
+        );
+        form.share.pick.inject(dir.clone());
+        let second = frame(&mut form, &share);
+        assert_eq!(second.len(), 1, "a second choice sends exactly one more");
+        assert_eq!(
+            written_root(&second[0], "p1").as_deref(),
+            Some(dir.as_path())
+        );
+    }
+
+    /// Choosing the folder that is already in effect is not a new consent: the
+    /// page must not write it again. A second write would drop the page back to
+    /// "Reading the grant…" for an answer it already shows, and a store that
+    /// cannot be written at that moment (a read-only volume, a file held by a
+    /// backup) would answer with a refusal for a folder that is still shared.
+    #[test]
+    fn choosing_the_folder_already_in_effect_sends_nothing() {
+        let mut form = grant_form();
+        let kept = std::env::temp_dir();
+        let share = RdpShare::answered("p1".into(), Some(kept.clone()), None);
+        form.share.pick.inject(kept.clone());
+        assert!(
+            frame(&mut form, &share).is_empty(),
+            "a folder that is still in effect must not be written again"
+        );
+        let other = kept.join("portico-other-folder");
+        form.share.pick.inject(other.clone());
+        let sent = frame(&mut form, &share);
+        assert_eq!(
+            sent.len(),
+            1,
+            "a different folder is still exactly one write"
+        );
+        assert_eq!(
+            written_root(&sent[0], "p1").as_deref(),
+            Some(other.as_path()),
+            "the different folder is what the store is asked about"
+        );
+    }
+
+    /// The comparison itself, on the spellings a folder dialog and the store
+    /// can disagree about — and only on those.
+    #[test]
+    fn one_folder_has_one_spelling_on_the_page() {
+        let verbatim = Path::new(r"\\?\C:\Work\");
+        assert!(same_folder(Some(verbatim), Path::new(r"\\?\C:\Work")));
+        assert_eq!(
+            same_folder(Some(verbatim), Path::new(r"C:\work")),
+            cfg!(windows),
+            "case is ignored only where the filesystem ignores it"
+        );
+        assert!(same_folder(
+            Some(Path::new(r"\\?\UNC\Server\Share\")),
+            Path::new(r"\\Server\Share")
+        ));
+        assert!(!same_folder(
+            Some(Path::new(r"C:\Work")),
+            Path::new(r"C:\Work2")
+        ));
+        assert!(
+            !same_folder(Some(Path::new(r"C:\")), Path::new(r"C:")),
+            "a drive root is not that drive's current folder"
+        );
+        assert!(!same_folder(None, Path::new(r"C:\Work")));
+    }
+
+    /// A refusal by default: while the store has not answered for this profile
+    /// the page sends nothing, even if a path is already in hand. The choice is
+    /// kept, not thrown away, and leaves exactly once when that answer arrives.
+    #[test]
+    fn an_answer_for_another_profile_sends_nothing_and_keeps_the_choice() {
+        let mut form = grant_form();
+        let other = RdpShare::answered("p2".into(), None, None);
+        let dir = std::env::temp_dir();
+        form.share.pick.inject(dir.clone());
+        assert!(
+            frame(&mut form, &other).is_empty(),
+            "a path for a profile whose grant is not on screen never becomes a write"
+        );
+        let own = RdpShare::answered("p1".into(), None, None);
+        let held = frame(&mut form, &own);
+        assert_eq!(
+            held.len(),
+            1,
+            "the kept choice leaves once the answer matches"
+        );
+        assert_eq!(written_root(&held[0], "p1").as_deref(), Some(dir.as_path()));
+        assert!(frame(&mut form, &own).is_empty(), "and never twice");
+    }
+
+    /// The gate behind the revoke button: each of the four inputs alone can
+    /// close it, so neither a running dialog nor a queued write sneaks a
+    /// second command into the same page.
+    #[test]
+    fn the_revoke_is_offered_only_with_a_folder_no_dialog_and_no_queued_write() {
+        assert!(revoke_offered(true, true, false, false), "the plain case");
+        assert!(
+            !revoke_offered(true, true, true, false),
+            "a revoke must not race the system dialog"
+        );
+        assert!(
+            !revoke_offered(true, true, false, true),
+            "one frame carries one command"
+        );
+        assert!(
+            !revoke_offered(true, false, false, false),
+            "nothing to revoke"
+        );
+        assert!(
+            !revoke_offered(false, true, false, false),
+            "the grant of another profile is not on this page"
+        );
+    }
+
+    /// The gate behind "Refresh": it is the only read this page may start, and a
+    /// read marks the answer pending, so it is offered only with an answer on
+    /// screen and neither a running dialog nor a queued write.
+    #[test]
+    fn the_refresh_is_offered_only_with_an_answer_no_dialog_and_no_queued_write() {
+        assert!(refresh_offered(true, false, false), "the plain case");
+        assert!(
+            !refresh_offered(true, true, false),
+            "a read must not race the system dialog"
+        );
+        assert!(
+            !refresh_offered(true, false, true),
+            "a read must not race a queued write"
+        );
+        assert!(
+            !refresh_offered(false, false, false),
+            "there is nothing to refresh without an answer"
+        );
     }
 }

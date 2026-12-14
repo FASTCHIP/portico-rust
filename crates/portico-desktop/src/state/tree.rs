@@ -21,9 +21,7 @@ impl Sftp {
         let Some(rel) = parent.strip_prefix(self.path.trim_end_matches('/')) else {
             return false;
         };
-        if self.pending.is_some()
-            || !self.list_error.is_empty()
-            || self.path.is_empty()
+        if !self.listing_ready()
             || self.branch_pending.is_some()
             || self.branches.len() >= MAX_BRANCHES
             || rel.split('/').filter(|s| !s.is_empty()).count() >= MAX_DEPTH
@@ -138,18 +136,34 @@ impl Workspace {
     /// current, otherwise the expanded branch it belonged to. A directory that
     /// is not part of the visible tree is left alone.
     pub fn refresh_dir(&mut self, pane: PaneId, dir: String) {
-        let Some(tab) = self.tab(pane).filter(|t| t.connected_ssh()) else {
+        let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) else {
             return;
         };
-        if dir == tab.sftp.path {
+        let tree = &mut tab.sftp;
+        if !tree.listing_ready() {
+            return;
+        }
+        if dir == tree.path {
+            // The mutation already happened. Even a full queue must not leave
+            // stale targets actionable; keep the address available for retry.
+            tree.edit_address();
             self.list(pane, dir);
             return;
         }
-        if !tab.sftp.branches.contains_key(&dir) || tab.sftp.branch_pending.is_some() {
+        // A second change can arrive while the first reload is still pending
+        // and there is no cached listing yet. Retire that request too.
+        if !tree.branches.contains_key(&dir)
+            && tree
+                .branch_pending
+                .as_ref()
+                .is_none_or(|(_, p, _)| p != &dir)
+        {
             return;
         }
-        if let Some(t) = self.tab_mut(pane) {
-            t.sftp.branches.retain(|p, _| !beneath(p, &dir));
+        tree.collapse(&dir);
+        if tree.branch_pending.is_some() {
+            // A different branch owns the single read slot.
+            return;
         }
         let request = self.id();
         if self.send(Command::ListDir {

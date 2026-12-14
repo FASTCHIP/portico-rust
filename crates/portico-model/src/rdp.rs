@@ -1,4 +1,9 @@
 //! Graphical sessions have a separate input type and a one-slot, non-serializable screen.
+pub mod clipboard;
+pub mod file;
+pub mod metrics;
+pub mod rdpdr;
+pub mod reconnect;
 use std::sync::{Arc, Mutex};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -11,6 +16,8 @@ pub struct Options {
     pub smoothing: bool,
     pub composition: bool,
     pub depth: Depth,
+    /// Текстовый канал буфера обмена: по умолчанию выключен в обе стороны.
+    pub clipboard: clipboard::Policy,
 }
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
@@ -38,6 +45,7 @@ impl Default for Options {
             smoothing: true,
             composition: false,
             depth: Depth::Auto,
+            clipboard: clipboard::Policy::default(),
         }
     }
 }

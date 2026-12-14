@@ -28,6 +28,14 @@ impl Default for SavedForwards {
 }
 
 impl SavedForwards {
+    pub fn unavailable() -> Self {
+        Self {
+            loaded: true,
+            readable: false,
+            ..Self::default()
+        }
+    }
+
     /// Empty text or a list that parses is usable; anything else is read-only.
     pub fn load(text: &str) -> Self {
         let (list, readable) = if text.is_empty() {

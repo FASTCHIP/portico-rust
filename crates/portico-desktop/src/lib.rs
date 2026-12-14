@@ -17,6 +17,7 @@ mod forms;
 mod metrics_view;
 mod picker;
 mod rdp_file;
+mod rdp_resize;
 mod rdp_view;
 mod session_icons;
 mod state;

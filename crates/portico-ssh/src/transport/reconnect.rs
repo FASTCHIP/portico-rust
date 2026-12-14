@@ -6,7 +6,10 @@
 //! deterministic (exponential backoff without jitter) so tests and logs are
 //! reproducible.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::watch;
 
 /// Why a reconnect policy could not be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,10 +153,141 @@ impl Attempts {
     }
 }
 
+/// Cloneable handle that stops a reconnect sequence from anywhere — the UI
+/// thread, a cancelled command — without touching the socket.
+// The session command path calls this next; the loopback reconnect test already
+// drives it against a real peer.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct CancelToken {
+    signal: Arc<watch::Sender<bool>>,
+}
+
+#[allow(dead_code)]
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            signal: Arc::new(watch::channel(false).0),
+        }
+    }
+
+    /// Asks every waiter to stop. Later calls change nothing.
+    pub fn cancel(&self) {
+        self.signal.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.signal.borrow()
+    }
+
+    /// Resolves once the token is cancelled, immediately if it already was.
+    ///
+    /// A `watch` channel is used on purpose: with a bare `Notify` a cancel that
+    /// lands between the flag check and the first poll would be lost and the
+    /// waiter would hang until the next event.
+    pub fn cancelled(&self) -> impl std::future::Future<Output = ()> {
+        let mut receiver = self.signal.subscribe();
+        async move {
+            let _ = receiver.wait_for(|cancelled| *cancelled).await;
+        }
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// How one reconnect sequence ended.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum Outcome<T> {
+    Connected(T),
+    Exhausted,
+    Cancelled,
+}
+
+/// Drives one session's reconnect sequence with real timers.
+#[allow(dead_code)]
+pub struct Supervisor {
+    attempt: Attempts,
+    token: CancelToken,
+}
+
+#[allow(dead_code)]
+impl Supervisor {
+    pub fn new(policy: ReconnectPolicy) -> Self {
+        Self {
+            attempt: Attempts::new(policy),
+            token: CancelToken::new(),
+        }
+    }
+
+    /// A handle the caller keeps to stop the sequence.
+    pub fn token(&self) -> CancelToken {
+        self.token.clone()
+    }
+
+    /// Waits with real tokio timers, calls `connect` at most `max_attempts`
+    /// times and reports each planned wait through `report(attempt, delay)`
+    /// before the wait starts.
+    ///
+    /// The connector owns the whole attempt — probe, handshake, login — so a
+    /// failed step never falls through to a weaker one. Its error type is left
+    /// to the caller on purpose: the supervisor only decides whether another
+    /// attempt is allowed, and the caller keeps the last real error to report.
+    pub async fn run<F, Fut, T, E, R>(&mut self, mut connect: F, mut report: R) -> Outcome<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+        R: FnMut(u32, Duration),
+    {
+        if self.token.is_cancelled() {
+            return Outcome::Cancelled;
+        }
+        loop {
+            let Some(delay) = self.attempt.next_delay() else {
+                return Outcome::Exhausted;
+            };
+            report(self.attempt.attempts_made(), delay);
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = self.token.cancelled() => return Outcome::Cancelled,
+            }
+            if self.token.is_cancelled() {
+                return Outcome::Cancelled;
+            }
+            match connect().await {
+                Ok(value) => {
+                    self.attempt.record_success();
+                    return Outcome::Connected(value);
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Attempts, PolicyError, ReconnectPolicy};
+    use super::{Attempts, CancelToken, Outcome, PolicyError, ReconnectPolicy, Supervisor};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    /// The policy decides retries; the error itself only has to be one of ours.
+    fn failed() -> crate::Error {
+        crate::Error::Timeout("reconnect test")
+    }
 
     fn policy(max_attempts: u32) -> ReconnectPolicy {
         ReconnectPolicy::new(max_attempts, 500, 8_000).expect("valid policy")
@@ -257,5 +391,212 @@ mod tests {
         assert_eq!(policy.max_delay_ms, 8_000);
         let mut attempts = Attempts::new(policy);
         assert_eq!(delays(&mut attempts), vec![500, 1_000, 2_000]);
+    }
+
+    // ---- the supervisor: real timers and cancellation -----------------------
+
+    #[tokio::test]
+    async fn a_foreign_error_type_can_drive_the_supervisor() {
+        // The session path in `portico-app` reports `anyhow::Error`; the
+        // supervisor must only care whether an attempt succeeded.
+        #[derive(Debug)]
+        struct Lost;
+        let mut supervisor = Supervisor::new(ReconnectPolicy::new(2, 1, 4).expect("policy"));
+        let calls = AtomicU32::new(0);
+        let outcome: Outcome<u8> = supervisor
+            .run(
+                || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move { if n == 0 { Err(Lost) } else { Ok(7) } }
+                },
+                |_, _| {},
+            )
+            .await;
+        match outcome {
+            Outcome::Connected(value) => assert_eq!(value, 7),
+            other => panic!("expected a connection, got {}", describe(&other)),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn supervisor_retries_twice_then_connects() {
+        let mut supervisor = Supervisor::new(ReconnectPolicy::new(3, 1, 8).expect("policy"));
+        let calls = AtomicU32::new(0);
+        let seen = Mutex::new(Vec::new());
+        let outcome = supervisor
+            .run(
+                || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n < 2 {
+                            Err(failed())
+                        } else {
+                            Ok(Some("connected"))
+                        }
+                    }
+                },
+                |attempt, delay| {
+                    if let Ok(mut log) = seen.lock() {
+                        log.push((attempt, delay.as_millis() as u64));
+                    }
+                },
+            )
+            .await;
+        match outcome {
+            Outcome::Connected(value) => assert_eq!(value, Some("connected")),
+            other => panic!("expected a connection, got {}", describe(&other)),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let seen = seen.lock().map(|log| log.clone()).unwrap_or_default();
+        assert_eq!(seen, vec![(1, 1), (2, 2), (3, 4)]);
+    }
+
+    #[tokio::test]
+    async fn supervisor_stops_after_the_allowed_attempts() {
+        let mut supervisor = Supervisor::new(ReconnectPolicy::new(2, 1, 4).expect("policy"));
+        let calls = AtomicU32::new(0);
+        let outcome: Outcome<()> = supervisor
+            .run(
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Err(failed()) }
+                },
+                |_, _| {},
+            )
+            .await;
+        assert!(
+            matches!(outcome, Outcome::Exhausted),
+            "{}",
+            describe(&outcome)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_the_wait_returns_at_once_without_connecting() {
+        let mut supervisor =
+            Supervisor::new(ReconnectPolicy::new(3, 5_000, 8_000).expect("policy"));
+        let token = supervisor.token();
+        let calls = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        let outcome: Outcome<()> = {
+            let run = supervisor.run(
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok::<(), crate::Error>(()) }
+                },
+                |_, _| {},
+            );
+            let cancel = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                token.cancel();
+            };
+            let (outcome, ()) = tokio::join!(run, cancel);
+            outcome
+        };
+        assert!(
+            matches!(outcome, Outcome::Cancelled),
+            "{}",
+            describe(&outcome)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "cancellation waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pre_cancelled_token_never_calls_the_connector() {
+        let mut supervisor = Supervisor::new(ReconnectPolicy::new(3, 1, 8).expect("policy"));
+        supervisor.token().cancel();
+        let calls = AtomicU32::new(0);
+        let outcome: Outcome<()> = supervisor
+            .run(
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok::<(), crate::Error>(()) }
+                },
+                |_, _| {},
+            )
+            .await;
+        assert!(
+            matches!(outcome, Outcome::Cancelled),
+            "{}",
+            describe(&outcome)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_supervisor_does_not_stop_another() {
+        let mut first = Supervisor::new(ReconnectPolicy::new(3, 5_000, 8_000).expect("policy"));
+        let mut second = Supervisor::new(ReconnectPolicy::new(3, 1, 8).expect("policy"));
+        let first_token = first.token();
+        let (first_outcome, second_outcome) = tokio::join!(
+            first.run(|| async { Ok::<u32, crate::Error>(1) }, |_, _| {}),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                first_token.cancel();
+                second
+                    .run(|| async { Ok::<u32, crate::Error>(2) }, |_, _| {})
+                    .await
+            },
+        );
+        assert!(matches!(first_outcome, Outcome::Cancelled));
+        match second_outcome {
+            Outcome::Connected(value) => assert_eq!(value, 2),
+            other => panic!("second supervisor must connect, got {}", describe(&other)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_restarts_the_backoff() {
+        let mut supervisor = Supervisor::new(ReconnectPolicy::new(2, 5, 20).expect("policy"));
+        let seen = Mutex::new(Vec::new());
+        let mut log_delay = |attempt: u32, delay: Duration| {
+            if let Ok(mut log) = seen.lock() {
+                log.push((attempt, delay.as_millis() as u64));
+            }
+        };
+        let calls = AtomicU32::new(0);
+        // fail, then succeed: the success must zero the counter.
+        let first: Outcome<()> = supervisor
+            .run(
+                || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move { if n == 1 { Ok(()) } else { Err(failed()) } }
+                },
+                &mut log_delay,
+            )
+            .await;
+        assert!(matches!(first, Outcome::Connected(_)));
+        // the next failure streak starts again from the base delay.
+        let second: Outcome<()> = supervisor
+            .run(|| async { Err(failed()) }, &mut log_delay)
+            .await;
+        assert!(matches!(second, Outcome::Exhausted));
+        let seen = seen.lock().map(|log| log.clone()).unwrap_or_default();
+        assert_eq!(seen, vec![(1, 5), (2, 10), (1, 5), (2, 10)]);
+    }
+
+    #[test]
+    fn a_token_can_be_cancelled_from_a_clone() {
+        let token = CancelToken::new();
+        let clone = token.clone();
+        assert!(!token.is_cancelled());
+        clone.cancel();
+        assert!(token.is_cancelled());
+        assert_eq!(format!("{token:?}"), "CancelToken { cancelled: true }");
+    }
+
+    fn describe<T>(outcome: &Outcome<T>) -> &'static str {
+        match outcome {
+            Outcome::Connected(_) => "Connected",
+            Outcome::Exhausted => "Exhausted",
+            Outcome::Cancelled => "Cancelled",
+        }
     }
 }
