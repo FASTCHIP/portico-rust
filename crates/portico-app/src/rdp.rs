@@ -196,6 +196,59 @@ impl DriveReport {
         Some(DriveNotice::Unconfirmed(state))
     }
 }
+/// The desktop can be active before Display Control opens. Hold only the latest
+/// target for this login. Replacing it must not extend the wait indefinitely.
+#[derive(Default)]
+struct PendingResize {
+    target: Option<((u16, u16), Instant)>,
+    reported: bool,
+}
+
+impl PendingResize {
+    fn replace(&mut self, width: u16, height: u16, now: Instant) {
+        // A new decision after expiry gets its own window, even if the worker
+        // was in a blocking read at the deadline. Allow for the 5 s UI cooldown.
+        let deadline = match self.target {
+            Some((_, deadline)) if now < deadline => deadline,
+            _ => now + Duration::from_secs(10),
+        };
+        self.target = Some(((width, height), deadline));
+    }
+
+    fn flush(&mut self, desktop: &mut Desktop, lane: &Lane) -> Result<()> {
+        let Some(((width, height), deadline)) = self.target else {
+            return Ok(());
+        };
+        let result = match desktop.display_control_ready() {
+            _ if Instant::now() >= deadline => Resize::Unavailable,
+            Some(false) => return Ok(()),
+            Some(true) => desktop.request_resize(width, height),
+            None => Resize::Unavailable,
+        };
+        // Never replay a socket write, even on failure. Only a new frame
+        // confirms the requested dimensions, not the result of this call.
+        self.target = None;
+        if self.reported {
+            return Ok(());
+        }
+        let message = match result {
+            Resize::Sent => return Ok(()),
+            Resize::Unavailable => lane.text(
+                "Не удалось отправить запрос размера через Display Control.",
+                "Could not send the resize request over Display Control.",
+            ),
+            Resize::Invalid(error) => {
+                lane.text(
+                    "Запрос изменения размера отклонён: ",
+                    "Resize request rejected: ",
+                ) + &error.to_string()
+            }
+        };
+        self.reported = true;
+        tell(lane, message)
+    }
+}
+
 /// Automatic attempts after an established link went away. Three tries with a
 /// 1-2-4 second pause cover a network blip or a service restart and then stop:
 /// a longer silent loop would hide the loss and burn the server's logins.
@@ -481,9 +534,7 @@ async fn session(
         let mut ops = shared
             .lock()
             .map_err(|_| anyhow!("RDP input channel poisoned"))?;
-        // One honest report per session: repeating it every frame would bury the
-        // pane's own message and teach nothing new.
-        let mut resize_reported = false;
+        let mut resize = PendingResize::default();
         // The redirected disk is reported only from the channel's own handshake
         // state and from a frame that actually arrived: a session with no drive
         // never produces a claim, and a drive the server did not confirm is
@@ -508,44 +559,18 @@ async fn session(
                         }
                         cadence.sent(Instant::now());
                     }
-                    // A sent request proves nothing: the frame of the new size does.
                     Ok(Op::RdpResize { width, height }) => {
-                        match desktop.request_resize(width, height) {
-                            Resize::Sent => {}
-                            Resize::Unavailable => {
-                                if !resize_reported {
-                                    resize_reported = true;
-                                    tell(
-                                    &own,
-                                    own.text(
-                                        "Сервер не предлагает изменение размера: канал Display Control недоступен. Размер оставлен прежним.",
-                                        "The server does not offer resizing: the Display Control channel is unavailable. The size is unchanged.",
-                                    ),
-                                )?;
-                                }
-                            }
-                            Resize::Invalid(error) => {
-                                if !resize_reported {
-                                    resize_reported = true;
-                                    tell(
-                                        &own,
-                                        own.lang
-                                            .text(
-                                                "Запрос изменения размера отклонён: ",
-                                                "Resize request rejected: ",
-                                            )
-                                            .to_owned()
-                                            + &error.to_string(),
-                                    )?;
-                                }
-                            }
-                        }
+                        resize.replace(width, height, Instant::now());
                     }
                     Ok(_) => bail!("Incorrect RDP input type"),
                     Err(mpsc::error::TryRecvError::Disconnected) => return Ok(End::Closed),
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
+            if *own.stop.borrow() {
+                return Ok(End::Closed);
+            }
+            resize.flush(&mut desktop, &own)?;
             let step = match desktop.advance(&screen) {
                 Ok(step) => step,
                 Err(e) => return Ok(cut(&own, e)),
@@ -722,6 +747,7 @@ mod retry_tests {
             bus: crate::routing::Bus(tx),
             stop,
             gate: Arc::new(Mutex::new(None)),
+            connected_at: Arc::default(),
             ready: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1168,6 +1194,7 @@ mod entry_tests {
                 bus: Bus(bus),
                 stop: halt.subscribe(),
                 gate: Arc::new(Mutex::new(None)),
+                connected_at: Arc::default(),
                 ready: Arc::new(AtomicBool::new(false)),
             };
             let (_input, inbox) = mpsc::channel::<Op>(4);

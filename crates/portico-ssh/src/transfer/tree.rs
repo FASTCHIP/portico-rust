@@ -140,19 +140,22 @@ pub fn plan(items: &[Item<'_>], limits: Limits) -> Result<Vec<Step>, Refuse> {
             }
         }
     }
-    let mut folded: HashMap<(Option<&str>, String), &str> = HashMap::new();
+    // Exact duplicates were rejected above. Check both case directions: e.g.
+    // final sigma and sigma have distinct lowercase forms but the same uppercase.
+    let mut lower = std::collections::HashSet::with_capacity(items.len());
+    let mut upper = std::collections::HashSet::with_capacity(items.len());
     for item in items {
-        let key = (parent(item.path), basename(item.path).to_lowercase());
-        if let Some(previous) = folded.insert(key, item.path)
-            && previous != item.path
-        {
+        let dir = parent(item.path);
+        let name = basename(item.path);
+        let caps = super::upper_name(name);
+        if !lower.insert((dir, name.to_lowercase())) || !upper.insert((dir, caps)) {
             return Err(Refuse::CaseClash(item.path.to_owned()));
         }
     }
     let mut total = 0u64;
     for item in items {
         if item.kind == Kind::File {
-            total = total.saturating_add(item.size);
+            total = total.checked_add(item.size).ok_or(Refuse::TooManyBytes)?;
         }
     }
     if total > limits.max_total_bytes {
@@ -453,6 +456,37 @@ mod tests {
     }
 
     #[test]
+    fn sibling_uppercase_matches_are_checked_per_character_and_parent() {
+        for (first, second) in [
+            ("d/ı.txt", "d/I.txt"),
+            ("d/S", "d/ſ"),
+            ("d/πς", "d/πσ"),
+            ("d/ßς", "d/ßσ"),
+            ("d/ẞ", "d/ß"),
+        ] {
+            assert_eq!(
+                plan(&[dir("d"), file(first, 1), file(second, 2)], limits()),
+                Err(Refuse::CaseClash(second.into())),
+                "{first} and {second}"
+            );
+        }
+        assert!(
+            plan(
+                &[
+                    dir("a"),
+                    dir("b"),
+                    file("a/ı.txt", 1),
+                    file("b/I.txt", 2),
+                    file("ß", 1),
+                    file("ss", 2)
+                ],
+                limits()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn siblings_differing_only_by_case_are_refused() {
         assert_eq!(
             plan(&[file("A", 1), file("a", 1)], limits()),
@@ -508,8 +542,18 @@ mod tests {
                 Limits::default()
             ),
             Err(Refuse::TooManyBytes),
-            "saturating sum must not wrap into an allowed total"
+            "sum must not wrap into an allowed total"
         );
+        caps.max_total_bytes = u64::MAX;
+        for (a, b) in [(u64::MAX, 0), (u64::MAX - 1, 1), (1, u64::MAX - 1)] {
+            assert!(plan(&[file("a", a), file("b", b)], caps).is_ok());
+        }
+        for (a, b) in [(u64::MAX, 1), (1, u64::MAX)] {
+            assert_eq!(
+                plan(&[file("a", a), file("b", b)], caps),
+                Err(Refuse::TooManyBytes)
+            );
+        }
     }
 
     #[test]

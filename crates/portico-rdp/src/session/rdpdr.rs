@@ -61,7 +61,7 @@ pub const STATUS_QUOTA_EXCEEDED: u32 = 0xC000_0044;
 pub const STATUS_SHARING_VIOLATION: u32 = 0xC000_0043;
 /// Элементы каталога исчерпаны: так заканчивается перечисление, и по этому
 /// статусу независимый сервер прекращает повторные запросы.
-pub const STATUS_NO_MORE_FILES: u32 = 0x8000_001A;
+pub const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
 
 const FILE_SUPERSEDE: u32 = 0x0000_0000;
 const FILE_OPEN: u32 = 0x0000_0001;
@@ -647,18 +647,27 @@ impl Drive {
         if let Err(error) = file.seek(SeekFrom::Start(offset)) {
             return (map_io_error(error), Vec::new());
         }
-        let mut filled = 0usize;
-        while filled < data.len() {
-            match file.read(&mut data[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(error) => return (map_io_error(error), Vec::new()),
-            }
-        }
+        let filled = match Self::read_until_eof(file, &mut data) {
+            Ok(n) => n,
+            Err(error) => return (map_io_error(error), Vec::new()),
+        };
         // Тратится ровно то, что реально ушло в ответ, а не запрошенная длина.
         self.spent = self.spent.saturating_add(filled as u64);
         data.truncate(filled);
         (STATUS_SUCCESS, data)
+    }
+
+    fn read_until_eof(file: &mut impl Read, data: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < data.len() {
+            match file.read(&mut data[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(filled)
     }
 
     /// IRP_MJ_WRITE: сколько байт принято; данные уже на диске к моменту ответа.
@@ -694,13 +703,24 @@ impl Drive {
         if let Err(error) = file.seek(SeekFrom::Start(offset)) {
             return (map_io_error(error), 0);
         }
-        match file.write_all(data) {
-            Ok(()) => {
-                self.spent = self.spent.saturating_add(data.len() as u64);
-                (STATUS_SUCCESS, data.len())
+        let (status, written) = Self::write_counted(file, data);
+        self.spent = self.spent.saturating_add(written as u64);
+        (status, if status == STATUS_SUCCESS { written } else { 0 })
+    }
+
+    fn write_counted(file: &mut impl Write, data: &[u8]) -> (u32, usize) {
+        // При ошибке сервер получит нулевую длину, но записанный префикс
+        // уже израсходовал часть лимита устройства.
+        let mut written = 0;
+        while written < data.len() {
+            match file.write(&data[written..]) {
+                Ok(0) => return (map_io_error(io::ErrorKind::WriteZero.into()), written),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return (map_io_error(e), written),
             }
-            Err(error) => (map_io_error(error), 0),
         }
+        (STATUS_SUCCESS, written)
     }
 
     fn close(&mut self, file_id: u32) -> u32 {
@@ -725,7 +745,7 @@ impl Drive {
             None => ("", trimmed),
         };
         let mask = if mask.is_empty() { "*" } else { mask };
-        if mask.len() > MAX_MASK_LEN || mask.contains([':', '\0']) {
+        if mask.encode_utf16().count() > MAX_MASK_LEN || mask.contains([':', '\0']) {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let dir = if dir_part.is_empty() {
@@ -747,11 +767,10 @@ impl Drive {
     /// (`rdpdr_server_drive_query_directory_callback2`, rdpdr_main.c:3041-3110),
     /// а на `STATUS_SUCCESS` с нулевой длиной он запросил бы снова.
     fn query_directory(&mut self, file_id: u32, body: &[u8]) -> (u32, Vec<u8>) {
-        let request = match rdpdr::parse_query_directory(body) {
-            Ok(request) => request,
-            Err(_) => return (STATUS_INVALID_PARAMETER, empty_enumeration()),
-        };
-        let supported = request.fs_information_class == rdpdr::FILE_DIRECTORY_INFORMATION;
+        let request = rdpdr::parse_query_directory(body);
+        let supported = request
+            .as_ref()
+            .is_ok_and(|r| r.fs_information_class == rdpdr::FILE_DIRECTORY_INFORMATION);
         let cursor = match self.files.get_mut(&file_id) {
             Some(open) if self.generation != 0 && open.generation == self.generation => {
                 match &mut open.handle {
@@ -764,6 +783,13 @@ impl Drive {
             _ => return (STATUS_INVALID_HANDLE, empty_enumeration()),
         };
         // Даже неудачный перезапуск завершает предыдущее перечисление.
+        let Ok(request) = request else {
+            // После четырёх байтов класса InitialQuery уже мог прийти, а путь ещё нет.
+            if body.get(4).is_some_and(|&initial| initial != 0) {
+                cursor.stream = None;
+            }
+            return (STATUS_INVALID_PARAMETER, empty_enumeration());
+        };
         if request.initial_query {
             cursor.stream = None;
         }
@@ -795,26 +821,16 @@ impl Drive {
             cursor
         };
         let DirCursor { mask, stream, .. } = &mut **cursor;
-        let Some(stream) = stream else {
-            return (STATUS_NO_MORE_FILES, empty_enumeration());
-        };
-        loop {
-            let Some(entry) = stream.next() else {
-                return (STATUS_NO_MORE_FILES, empty_enumeration());
-            };
-            // Имя могли удалить между запросами: пропускаем, а не рвём канал.
-            let Ok(entry) = entry else { continue };
+        next_directory_row(stream, |entry| {
             let Ok(name) = entry.file_name().into_string() else {
-                continue;
+                return Ok(None);
             };
             if !matches_mask(mask, &name) {
-                continue;
+                return Ok(None);
             }
-            // `DirEntry::metadata` не идёт по ссылке: размер и время берутся у
-            // самой записи, а не у того, на что она указывает.
-            let Ok(meta) = entry.metadata() else { continue };
-            return (STATUS_SUCCESS, encode_directory_entry(&name, &meta));
-        }
+            // DirEntry::metadata не идёт по ссылке.
+            Ok(Some(encode_directory_entry(&name, &entry.metadata()?)))
+        })
     }
 
     /// Один IRP: статус для заголовка completion плюс тело ответа.
@@ -888,6 +904,28 @@ impl Drive {
     }
 }
 
+fn next_directory_row<T>(
+    stream: &mut Option<impl Iterator<Item = io::Result<T>>>,
+    row: impl Fn(T) -> io::Result<Option<Vec<u8>>>,
+) -> (u32, Vec<u8>) {
+    let status = loop {
+        let entry = match stream.as_mut().and_then(Iterator::next) {
+            Some(Ok(entry)) => entry,
+            Some(Err(error)) => break map_io_error(error),
+            None => break STATUS_NO_MORE_FILES,
+        };
+        match row(entry) {
+            Ok(Some(bytes)) => return (STATUS_SUCCESS, bytes),
+            Ok(None) => continue,
+            // Только уже прочитанное имя могло исчезнуть перед metadata.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => break map_io_error(error),
+        }
+    };
+    *stream = None;
+    (status, empty_enumeration())
+}
+
 fn map_io_error(error: io::Error) -> u32 {
     match error.kind() {
         io::ErrorKind::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
@@ -938,9 +976,19 @@ fn decode_utf16_path(raw: &[u8]) -> Result<String, u32> {
     String::from_utf16(&units).map_err(|_| STATUS_INVALID_PARAMETER)
 }
 
+fn mask_char_eq(a: char, b: char) -> bool {
+    if a == b || a.to_lowercase().eq(b.to_lowercase()) {
+        return true;
+    }
+    // Например, ς и σ дают Σ. Не отождествлять разные лигатуры с одной развёрткой.
+    let mut left = a.to_uppercase();
+    let mut right = b.to_uppercase();
+    left.next() == right.next() && left.next().is_none() && right.next().is_none()
+}
+
 /// Сопоставление имени с маской DOS: `*` — любая последовательность (в том
 /// числе пустая), `?` — ровно один символ. `*.*` по правилу Windows значит
-/// `*`. Регистр сравнивается без учёта, как в NTFS по умолчанию.
+/// `*`. Сопоставление без учёта регистра не воспроизводит таблицу конкретного тома.
 fn matches_mask(mask: &str, name: &str) -> bool {
     // U+0130 при приведении к нижнему регистру даёт два символа.
     // Маска должна считать исходные символы, а не результат преобразования.
@@ -956,9 +1004,7 @@ fn matches_mask(mask: &str, name: &str) -> bool {
             star = mi;
             mi += 1;
             mark = ni;
-        } else if mi < mask.len()
-            && (mask[mi] == '?' || mask[mi].to_lowercase().eq(name[ni].to_lowercase()))
-        {
+        } else if mi < mask.len() && (mask[mi] == '?' || mask_char_eq(mask[mi], name[ni])) {
             mi += 1;
             ni += 1;
         } else if star != usize::MAX {
@@ -1007,19 +1053,26 @@ fn times_of(meta: &fs::Metadata) -> (u64, u64, u64, u64) {
     )
 }
 
+#[cfg(any(not(windows), test))]
+fn filetime(time: io::Result<std::time::SystemTime>) -> u64 {
+    let Ok(time) = time else { return 0 };
+    // Even Duration::MAX in nanoseconds fits in i128.
+    let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(delta) => delta.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    };
+    filetime_from_unix_nanos(nanos)
+}
+
+#[cfg(any(not(windows), test))]
+fn filetime_from_unix_nanos(nanos: i128) -> u64 {
+    // Round down to the preceding tick, including dates before 1970.
+    const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+    u64::try_from(UNIX_EPOCH_TICKS + nanos.div_euclid(100)).unwrap_or(0)
+}
+
 #[cfg(not(windows))]
 fn times_of(meta: &fs::Metadata) -> (u64, u64, u64, u64) {
-    /// Секунды между 1601-01-01 и 1970-01-01.
-    const FILETIME_EPOCH_SECS: u64 = 11_644_473_600;
-    fn filetime(time: io::Result<std::time::SystemTime>) -> u64 {
-        time.ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|delta| {
-                (delta.as_secs() + FILETIME_EPOCH_SECS) * 10_000_000
-                    + delta.subsec_nanos() as u64 / 100
-            })
-            .unwrap_or(0)
-    }
     let written = filetime(meta.modified());
     (
         filetime(meta.created()),
@@ -1066,36 +1119,46 @@ fn encode_directory_entry(name: &str, meta: &fs::Metadata) -> Vec<u8> {
 /// наборы по объявленному `CapabilityLength` (`rdpdr_capabilities.c:72-120`).
 /// Тела версий 1 и 2 совпадают до extendedPDU: osType 0, osVersion 4, major 8,
 /// minor 10, ioCode1 12, ioCode2 16, extendedPDU 20.
-fn server_supports_user_logged_on(body: &[u8]) -> bool {
-    let Some(counter) = body.get(0..2) else {
-        return false;
-    };
-    let count = usize::from(u16::from_le_bytes([counter[0], counter[1]]));
-    let mut rest = body.get(4..).unwrap_or_default();
+/// Повреждённый список (None) не равнозначен серверу без USER_LOGGEDON.
+fn server_supports_user_logged_on(body: &[u8]) -> Option<bool> {
+    let count = u16::from_le_bytes(body.get(..2)?.try_into().ok()?);
+    let mut rest = body.get(4..)?;
+    let mut logged_on = None;
     for _ in 0..count {
-        if rest.len() < 8 {
-            return false;
-        }
-        let kind = u16::from_le_bytes([rest[0], rest[1]]);
-        let length = usize::from(u16::from_le_bytes([rest[2], rest[3]]));
-        if length < 8 || length > rest.len() {
-            return false;
-        }
+        let header = rest.get(..usize::from(CAPSET_HEADER_LEN))?;
+        let kind = u16::from_le_bytes([header[0], header[1]]);
+        let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let (set, tail) = rest.split_at_checked(length)?;
+        let data = set.get(header.len()..)?;
         if kind == CAP_GENERAL_TYPE {
-            let Some(field) = rest.get(8..length).and_then(|cap| cap.get(20..24)) else {
-                return false;
+            let version = u32::from_le_bytes(header[4..].try_into().ok()?);
+            // Версия 1 не содержит завершающего поля SpecialTypeDeviceCap.
+            let expected = match version {
+                1 => GENERAL_CAPSET_BODY - 4,
+                GENERAL_CAPABILITY_VERSION_02 => GENERAL_CAPSET_BODY,
+                _ => return None,
             };
-            let extended = u32::from_le_bytes([field[0], field[1], field[2], field[3]]);
-            return extended & EXTENDED_PDU != 0;
+            if logged_on.is_some() || data.len() != usize::from(expected) {
+                return None;
+            }
+            let extended = u32::from_le_bytes(data.get(20..24)?.try_into().ok()?);
+            logged_on = Some(extended & EXTENDED_PDU != 0);
         }
-        rest = &rest[length..];
+        rest = tail;
     }
-    false
+    logged_on.filter(|_| rest.is_empty())
 }
 
-/// Состояние рукопожатия: устройство объявляется, как только обмен
-/// возможностями завершён (`tryAdvance` → READY, rdpdr_main.c:1778-1797), и
-/// повторно — на `PAKID_CORE_USER_LOGGEDON` (rdpdr_main.c:1885-1900).
+/// Первый набор возможностей определяет, нужно ли ждать USER_LOGGEDON.
+/// Повторные подтверждения не меняют условие до нового ServerAnnounce.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServerCaps {
+    Missing,
+    AwaitLogon,
+    Complete,
+}
+
+/// Диск объявляется один раз за рукопожатие.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
     WaitAnnounce,
@@ -1108,8 +1171,7 @@ pub struct Rdpdr {
     drive: Option<Drive>,
     state: State,
     client_name: String,
-    /// Набор возможностей сервера получен (`haveServerCaps`).
-    server_caps: bool,
+    server_caps: ServerCaps,
     /// Сервер подтвердил Client ID (`haveClientId`): без него устройство
     /// объявлять нельзя даже при готовых возможностях (`rdpdr_main.c:1756`).
     server_client_id: bool,
@@ -1121,7 +1183,7 @@ impl Rdpdr {
             drive: Some(drive),
             state: State::WaitAnnounce,
             client_name: String::from("portico"),
-            server_caps: false,
+            server_caps: ServerCaps::Missing,
             server_client_id: false,
         }
     }
@@ -1196,7 +1258,10 @@ impl Rdpdr {
     /// возможностей сервера (`tryAdvance`, `rdpdr_main.c:1754-1777`). Ровно один
     /// раз: после перехода в `Ready` повторные пакеты списка не порождают.
     fn try_advance(&mut self) -> Option<Vec<u8>> {
-        if self.state == State::Ready || !self.server_caps || !self.server_client_id {
+        if self.state != State::WaitCapabilities
+            || self.server_caps != ServerCaps::Complete
+            || !self.server_client_id
+        {
             return None;
         }
         self.state = State::Ready;
@@ -1216,14 +1281,24 @@ impl Rdpdr {
         let Some(drive) = self.drive.as_mut() else {
             return Vec::new();
         };
-        if device_id != drive.device_id() {
-            return rdpdr::encode(&Pdu::IoCompletion {
-                device_id,
-                completion_id,
-                status: STATUS_INVALID_HANDLE as i32,
-            });
-        }
-        let (status, payload) = drive.service(major_function, minor_function, file_id, body);
+        let (status, payload) = if self.state == State::Ready && device_id == drive.device_id() {
+            drive.service(major_function, minor_function, file_id, body)
+        } else {
+            // Do not touch the drive before announcement. Even a failed IRP
+            // needs the operation-specific response fields.
+            let payload = match major_function {
+                rdpdr::IRP_CREATE | rdpdr::IRP_WRITE => vec![0; 5],
+                rdpdr::IRP_READ => vec![0; 4],
+                rdpdr::IRP_CLOSE => {
+                    let mut data = file_id.to_le_bytes().to_vec();
+                    data.push(0);
+                    data
+                }
+                rdpdr::IRP_DIRECTORY_CONTROL => empty_enumeration(),
+                _ => Vec::new(),
+            };
+            (STATUS_INVALID_HANDLE, payload)
+        };
         let mut bytes = rdpdr::encode(&Pdu::IoCompletion {
             device_id,
             completion_id,
@@ -1279,7 +1354,7 @@ impl SvcProcessor for Rdpdr {
                 // подтверждения больше не действуют (`rdpdr_main.c:1804-1806`),
                 // а диск переходит в новый сеанс — номера его дескрипторов
                 // прежнего сеанса больше не обслуживаются.
-                self.server_caps = false;
+                self.server_caps = ServerCaps::Missing;
                 self.server_client_id = false;
                 if let Some(drive) = self.drive.as_mut() {
                     drive.restart();
@@ -1300,36 +1375,30 @@ impl SvcProcessor for Rdpdr {
                     computer_name: name,
                 }));
             }
-            Pdu::ClientIdConfirm {
-                version_major,
-                version_minor,
-                client_id,
-            } => {
-                // Подтверждение сервера после ClientName: `haveClientId`.
-                let _ = (version_major, version_minor, client_id);
+            Pdu::ClientIdConfirm { .. } if self.state == State::WaitCapabilities => {
                 self.server_client_id = true;
-                if let Some(announce) = self.try_advance() {
-                    out.push(announce);
-                }
+                out.extend(self.try_advance());
             }
-            Pdu::Other { packet_id, body } if packet_id == PKT_SERVER_CAPABILITY => {
-                self.server_caps = true;
+            Pdu::Other { packet_id, body }
+                if packet_id == PKT_SERVER_CAPABILITY && self.state != State::WaitAnnounce =>
+            {
+                let Some(wait_for_logon) = server_supports_user_logged_on(&body) else {
+                    return Ok(Vec::new());
+                };
                 out.push(self.capability_response());
-                // Если сервер не объявил `RDPDR_USER_LOGGEDON_PDU`, он и не
-                // пришлёт USER_LOGGEDON: тогда устройство объявляется сразу
-                // после обмена возможностями, как для RDP 5.1
-                // (`rdpdr_main.c:1422-1431`). Иначе ждём UserLoggedOn.
-                if !server_supports_user_logged_on(&body) {
-                    out.extend(self.try_advance());
+                if self.server_caps == ServerCaps::Missing {
+                    self.server_caps = if wait_for_logon {
+                        ServerCaps::AwaitLogon
+                    } else {
+                        // Older servers never send USER_LOGGEDON.
+                        ServerCaps::Complete
+                    };
                 }
+                out.extend(self.try_advance());
             }
-            Pdu::UserLoggedOn => {
-                // Вход без набора возможностей сервера — не повод объявлять
-                // диск: FreeRDP отвечает на это `Wrong state`
-                // (`rdpdr_main.c:1862-1869`).
-                if let Some(announce) = self.try_advance() {
-                    out.push(announce);
-                }
+            Pdu::UserLoggedOn if self.server_caps == ServerCaps::AwaitLogon => {
+                self.server_caps = ServerCaps::Complete;
+                out.extend(self.try_advance());
             }
             Pdu::IoRequest {
                 device_id,
@@ -1366,6 +1435,33 @@ mod tests {
     use portico_model::rdp::rdpdr::{FileOpenRequest, Pdu};
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[test]
+    fn filetime_preserves_dates_before_unix_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let epoch = 116_444_736_000_000_000;
+        assert_eq!(filetime(Ok(UNIX_EPOCH)), epoch);
+        assert_eq!(
+            filetime(Ok(UNIX_EPOCH - Duration::from_secs(1))),
+            epoch - 10_000_000
+        );
+        assert_eq!(
+            filetime(Ok(UNIX_EPOCH + Duration::from_nanos(100))),
+            epoch + 1
+        );
+        assert_eq!(filetime(Err(io::Error::other("metadata"))), 0);
+        // Test sub-tick precision independently of the host clock.
+        assert_eq!(filetime_from_unix_nanos(-101), epoch - 2);
+        assert_eq!(filetime_from_unix_nanos(-1), epoch - 1);
+        assert_eq!(filetime_from_unix_nanos(99), epoch);
+        assert_eq!(filetime_from_unix_nanos(100), epoch + 1);
+        let start = -i128::from(epoch) * 100;
+        let end = start + i128::from(u64::MAX) * 100;
+        assert_eq!(filetime_from_unix_nanos(start - 1), 0);
+        assert_eq!(filetime_from_unix_nanos(start + 100), 1);
+        assert_eq!(filetime_from_unix_nanos(end + 99), u64::MAX);
+        assert_eq!(filetime_from_unix_nanos(end + 100), 0);
+    }
+
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     /// Временный каталог под TMPDIR процесса, без системного TEMP.
@@ -1393,12 +1489,23 @@ mod tests {
         Drive::new(&scratch.0, "P:").expect("drive on scratch")
     }
 
+    fn negotiate(channel: &mut Rdpdr) {
+        channel.process(&server_announce()).unwrap();
+        channel.process(&confirm_id()).unwrap();
+        channel.process(&server_capability()).unwrap();
+        assert!(channel.ready());
+    }
+
     fn handler(scratch: &Scratch) -> Rdpdr {
-        Rdpdr::new(drive(scratch))
+        let mut channel = Rdpdr::new(drive(scratch));
+        negotiate(&mut channel);
+        channel
     }
 
     fn budgeted_handler(scratch: &Scratch, bytes: u64) -> Rdpdr {
-        Rdpdr::new(drive(scratch).with_budget(bytes))
+        let mut channel = Rdpdr::new(drive(scratch).with_budget(bytes));
+        negotiate(&mut channel);
+        channel
     }
 
     fn bytes(message: &SvcMessage) -> Vec<u8> {
@@ -1424,7 +1531,7 @@ mod tests {
         let mut out = Vec::new();
         out.extend_from_slice(&rdpdr::COMPONENT_CORE.to_le_bytes());
         out.extend_from_slice(&rdpdr::PKT_SERVER_CAPABILITY.to_le_bytes());
-        out.extend_from_slice(&2u16.to_le_bytes()); // numCapabilities
+        out.extend_from_slice(&1u16.to_le_bytes()); // numCapabilities
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&CAP_GENERAL_TYPE.to_le_bytes());
         out.extend_from_slice(
@@ -1512,14 +1619,14 @@ mod tests {
     #[test]
     fn channel_name_is_the_eight_byte_rdpdr_name() {
         let scratch = Scratch::new();
-        let handler = handler(&scratch);
+        let handler = Rdpdr::new(drive(&scratch));
         assert_eq!(handler.channel_name().as_bytes(), b"rdpdr\0\0\0");
     }
 
     #[test]
     fn opening_the_channel_sends_nothing() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         assert!(handler.start().unwrap().is_empty());
         assert_eq!(handler.state(), "wait-announce");
     }
@@ -1527,7 +1634,7 @@ mod tests {
     #[test]
     fn ready_is_reported_only_after_the_capability_handshake() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         assert!(!handler.ready(), "waiting for the server announce");
         handler.process(&server_announce()).unwrap();
         handler
@@ -1545,7 +1652,7 @@ mod tests {
     #[test]
     fn server_announce_is_answered_with_client_id_confirm_and_name() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         let replies = handler.process(&server_announce()).unwrap();
         assert_eq!(replies.len(), 2);
 
@@ -1579,7 +1686,7 @@ mod tests {
     #[test]
     fn capability_request_is_answered_with_general_and_drive_capsets() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         handler.process(&server_announce()).unwrap();
         // Порядок сервера: Client ID Confirm → набор возможностей. Только после
         // обоих событий уходит список устройств (`rdpdr_main.c:1756`).
@@ -1642,7 +1749,7 @@ mod tests {
     #[test]
     fn capabilities_before_client_id_confirm_do_not_announce_the_device() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         handler.process(&server_announce()).unwrap();
         let replies = handler.process(&server_capability()).unwrap();
         assert_eq!(replies.len(), 1, "только наборы возможностей клиента");
@@ -1673,7 +1780,7 @@ mod tests {
     #[test]
     fn user_logged_on_without_server_capabilities_is_ignored() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         handler.process(&server_announce()).unwrap();
         let replies = handler.process(&rdpdr::encode(&Pdu::UserLoggedOn)).unwrap();
         assert!(
@@ -1688,7 +1795,7 @@ mod tests {
     #[test]
     fn a_server_that_announces_user_logged_on_gets_the_device_after_logon() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         handler.process(&server_announce()).unwrap();
         handler
             .process(&rdpdr::encode(&Pdu::ClientIdConfirm {
@@ -1712,10 +1819,185 @@ mod tests {
         assert_eq!(handler.state(), "ready");
     }
 
+    fn confirm_id() -> Vec<u8> {
+        rdpdr::encode(&Pdu::ClientIdConfirm {
+            version_major: 1,
+            version_minor: 0x000C,
+            client_id: 0x1234_5678,
+        })
+    }
+
+    #[test]
+    fn negotiated_logon_survives_repeated_confirm_in_both_orders() {
+        let scratch = Scratch::new();
+        let mut channel = Rdpdr::new(drive(&scratch));
+        let logon = rdpdr::encode(&Pdu::UserLoggedOn);
+        for confirm_first in [false, true] {
+            channel.process(&server_announce()).unwrap();
+            assert!(channel.process(&logon).unwrap().is_empty());
+            if confirm_first {
+                assert!(channel.process(&confirm_id()).unwrap().is_empty());
+            }
+            let caps = channel
+                .process(&server_capability_with(EXTENDED_PDU))
+                .unwrap();
+            assert_eq!(caps.len(), 1);
+            assert_eq!(bytes(&caps[0])[2..4], PKT_CLIENT_CAPABILITY.to_le_bytes());
+            for _ in 0..2 {
+                assert!(channel.process(&confirm_id()).unwrap().is_empty());
+                assert_eq!(channel.state(), "wait-capabilities");
+            }
+            // A duplicate capability packet cannot cancel the negotiated wait.
+            assert_eq!(channel.process(&server_capability()).unwrap().len(), 1);
+            assert!(!channel.ready());
+            let replies = channel.process(&logon).unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(
+                bytes(&replies[0])[2..4],
+                rdpdr::PKT_DEVICE_LIST_ANNOUNCE.to_le_bytes()
+            );
+            assert!(channel.ready());
+            assert!(channel.process(&logon).unwrap().is_empty());
+            assert!(channel.process(&confirm_id()).unwrap().is_empty());
+        }
+        channel.process(&server_announce()).unwrap();
+        channel
+            .process(&server_capability_with(EXTENDED_PDU))
+            .unwrap();
+        channel.process(&server_announce()).unwrap();
+        assert!(channel.process(&confirm_id()).unwrap().is_empty());
+        assert_eq!(channel.process(&server_capability()).unwrap().len(), 2);
+        assert!(channel.ready());
+    }
+
+    #[test]
+    fn capability_framing_invalid_list_is_not_a_legacy_server() {
+        let scratch = Scratch::new();
+        let mut channel = Rdpdr::new(drive(&scratch));
+        channel.process(&server_announce()).unwrap();
+        channel.process(&confirm_id()).unwrap();
+        let caps = server_capability();
+        for end in 4..caps.len() {
+            assert!(
+                channel.process(&caps[..end]).unwrap().is_empty(),
+                "prefix {end}"
+            );
+            assert!(!channel.ready());
+        }
+        let login = rdpdr::encode(&Pdu::UserLoggedOn);
+        assert!(channel.process(&login).unwrap().is_empty());
+        assert_eq!(
+            channel
+                .process(&server_capability_with(EXTENDED_PDU))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!channel.ready());
+        assert_eq!(channel.process(&login).unwrap().len(), 1);
+        assert!(channel.ready());
+    }
+
+    #[test]
+    fn capability_framing_validates_all_sets_before_announcement() {
+        let scratch = Scratch::new();
+        let caps = server_capability();
+        let general = &caps[8..];
+        let other = &[0xff, 0xff, 8, 0, 1, 0, 0, 0];
+        let packet = |count: u8, sets: &[&[u8]]| {
+            let mut out = caps[..8].to_vec();
+            out[4] = count;
+            out.extend(sets.concat());
+            out
+        };
+        let mut short = general[..40].to_vec();
+        short[2] = 40;
+        let mut legacy = short.clone();
+        legacy[4] = 1;
+        let mut old = Rdpdr::new(drive(&scratch));
+        old.process(&server_announce()).unwrap();
+        old.process(&confirm_id()).unwrap();
+        assert_eq!(old.process(&packet(1, &[&legacy])).unwrap().len(), 2);
+        assert!(old.ready());
+        for bad in [
+            packet(0, &[]),
+            packet(1, &[other]),
+            packet(2, &[general]),
+            packet(2, &[general, general]),
+            packet(1, &[general, other]),
+            packet(2, &[general, &other[..7]]),
+            packet(2, &[general, &[0; 8]]),
+            packet(2, &[&short, other]),
+        ] {
+            let mut channel = Rdpdr::new(drive(&scratch));
+            channel.process(&server_announce()).unwrap();
+            assert!(channel.process(&bad).unwrap().is_empty());
+            assert!(channel.process(&confirm_id()).unwrap().is_empty());
+            assert!(!channel.ready());
+            let valid = packet(3, &[other, general, other]);
+            assert_eq!(channel.process(&valid).unwrap().len(), 2);
+            assert!(channel.ready());
+        }
+    }
+
+    #[test]
+    fn negotiated_logon_requires_announce_but_can_precede_confirm() {
+        let scratch = Scratch::new();
+        let mut channel = Rdpdr::new(drive(&scratch));
+        let caps = server_capability_with(EXTENDED_PDU);
+        let login = rdpdr::encode(&Pdu::UserLoggedOn);
+        for packet in [&confirm_id(), &caps, &login] {
+            assert!(channel.process(packet).unwrap().is_empty());
+            assert_eq!(channel.state(), "wait-announce");
+        }
+        channel.process(&server_announce()).unwrap();
+        assert_eq!(channel.process(&caps).unwrap().len(), 1);
+        assert!(channel.process(&login).unwrap().is_empty());
+        assert!(!channel.ready());
+        assert_eq!(channel.process(&confirm_id()).unwrap().len(), 1);
+        assert!(channel.ready());
+    }
+
+    #[test]
+    fn negotiated_logon_blocks_file_open_until_announcement_and_after_restart() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("demo"), b"ok").unwrap();
+        let mut channel = Rdpdr::new(drive(&scratch));
+        let open = irp(
+            rdpdr::IRP_CREATE,
+            0,
+            7,
+            &create_request("\\demo", GENERIC_READ, FILE_OPEN),
+        );
+        let denied = |channel: &mut Rdpdr| {
+            let replies = channel.process(&open).unwrap();
+            assert_eq!(replies.len(), 1);
+            let (device, id, status, payload) = completion(&bytes(&replies[0]));
+            assert_eq!((device, id, status), (1, 7, STATUS_INVALID_HANDLE));
+            assert_eq!(payload, [0; 5]);
+            assert_eq!(channel.drive().unwrap().open_files(), 0);
+        };
+        denied(&mut channel);
+        channel.process(&server_announce()).unwrap();
+        channel.process(&confirm_id()).unwrap();
+        channel
+            .process(&server_capability_with(EXTENDED_PDU))
+            .unwrap();
+        denied(&mut channel);
+        channel.process(&rdpdr::encode(&Pdu::UserLoggedOn)).unwrap();
+        assert_eq!(
+            completion(&bytes(&channel.process(&open).unwrap()[0])).2,
+            STATUS_SUCCESS
+        );
+        assert_eq!(channel.drive().unwrap().open_files(), 1);
+        channel.process(&server_announce()).unwrap();
+        denied(&mut channel);
+    }
+
     #[test]
     fn user_logged_on_announces_the_drive_with_a_fixed_eight_byte_name() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         handler.process(&server_announce()).unwrap();
         // Вход приходит после набора возможностей сервера: без него FreeRDP
         // считает состояние ошибочным и устройство не объявляет.
@@ -1946,6 +2228,55 @@ mod tests {
     }
 
     #[test]
+    fn partial_write_counts_the_committed_prefix_even_on_failure() {
+        struct Short {
+            bytes: Vec<u8>,
+            interrupted: bool,
+            stop: Option<io::ErrorKind>,
+        }
+        impl Write for Short {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if !self.bytes.is_empty() {
+                    if !self.interrupted {
+                        self.interrupted = true;
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    match self.stop {
+                        Some(io::ErrorKind::WriteZero) => return Ok(0),
+                        Some(err) => return Err(err.into()),
+                        None => (),
+                    }
+                }
+                let n = data.len().min(2);
+                self.bytes.extend_from_slice(&data[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for (stop, status, written) in [
+            (
+                Some(io::ErrorKind::PermissionDenied),
+                STATUS_ACCESS_DENIED,
+                2,
+            ),
+            (Some(io::ErrorKind::WriteZero), STATUS_UNSUCCESSFUL, 2),
+            (None, STATUS_SUCCESS, 5),
+        ] {
+            let mut writer = Short {
+                bytes: Vec::new(),
+                interrupted: false,
+                stop,
+            };
+            let result = Drive::write_counted(&mut writer, b"abcde");
+            assert!(writer.interrupted);
+            assert_eq!(writer.bytes, &b"abcde"[..written]);
+            assert_eq!(result, (status, written));
+        }
+    }
+
+    #[test]
     fn write_reaches_the_disk_and_reads_back() {
         let scratch = Scratch::new();
         let mut handler = handler(&scratch);
@@ -2132,7 +2463,6 @@ mod tests {
         let scratch = Scratch::new();
         let mut handler = budgeted_handler(&scratch, 5);
         std::fs::write(scratch.0.join("keep.bin"), b"abc").unwrap();
-        handler.process(&server_announce()).unwrap();
 
         let create = irp(
             rdpdr::IRP_CREATE,
@@ -2157,8 +2487,8 @@ mod tests {
             "три байта списаны за сеанс"
         );
 
-        // Сервер начинает рукопожатие заново: канал и его диск — новый сеанс.
-        handler.process(&server_announce()).unwrap();
+        // Complete the new handshake so the stale read reaches the handle table.
+        negotiate(&mut handler);
         let drive = handler.drive().expect("drive");
         assert_eq!(
             drive.open_files(),
@@ -2517,6 +2847,89 @@ mod tests {
             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
             0
         );
+    }
+
+    #[test]
+    fn interrupted_read_keeps_the_prefix_but_does_not_hide_other_errors() {
+        struct Reader(u8, io::ErrorKind);
+        impl Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 3 => {
+                        buf[0] = self.0;
+                        Ok(1)
+                    }
+                    2 => Err(self.1.into()),
+                    4 => Ok(0),
+                    _ => panic!("read past EOF"),
+                }
+            }
+        }
+        let mut data = [0; 4];
+        let mut reader = Reader(0, io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            Drive::read_until_eof(&mut reader, &mut data)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(reader.0, 2);
+        let mut reader = Reader(0, io::ErrorKind::Interrupted);
+        let len = Drive::read_until_eof(&mut reader, &mut data).unwrap();
+        assert_eq!(&data[..len], &[1, 3]);
+        assert_eq!(reader.0, 4);
+    }
+
+    #[test]
+    fn device_quota_counts_short_reads_across_files_and_directions() {
+        let scratch = Scratch::new();
+        let mut handler = budgeted_handler(&scratch, 5);
+        let second = scratch.0.join("b.bin");
+        std::fs::write(scratch.0.join("a.bin"), b"ab").unwrap();
+        std::fs::write(&second, b"0000").unwrap();
+        let mut request = |major, file, seq, body: &[u8], expected| {
+            let replies = handler.process(&irp(major, file, seq, body)).unwrap();
+            assert_eq!(replies.len(), 1);
+            let (_, id, status, payload) = completion(&bytes(&replies[0]));
+            assert_eq!((id, status), (seq, expected));
+            payload
+        };
+        let mut open = |path: &str, seq| {
+            let body = create_request(path, GENERIC_READ | GENERIC_WRITE, FILE_OPEN);
+            created_file_id(&request(rdpdr::IRP_CREATE, 0, seq, &body, STATUS_SUCCESS))
+        };
+        let a = open("\\a.bin", 1);
+        let b = open("\\b.bin", 2);
+        assert_ne!(a, b);
+        let read = request(rdpdr::IRP_READ, a, 3, &read_body(4, 0), STATUS_SUCCESS);
+        assert_eq!(read, b"\x02\0\0\0ab");
+        let refused = request(
+            rdpdr::IRP_WRITE,
+            b,
+            4,
+            &write_body(b"abcd", 0),
+            STATUS_QUOTA_EXCEEDED,
+        );
+        assert_eq!(&refused[..4], &[0; 4]);
+        assert_eq!(std::fs::read(&second).unwrap(), b"0000");
+        let written = request(
+            rdpdr::IRP_WRITE,
+            b,
+            5,
+            &write_body(b"abc", 0),
+            STATUS_SUCCESS,
+        );
+        assert_eq!(&written[..4], &3u32.to_le_bytes());
+        assert_eq!(std::fs::read(&second).unwrap(), b"abc0");
+        let refused = request(
+            rdpdr::IRP_READ,
+            a,
+            6,
+            &read_body(1, 0),
+            STATUS_QUOTA_EXCEEDED,
+        );
+        assert_eq!(refused, [0; 4]);
     }
 
     #[test]
@@ -2924,7 +3337,8 @@ mod tests {
         );
         let replies = handler.process(&done).unwrap();
         let (_, _, status, payload) = completion(&bytes(&replies[0]));
-        assert_eq!(status, STATUS_NO_MORE_FILES, "элементы кончились");
+        // WinPR nt.h: STATUS_NO_MORE_FILES, not STATUS_NO_MORE_ENTRIES.
+        assert_eq!(status, 0x8000_0006, "элементы кончились");
         assert_eq!(payload, vec![0u8; 5], "нулевая длина и байт Padding");
     }
 
@@ -2984,12 +3398,54 @@ mod tests {
     }
 
     #[test]
+    fn directory_mask_limit_counts_utf16_units_without_the_directory_or_terminator() {
+        let scratch = Scratch::new();
+        let drive = drive(&scratch);
+        std::fs::create_dir(drive.root().join("nested")).unwrap();
+        for prefix in ["", "nested\\"] {
+            for mask in [
+                "a".repeat(255),
+                "я".repeat(255),
+                format!("{}?", "🦀".repeat(127)),
+            ] {
+                let plan = |suffix: &str| {
+                    let raw = utf16_bytes(&format!("{prefix}{mask}{suffix}\0"));
+                    drive.plan_directory(drive.root(), &raw)
+                };
+                let (dir, parsed) = plan("").unwrap();
+                assert_eq!(parsed, mask);
+                assert_eq!(dir, drive.root().join(prefix.trim_end_matches('\\')));
+                assert_eq!(plan("x"), Err(STATUS_INVALID_PARAMETER));
+            }
+        }
+    }
+
+    #[test]
     fn directory_mask_counts_original_scalars_before_case_conversion() {
         assert!(matches_mask("?.TXT", "İ.txt"));
         assert!(!matches_mask("??.txt", "İ.txt"));
         assert!(matches_mask("??.txt", "i\u{307}.TXT"));
         assert!(matches_mask("*?Я", "aİя"));
         assert!(!matches_mask("i", "İ"));
+    }
+
+    #[test]
+    fn directory_mask_matches_final_sigma_without_expanding_ligatures() {
+        let scratch = Scratch::new();
+        let mut handler = handler(&scratch);
+        for name in ["ος.txt", "οσ.bin", "ﬅ.txt"] {
+            std::fs::write(scratch.0.join(name), b"x").unwrap();
+        }
+        let dir = open_dir(&mut handler, r"\");
+        assert_eq!(collect_names(&mut handler, dir, "*Σ.TXT"), ["ος.txt"]);
+        assert!(collect_names(&mut handler, dir, "ﬆ.txt").is_empty());
+        for (a, b) in [("ς", "Σ"), ("ς", "σ"), ("ß", "ẞ")] {
+            assert!(matches_mask(a, b) && matches_mask(b, a));
+        }
+        assert!(matches_mask("*Σ?", "aΣbcςİ"));
+        for (a, b) in [("İ", "i"), ("ß", "S"), ("ß", "SS"), ("ﬅ", "ﬆ")] {
+            assert!(!matches_mask(a, b) && !matches_mask(b, a));
+        }
     }
 
     #[test]
@@ -3061,6 +3517,75 @@ mod tests {
     }
 
     #[test]
+    fn directory_iterator_failure_is_not_a_disappearing_child() {
+        let mut stream = Some([Err(io::ErrorKind::NotFound.into()), Ok(1)].into_iter());
+        assert_eq!(
+            next_directory_row(&mut stream, |n| Ok(Some(vec![n]))),
+            (STATUS_OBJECT_NAME_NOT_FOUND, empty_enumeration())
+        );
+        assert!(stream.is_none());
+        assert_eq!(
+            next_directory_row(&mut stream, |_| unreachable!()),
+            (STATUS_NO_MORE_FILES, empty_enumeration())
+        );
+    }
+
+    #[test]
+    fn directory_metadata_only_skips_disappearing_children() {
+        let mut stream = Some([Ok(0), Ok(1), Ok(2), Ok(3)].into_iter());
+        let row = |n| match n {
+            0 => Err(io::ErrorKind::NotFound.into()),
+            2 => Err(io::ErrorKind::PermissionDenied.into()),
+            _ => Ok(Some(vec![n])),
+        };
+        assert_eq!(
+            next_directory_row(&mut stream, row),
+            (STATUS_SUCCESS, vec![1])
+        );
+        assert_eq!(
+            next_directory_row(&mut stream, row),
+            (STATUS_ACCESS_DENIED, empty_enumeration())
+        );
+        assert!(stream.is_none());
+    }
+
+    #[test]
+    fn directory_exhaustion_releases_the_stream_but_allows_restart() {
+        let scratch = Scratch::new();
+        let mut handler = handler(&scratch);
+        let path = scratch.0.join("items");
+        std::fs::create_dir(&path).unwrap();
+        let id = open_dir(&mut handler, r"\items");
+        let drive = handler.drive_mut().unwrap();
+        let streaming = |d: &Drive| {
+            let Handle::Dir(cursor) = &d.files[&id].handle else {
+                panic!("expected a directory")
+            };
+            cursor.stream.is_some()
+        };
+        let end = || (STATUS_NO_MORE_FILES, empty_enumeration());
+        let next = query_body("", false);
+        let start = query_body("*", true);
+        assert_eq!(drive.query_directory(id, &start), end());
+        assert!(!streaming(drive));
+        std::fs::write(path.join("one.txt"), b"x").unwrap();
+        let first = drive.query_directory(id, &start);
+        assert_eq!(first.0, STATUS_SUCCESS);
+        assert!(streaming(drive));
+        for _ in 0..2 {
+            for _ in 0..2 {
+                assert_eq!(drive.query_directory(id, &next), end());
+                assert!(!streaming(drive));
+            }
+            assert_eq!(drive.query_directory(id, &start), first);
+            assert!(streaming(drive));
+        }
+        assert_eq!(drive.query_directory(id, &query_body("*.bin", true)), end());
+        assert!(!streaming(drive));
+        assert_eq!(drive.query_directory(id, &next), end());
+    }
+
+    #[test]
     fn unsupported_class_resets_only_an_initial_directory_query() {
         let scratch = Scratch::new();
         let mut handler = handler(&scratch);
@@ -3097,6 +3622,53 @@ mod tests {
             (STATUS_NO_MORE_FILES, empty_enumeration())
         );
         assert_eq!(query(id, 9, true, supported).0, STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn truncated_restart_only_discards_the_addressed_directory_stream() {
+        let scratch = Scratch::new();
+        let mut handler = handler(&scratch);
+        std::fs::create_dir(scratch.0.join("items")).unwrap();
+        for name in ["one", "two", "three", "four", "fresh"] {
+            std::fs::write(scratch.0.join("items").join(name), b"x").unwrap();
+        }
+        let a = open_dir(&mut handler, r"\items");
+        let b = open_dir(&mut handler, r"\items");
+        assert_ne!(a, b);
+        let first = query_body("*", true);
+        let next = query_body("", false);
+        let mut restart = first[..5].to_vec();
+        restart[4] = 2;
+        let mut query = |file, seq, body: &[u8]| {
+            let request = irp_minor(
+                rdpdr::IRP_DIRECTORY_CONTROL,
+                rdpdr::IRP_MN_QUERY_DIRECTORY,
+                file,
+                seq,
+                body,
+            );
+            let replies = handler.process(&request).unwrap();
+            let (_, _, status, payload) = completion(&bytes(&replies[0]));
+            (status, payload)
+        };
+        let invalid = || (STATUS_INVALID_PARAMETER, empty_enumeration());
+        assert_eq!(query(a, 1, &first).0, STATUS_SUCCESS);
+        assert_eq!(query(b, 2, &first).0, STATUS_SUCCESS);
+        assert_eq!(query(a, 3, &first[..4]), invalid());
+        assert_eq!(query(a, 4, &next).0, STATUS_SUCCESS);
+        assert_eq!(query(a, 5, &next[..5]), invalid());
+        assert_eq!(query(a, 6, &next).0, STATUS_SUCCESS);
+        assert_eq!(query(u32::MAX, 7, &restart), invalid());
+        assert_eq!(query(a, 8, &restart), invalid());
+        assert_eq!(
+            query(a, 9, &next),
+            (STATUS_NO_MORE_FILES, empty_enumeration())
+        );
+        for seq in 10..14 {
+            assert_eq!(query(b, seq, &next).0, STATUS_SUCCESS);
+        }
+        assert_eq!(query(b, 14, &next).0, STATUS_NO_MORE_FILES);
+        assert_eq!(collect_names(&mut handler, a, "fresh"), ["fresh"]);
     }
 
     #[test]
@@ -3220,7 +3792,7 @@ mod tests {
     #[test]
     fn capabilities_announce_directory_control() {
         let scratch = Scratch::new();
-        let mut handler = handler(&scratch);
+        let mut handler = Rdpdr::new(drive(&scratch));
         handler.process(&server_announce()).unwrap();
         // Набор возможностей клиента уходит в ответ на набор сервера, как в
         // `capability_request_is_answered_with_general_and_drive_capsets`.

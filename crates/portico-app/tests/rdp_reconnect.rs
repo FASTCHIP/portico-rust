@@ -1,7 +1,7 @@
 //! Progress-34 stand: the RDP worker itself must reconnect after the server drops
 //! the link, without the driver issuing a second Connect.
 //!
-//! Driven by a separate integration harness (not distributed), which
+//! Driven by an external loopback test harness, which
 //! owns the disposable FreeRDP peer and a loopback relay, drops the relay once the
 //! first session has taken a keystroke, and then checks the peer's own log: two
 //! logins, one keystroke per session, and no replay of the keystroke that was
@@ -236,6 +236,61 @@ fn the_worker_reconnects_by_itself_and_never_replays_stale_input() {
 #[test]
 #[ignore = "requires the isolated FreeRDP reconnect-resize peer, its loopback relay and stdin from the stand"]
 fn the_desktop_takes_the_new_size_after_an_automatic_reconnect() {
+    reconnect_resize(Scenario::Server);
+}
+
+/// The peer offers Display Control but only resizes in response to our layout.
+/// Its second screen gets a marker after fresh capabilities, then a full repaint.
+#[test]
+#[ignore = "requires an isolated loopback Display Control peer and relay"]
+fn the_client_asks_for_the_new_size_after_an_automatic_reconnect() {
+    reconnect_resize(Scenario::Ready);
+}
+
+#[test]
+#[ignore = "requires a loopback peer gating Display Control on ordered input"]
+fn late_display_sends_only_the_latest_layout() {
+    reconnect_resize(Scenario::Late);
+}
+
+#[test]
+#[ignore = "requires a loopback peer withholding capabilities until close"]
+fn late_display_close_discards_the_layout() {
+    reconnect_resize(Scenario::Cancel);
+}
+
+#[test]
+#[ignore = "requires a loopback peer withholding capabilities until timeout"]
+fn late_display_timeout_allows_a_fresh_request() {
+    reconnect_resize(Scenario::Timeout);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Server,
+    Ready,
+    Late,
+    Cancel,
+    Timeout,
+}
+
+// A marker is a reply to the preceding input, not a local sleep or a send count.
+fn marker(screen: &Screen, red: u8) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing peer marker {red}");
+        if let Some(frame) = screen.take() {
+            assert_eq!((frame.width, frame.height), (1024, 768));
+            if frame.rgba[..4] == [red, 85, 51, 255] {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn reconnect_resize(scenario: Scenario) {
+    let client_request = scenario != Scenario::Server;
     let mut lines = io::stdin().lock().lines();
     let mut field = || {
         lines
@@ -277,14 +332,18 @@ fn the_desktop_takes_the_new_size_after_an_automatic_reconnect() {
     let target = saved.profiles.first().expect("saved profile").clone();
     assert_eq!(target.port, port);
 
-    // The only Connect of this test; the second session must come from the worker.
-    tx.send(Command::ConnectChecked {
-        pane: PANE,
-        target,
-        cols: 80,
-        rows: 24,
-    })
-    .expect("connect");
+    // Only the cancellation control explicitly opens a new pane after Close.
+    // The second connection must always come from the worker itself.
+    let connect = |pane| {
+        tx.send(Command::ConnectChecked {
+            pane,
+            target: target.clone(),
+            cols: 80,
+            rows: 24,
+        })
+        .expect("connect");
+    };
+    connect(PANE);
 
     let mut screens: Vec<Screen> = Vec::new();
     let mut logins = 0u32;
@@ -348,39 +407,168 @@ fn the_desktop_takes_the_new_size_after_an_automatic_reconnect() {
         logins, 2,
         "the worker must reach the desktop twice on its own"
     );
-    assert!(
-        screens.len() >= 2,
-        "each session publishes its own screen, so the reconnected one is identifiable"
-    );
+    assert_eq!(screens.len(), 2, "one screen per connection");
     let live = screens.last().expect("live screen").clone();
+    let resize = |width, height| {
+        tx.send(Command::RdpResize {
+            pane: PANE,
+            width,
+            height,
+        })
+        .expect("resize");
+    };
+    let barrier = |pane, code| {
+        tx.send(Command::RdpInput {
+            pane,
+            events: vec![key(code)],
+        })
+        .expect("ordered input");
+    };
+    if scenario == Scenario::Ready {
+        marker(&live, 154);
+        eprintln!("QA_CLIENT second screen 1024x768; requesting 640x480 once");
+        resize(640, 480);
+    } else if client_request {
+        marker(&live, 154);
+        let started = Instant::now();
+        resize(800, 600);
+        barrier(PANE, SECOND_KEY);
+        marker(&live, 155);
+        // Two real planner decisions are separated by a five-second cooldown.
+        let second = started + Duration::from_millis(5100);
+        std::thread::sleep(second.saturating_duration_since(Instant::now()));
+        let last = if scenario == Scenario::Timeout {
+            (720, 540)
+        } else {
+            (640, 480)
+        };
+        resize(last.0, last.1);
+        eprintln!("QA_CLIENT before caps 800x600 then {}x{}", last.0, last.1);
+        barrier(PANE, 32);
+        if scenario != Scenario::Late {
+            marker(&live, 156);
+        }
+        if scenario == Scenario::Cancel {
+            tx.send(Command::Close(PANE)).expect("close while pending");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("close acknowledgement")
+                {
+                    Event::State {
+                        pane: PANE,
+                        stage: Stage::Closed,
+                        ..
+                    } => break,
+                    Event::State { pane: PANE, .. }
+                    | Event::RdpScreen { .. }
+                    | Event::RdpMessage { .. } => panic!("unexpected session event before Close"),
+                    _ => {}
+                }
+            }
+            eprintln!("QA_CLIENT closed before caps");
+            // Keep the controller and listener alive past the first retry slot.
+            let quiet = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < quiet {
+                if let Ok(
+                    Event::State { pane: PANE, .. }
+                    | Event::RdpScreen { .. }
+                    | Event::Password { .. },
+                ) = rx.recv_timeout(quiet.saturating_duration_since(Instant::now()))
+                {
+                    panic!("a closed pane must not reconnect");
+                }
+            }
+            const FRESH: PaneId = 2;
+            connect(FRESH);
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let fresh = loop {
+                match rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("new pane")
+                {
+                    Event::Password { pane: FRESH, .. } => tx
+                        .send(Command::AnswerPassword {
+                            pane: FRESH,
+                            answer: SecretText::new(secret.clone()),
+                        })
+                        .expect("fresh login"),
+                    Event::RdpScreen {
+                        pane: FRESH,
+                        screen,
+                    } => break screen,
+                    Event::State { pane: PANE, .. }
+                    | Event::RdpScreen { .. }
+                    | Event::Trust { .. } => panic!("unexpected reconnect or trust prompt"),
+                    _ => {}
+                }
+            };
+            marker(&fresh, 157);
+            barrier(FRESH, 33);
+            marker(&fresh, 158);
+            eprintln!("QA_CLIENT fresh pane after caps 1024x768");
+            tx.send(Command::Close(FRESH)).expect("close new pane");
+            drop(tx);
+            drop(rx);
+            backend.join().expect("controller stopped cleanly");
+            return;
+        }
+        if scenario == Scenario::Timeout {
+            let deadline = started + Duration::from_secs(13);
+            loop {
+                match rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("bounded resize wait")
+                {
+                    Event::RdpMessage {
+                        pane: PANE,
+                        message,
+                    } if message.contains("Display Control") => break,
+                    Event::State { pane: PANE, .. } | Event::RdpScreen { .. } => {
+                        panic!("lost second session")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(started.elapsed() >= Duration::from_secs(10));
+            eprintln!("QA_CLIENT timeout {} ms", started.elapsed().as_millis());
+            barrier(PANE, 34);
+            marker(&live, 157);
+            resize(640, 480);
+        }
+    }
 
-    // The peer reactivates ~1.5 s after the second activation and repaints ~1.2 s
-    // later; a frame of the new size alone is not enough, because the size could be
-    // reached without the picture — the uniform colour proves the repaint arrived.
+    // A reallocated buffer or a partially repainted desktop is not success.
     let mut new_size_frames = 0u32;
     let mut uniform = false;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(if client_request { 10 } else { 30 });
     while Instant::now() < deadline && !(new_size_frames >= 2 && uniform) {
-        loop {
-            if rx.try_recv().is_err() {
-                break;
+        for event in rx.try_iter() {
+            match event {
+                Event::State {
+                    pane: PANE,
+                    stage: Stage::Failed | Stage::Closed | Stage::Connected,
+                    ..
+                }
+                | Event::RdpScreen { pane: PANE, .. } => panic!("lost second session"),
+                _ => {}
             }
         }
         match live.take() {
             Some(frame) => {
                 if (frame.width, frame.height) == (640, 480) {
                     new_size_frames += 1;
-                    let last = frame.rgba.len() - 4;
-                    if frame.rgba[..4] == [200, 100, 50, 255]
-                        && frame.rgba[last..] == [200, 100, 50, 255]
-                    {
-                        uniform = true;
-                    }
+                    assert_eq!(frame.rgba.len(), 640 * 480 * 4);
+                    let (pixels, tail) = frame.rgba.as_chunks::<4>();
+                    assert!(tail.is_empty());
+                    uniform = pixels.iter().all(|p| *p == [200, 100, 50, 255]);
                 }
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => std::thread::sleep(Duration::from_millis(10)),
         }
     }
+    eprintln!("QA_CLIENT 640x480 frames={new_size_frames} full_repaint={uniform}");
     assert!(
         uniform,
         "the reconnected session never took the new size the server sent"

@@ -35,7 +35,7 @@ pub(crate) struct Group {
     pub focus: PaneId,
     pub split: Split,
     pub target: Option<ProfileMeta>,
-    pub(super) interactive: bool,
+    pub(super) login: SshLogin,
 }
 impl Workspace {
     pub fn group(&self, pane: PaneId) -> Option<&Group> {
@@ -70,7 +70,7 @@ impl Workspace {
             return;
         }
         let original = group.target.as_ref();
-        let interactive = group.interactive;
+        let login = group.login;
         let panes = group.panes.clone();
         let count = split.count();
         if count > panes.len() {
@@ -105,7 +105,7 @@ impl Workspace {
             }
             let mut opened = Vec::new();
             for _ in panes.len()..count {
-                let Some(id) = self.spawn_pane(target.as_ref(), interactive) else {
+                let Some(id) = self.spawn_pane(target.as_ref(), login) else {
                     for id in opened {
                         self.close(id);
                     }
@@ -231,7 +231,12 @@ mod tests {
             let mut w = Workspace::new(t, rx);
             let old = ssh_profile();
             w.snapshot.profiles.push(old.clone());
-            w.open_with_mode(Some(old.clone()), interactive);
+            let login = if interactive {
+                SshLogin::Interactive
+            } else {
+                SshLogin::Standard
+            };
+            w.open_with_mode(Some(old.clone()), login);
             let owner = w.active.unwrap();
             cmd.try_recv().unwrap();
             w.snapshot.profiles.clear();
@@ -260,6 +265,53 @@ mod tests {
             assert!(cmd.try_recv().is_err());
         }
     }
+    #[test]
+    fn snapshot_selection_keeps_survivors_and_retargets_only_a_deleted_row() {
+        let (tx, commands) = channel();
+        let (_events, rx) = channel();
+        let mut w = Workspace::new(tx, rx);
+        let snapshot = |ids: &[&str]| {
+            Event::Snapshot(Snapshot {
+                profiles: ids
+                    .iter()
+                    .map(|id| ProfileMeta {
+                        id: (*id).into(),
+                        ..ssh_profile()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        w.event(snapshot(&["a", "b", "c", "d"]));
+        w.pick("a");
+        for id in ["b", "c", "d"] {
+            w.pick_click(
+                &[],
+                id,
+                ClickMods {
+                    toggle: true,
+                    extend: false,
+                },
+            );
+        }
+        w.recent = ["d", "b", "a", "c"].map(String::from).to_vec();
+        // Reordering a snapshot must not reorder a selection or its recents.
+        w.event(snapshot(&["d", "c", "a"]));
+        assert_eq!(w.selection.ids(), ["a", "c", "d"]);
+        assert_eq!(w.profile().unwrap().id, "d");
+        assert_eq!(w.recent, ["d", "a", "c"]);
+        w.event(snapshot(&["c", "a"]));
+        assert_eq!(w.selection.ids(), ["a", "c"]);
+        assert_eq!(w.selection.active(), Some("c"));
+        assert_eq!(w.profile().unwrap().id, "c");
+        assert_eq!(w.recent, ["a", "c"]);
+        w.event(snapshot(&[]));
+        assert!(w.selection.is_empty() && w.selected.is_none() && w.recent.is_empty());
+        w.event(snapshot(&["d"]));
+        assert!(w.profile().is_none() && w.selection.active().is_none());
+        assert!(commands.try_recv().is_err());
+    }
+
     #[test]
     fn removed_profile_cannot_inherit_a_live_sessions_duration_on_id_reuse() {
         let (tx, commands) = channel();

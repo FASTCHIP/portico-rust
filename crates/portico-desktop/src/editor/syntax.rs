@@ -9,6 +9,7 @@ pub(crate) enum Mode {
     Shell,
     PowerShell,
     Nginx,
+    SshConfig,
     Ini,
     Toml,
     Json,
@@ -20,11 +21,12 @@ pub(crate) enum Mode {
     TypeScript,
 }
 impl Mode {
-    pub(crate) const ALL: [Mode; 13] = [
+    pub(crate) const ALL: [Mode; 14] = [
         Mode::Text,
         Mode::Shell,
         Mode::PowerShell,
         Mode::Nginx,
+        Mode::SshConfig,
         Mode::Ini,
         Mode::Toml,
         Mode::Json,
@@ -41,6 +43,7 @@ impl Mode {
             Mode::Shell => "Shell",
             Mode::PowerShell => "PowerShell",
             Mode::Nginx => "Nginx",
+            Mode::SshConfig => "SSH config",
             Mode::Ini => "INI",
             Mode::Toml => "TOML",
             Mode::Json => "JSON",
@@ -94,10 +97,12 @@ pub(crate) struct Span {
     pub class: Class,
 }
 
-/// Reference behaviour: an exact `nginx.conf`, anything under `/nginx/`, a
-/// known rc file or a shell/python shebang wins over the extension.
+/// Exact SSH configuration names take precedence over directory heuristics.
 pub(crate) fn detect(path: &str, text: &str) -> Mode {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if matches!(name.as_str(), "ssh_config" | "sshd_config") {
+        return Mode::SshConfig;
+    }
     if name == "nginx.conf" || path.contains("/nginx/") {
         return Mode::Nginx;
     }
@@ -424,9 +429,13 @@ pub(crate) fn spans(mode: Mode, text: &str) -> Vec<Span> {
         return out;
     }
     let (line_marks, marks_need_space) = match mode {
-        Mode::Shell | Mode::PowerShell | Mode::Nginx | Mode::Toml | Mode::Yaml | Mode::Python => {
-            (&[&b"#"[..]][..], true)
-        }
+        Mode::Shell
+        | Mode::PowerShell
+        | Mode::Nginx
+        | Mode::SshConfig
+        | Mode::Toml
+        | Mode::Yaml
+        | Mode::Python => (&[&b"#"[..]][..], true),
         Mode::Ini => (&[&b"#"[..], &b";"[..]][..], true),
         Mode::JavaScript | Mode::TypeScript => (&[&b"//"[..]][..], false),
         _ => (&[][..], false),
@@ -437,7 +446,7 @@ pub(crate) fn spans(mode: Mode, text: &str) -> Vec<Span> {
         _ => None,
     };
     let quotes: &[u8] = match mode {
-        Mode::Json => b"\"",
+        Mode::Json | Mode::SshConfig => b"\"",
         Mode::Shell | Mode::PowerShell => b"\"'`",
         Mode::Ini | Mode::Toml | Mode::Nginx | Mode::Yaml => b"\"'",
         Mode::Python => b"\"'",
@@ -577,8 +586,23 @@ pub(crate) fn spans(mode: Mode, text: &str) -> Vec<Span> {
         if word_start(c) {
             let end = word_end(b, i);
             let word = &text[i..end];
-            // An nginx directive name is the first word of the line.
-            let class = if is_keyword(mode, word) || (mode == Mode::Nginx && first) {
+            let class = if mode == Mode::SshConfig {
+                // Match arguments can themselves be named "host". Only the
+                // complete first word before whitespace or '=' is a directive.
+                let directive = first
+                    && b.get(end)
+                        .is_none_or(|c| c.is_ascii_whitespace() || *c == b'=');
+                directive.then(|| {
+                    if ["Host", "Match", "Include"]
+                        .iter()
+                        .any(|k| word.eq_ignore_ascii_case(k))
+                    {
+                        Class::Keyword
+                    } else {
+                        Class::Key
+                    }
+                })
+            } else if is_keyword(mode, word) || (mode == Mode::Nginx && first) {
                 Some(Class::Keyword)
             } else if matches!(mode, Mode::Ini | Mode::Toml | Mode::Yaml)
                 && key_line(mode, b, i, first)
@@ -725,6 +749,34 @@ mod tests {
         classes(mode, text)
             .iter()
             .any(|(slice, expected)| slice == part && *expected == class)
+    }
+
+    #[test]
+    fn ssh_config_only_highlights_directives_at_line_start() {
+        let text = concat!(
+            "  # Host игнорируется\n",
+            "\thOsT=пример\nMatch host Include\n",
+            "  Include \"путь \\\"#\\\"\" # конец\n",
+            "HostName узел\nPort 22\naЖЖ\n",
+        );
+        let mode = detect("/etc/ssh/ssh_config", text);
+        assert_eq!(
+            classes(mode, text),
+            [
+                ("# Host игнорируется", Class::Comment),
+                ("hOsT", Class::Keyword),
+                ("Match", Class::Keyword),
+                ("Include", Class::Keyword),
+                ("\"путь \\\"#\\\"\"", Class::Str),
+                ("# конец", Class::Comment),
+                ("HostName", Class::Key),
+                ("Port", Class::Key),
+                ("22", Class::Number),
+            ]
+            .map(|(s, class)| (s.to_owned(), class))
+        );
+        assert_eq!(detect("ssh_config.bak", text), Mode::Text);
+        assert_eq!(detect("config", text), Mode::Text);
     }
 
     #[test]

@@ -303,6 +303,53 @@ fn parses_selected_putty_reg_file_only_and_never_expands_values() {
 }
 
 #[test]
+fn native_preview_preserves_only_the_selected_profiles_tags_after_restart() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let mut source = Store::open(&root.join("source")).unwrap();
+    let draft = |port, tags| ProfileDraft {
+        id: None,
+        icon: None,
+        resolution: Default::default(),
+        rdp_options: Default::default(),
+        gateway: None,
+        name: "Demo".into(),
+        folder: "One/Two".into(),
+        protocol: Protocol::Ssh,
+        host: "host.invalid".into(),
+        port,
+        username: "qa".into(),
+        tags,
+    };
+    let tags = vec!["отдел 7".to_owned(), "a,b".into(), "смена".into()];
+    source
+        .save_profiles(vec![draft(22, vec![]), draft(2222, tags.clone())])
+        .unwrap();
+    let file = root.join("book.json");
+    source
+        .export_metadata_file(&file, ExportFormat::NativeJson)
+        .unwrap();
+    let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(data["sessions"][0].get("tags").is_none());
+    assert_eq!(data["sessions"][1]["tags"], json!(tags));
+    let preview = preview_import_file(&file, ImportFormat::NativeJson).unwrap();
+    fs::remove_file(file).unwrap();
+    let target = root.join("target");
+    let mut dest = Store::open(&target).unwrap();
+    for added in [1, 0] {
+        assert_eq!(
+            dest.apply_import_preview(&preview, &[1, 1], false).unwrap(),
+            added
+        );
+    }
+    drop(dest);
+    let rows = Store::open(&target).unwrap().snapshot().profiles;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].port, 2222);
+    assert_eq!(rows[0].tags, tags);
+}
+
+#[test]
 fn legacy_export_shape_matches_source_contract_and_native_shape_is_unchanged() {
     let tmp = fixture();
     let root = tmp.path();

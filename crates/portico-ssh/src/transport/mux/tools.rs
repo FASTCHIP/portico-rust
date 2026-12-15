@@ -107,6 +107,9 @@ async fn check(raw: &RawSftpSession, name: &str, is_dir: bool) -> Result<()> {
     }
     Ok(())
 }
+fn matches_fragment(remaining: &[u8], want: usize, data: &[u8]) -> bool {
+    !data.is_empty() && data.len() <= want && remaining.starts_with(data)
+}
 async fn put(
     raw: &RawSftpSession,
     name: &str,
@@ -135,14 +138,16 @@ async fn put(
         }
         let mut pos = 0;
         while pos < bytes.len() {
-            let data = raw
-                .read(&h, pos as u64, (bytes.len() - pos).min(32768) as u32)
-                .await?
-                .data;
-            if data.is_empty() || bytes.get(pos..pos + data.len()) != Some(data.as_ref()) {
+            let want = (bytes.len() - pos).min(32768);
+            let data = raw.read(&h, pos as u64, want as u32).await?.data;
+            if !matches_fragment(&bytes[pos..], want, &data) {
                 return Err(Error::StageUnconfirmed);
             }
             pos += data.len();
+        }
+        // Check the open file again before making a verified prefix executable.
+        if raw.fstat(&h).await?.attrs.size != Some(bytes.len() as u64) {
+            return Err(Error::StageUnconfirmed);
         }
         if name.ends_with("/tmux") {
             raw.fsetstat(
@@ -277,6 +282,151 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tools_readback_requires_a_nonempty_prefix_of_the_requested_slice() {
+        let bytes = vec![1; 40_000];
+        assert!(matches_fragment(&bytes, 32768, &bytes[..32768]));
+        assert!(matches_fragment(&bytes, 32768, &[1]));
+        assert!(!matches_fragment(&bytes, 32768, &[]));
+        assert!(!matches_fragment(&bytes, 32768, &bytes[..32769]));
+        assert!(matches_fragment(&bytes[39998..], 2, &[1, 1]));
+        assert!(!matches_fragment(&bytes[39998..], 2, &[1, 2]));
+        assert!(!matches_fragment(&bytes[39998..], 2, &[1, 1, 1]));
+    }
+
+    #[tokio::test]
+    async fn tools_readback_rechecks_length_before_granting_execute_and_closes_on_growth() {
+        use russh_sftp::{
+            protocol::{self, Data, Handle, SftpHandle, Status},
+            server,
+        };
+        use std::{result::Result as StdResult, sync::mpsc};
+
+        struct Peer {
+            grow: bool,
+            bytes: Vec<u8>,
+            events: mpsc::Sender<&'static str>,
+        }
+        impl Peer {
+            fn attrs(&self, id: u32) -> protocol::Attrs {
+                protocol::Attrs {
+                    id,
+                    attrs: Attrs {
+                        size: Some(self.bytes.len() as u64),
+                        permissions: Some(0o100600),
+                        ..Default::default()
+                    },
+                }
+            }
+        }
+        impl server::Handler for Peer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::Failure
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                _: String,
+                _: OpenFlags,
+                _: Attrs,
+            ) -> StdResult<Handle, StatusCode> {
+                Ok(Handle {
+                    id,
+                    handle: "stage".into(),
+                })
+            }
+            async fn lstat(
+                &mut self,
+                id: u32,
+                _: String,
+            ) -> StdResult<protocol::Attrs, StatusCode> {
+                self.events.send("path").unwrap();
+                Ok(self.attrs(id))
+            }
+            async fn write(
+                &mut self,
+                _: u32,
+                _: SftpHandle,
+                offset: u64,
+                bytes: Vec<u8>,
+            ) -> StdResult<Status, StatusCode> {
+                assert_eq!(offset, 0);
+                self.bytes = bytes;
+                Err(StatusCode::Ok)
+            }
+            async fn fstat(
+                &mut self,
+                id: u32,
+                h: SftpHandle,
+            ) -> StdResult<protocol::Attrs, StatusCode> {
+                assert_eq!(h.as_bytes(), b"stage");
+                self.events.send("size").unwrap();
+                Ok(self.attrs(id))
+            }
+            async fn read(
+                &mut self,
+                id: u32,
+                _: SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> StdResult<Data, StatusCode> {
+                assert_eq!((offset, len), (0, 3));
+                self.events.send("read").unwrap();
+                let data = self.bytes.clone();
+                if self.grow {
+                    self.bytes.push(1);
+                }
+                Ok(Data { id, data })
+            }
+            async fn fsetstat(
+                &mut self,
+                _: u32,
+                h: SftpHandle,
+                attrs: Attrs,
+            ) -> StdResult<Status, StatusCode> {
+                assert_eq!(h.as_bytes(), b"stage");
+                assert_eq!(attrs.permissions, Some(0o700));
+                self.events.send("mode").unwrap();
+                Err(StatusCode::Ok)
+            }
+            async fn close(&mut self, _: u32, h: SftpHandle) -> StdResult<Status, StatusCode> {
+                assert_eq!(h.as_bytes(), b"stage");
+                self.events.send("close").unwrap();
+                Err(StatusCode::Ok)
+            }
+        }
+        for grow in [true, false] {
+            let (client, server) = tokio::io::duplex(1024);
+            let (events, rx) = mpsc::channel();
+            server::run(
+                server,
+                Peer {
+                    grow,
+                    bytes: vec![],
+                    events,
+                },
+            )
+            .await;
+            let raw = RawSftpSession::new_with_config(client, Config::default());
+            raw.init().await.unwrap();
+            let mut owned = Vec::new();
+            let result = put(&raw, "/kit/tmux", b"abc", &mut owned).await;
+            assert_eq!(owned, ["/kit/tmux"]);
+            let trace = rx.try_iter().collect::<Vec<_>>();
+            if grow {
+                assert!(matches!(result, Err(Error::StageUnconfirmed)), "{trace:?}");
+                assert_eq!(trace, ["path", "size", "read", "size", "close"]);
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    trace,
+                    ["path", "size", "read", "size", "mode", "path", "close"]
+                );
+            }
+        }
+    }
+
     #[test]
     fn refuses_unknown_cpu_and_unsigned_manifests() {
         let d = tempfile::tempdir().unwrap();

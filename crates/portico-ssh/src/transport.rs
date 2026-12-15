@@ -1,3 +1,4 @@
+mod agent;
 mod interactive;
 mod jump;
 mod mux;
@@ -49,6 +50,10 @@ pub enum Error {
     SftpProtocol,
     #[error("operation timed out: {0}")]
     Timeout(&'static str),
+    #[error("local SSH agent unavailable or signature refused")]
+    AgentUnavailable,
+    #[error("SSH agent must offer exactly one plain public key")]
+    AgentIdentityRequired,
     #[error("SSH authentication rejected")]
     AuthenticationRejected,
     #[error("selected SSH key does not match the fingerprint of its key-list entry")]

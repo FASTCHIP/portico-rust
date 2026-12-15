@@ -3,10 +3,10 @@ use crate::routing::{Expected, FileOp, Lane, Op, Reply, SharedStore, cancelled, 
 use crate::socks_lane;
 mod mux;
 use anyhow::{Context, Result, anyhow, bail};
-use portico_model::JumpStep;
 use portico_model::{
     Entry, Event, PaneId, ProfileMeta, Protocol, SecretText, Stage, TransferKind, TransferState,
 };
+use portico_model::{JumpStep, SshLogin};
 use portico_profiles::Store;
 use portico_ssh::{
     Credential, Endpoint, Error, InteractiveRequest, Outcome, ProgressTracker, Pty, PtyEvent,
@@ -31,6 +31,14 @@ fn from_ssh(lane: &Lane, e: Error) -> anyhow::Error {
         HostKeyMismatch { .. } | WrongPinEndpoint { .. } => lane.text(
             "Ключ SSH-сервера изменился. Вход запрещён.",
             "SSH host key changed; login refused."
+        ),
+        AgentUnavailable => lane.text(
+            "Локальный SSH-агент недоступен или отказал в подписи.",
+            "The local SSH agent is unavailable or refused to sign."
+        ),
+        AgentIdentityRequired => lane.text(
+            "Для входа нужен ровно один ключ в SSH-агенте, без сертификата.",
+            "The SSH agent must offer exactly one key without a certificate."
         ),
         AuthenticationRejected => lane.text(
             "Сервер отклонил учётные данные.",
@@ -85,10 +93,19 @@ fn from_ssh(lane: &Lane, e: Error) -> anyhow::Error {
             "Сервер не подтвердил переименование. Сверьте каталог перед повтором.",
             "Publication was not confirmed. Check the directory before retrying."
         ),
-        Cleanup { .. } => lane.text(
-            "Не удалось подтвердить очистку временного файла.",
-            "Staging file cleanup could not be confirmed."
-        ),
+        Cleanup { operation, .. } => {
+            // Preserve the localized cause, not raw server text. A failed
+            // close followed by a failed remove needs just one warning.
+            let mut cause = *operation;
+            while let Cleanup { operation, .. } = cause {
+                cause = *operation;
+            }
+            let warning = lane.text(
+                "Не удалось подтвердить очистку временного файла.",
+                "Staging file cleanup could not be confirmed.",
+            );
+            format!("{} {warning}", from_ssh(lane, cause))
+        }
         Key(_) => lane.text(
                     "Не удалось прочитать выбранный ключ.",
                     "The selected SSH key could not be decoded."
@@ -341,19 +358,34 @@ async fn interactive_answers(
 
 #[derive(Clone, Copy)]
 struct Journey<'a> {
+    first: Option<&'a ProfileMeta>,
     gateway: &'a ProfileMeta,
     target: &'a ProfileMeta,
 }
 impl Journey<'_> {
+    fn check(self, store: &Store) -> Result<()> {
+        live_profile(store, self.target)?;
+        live_profile(store, self.gateway)?;
+        if let Some(first) = self.first {
+            live_profile(store, first)?;
+        }
+        Ok(())
+    }
     fn question(self, lane: &Lane, step: JumpStep, fp: Option<String>) -> (Expected, Event) {
         let label = |p: &ProfileMeta| format!("{}@{}:{}", p.username, p.host, p.port);
+        let (from, to) = match (self.first, step) {
+            (Some(first), JumpStep::GatewayKey | JumpStep::ContinueToGateway) => {
+                (first, self.gateway)
+            }
+            _ => (self.gateway, self.target),
+        };
         (
             Expected::Jump(step, fp.clone()),
             Event::Jump {
                 pane: lane.id,
                 step,
-                gateway: label(self.gateway),
-                target: label(self.target),
+                gateway: label(from),
+                target: label(to),
                 fingerprint: fp,
             },
         )
@@ -363,54 +395,74 @@ async fn authenticate(
     lane: &Lane,
     store: &SharedStore,
     p: &ProfileMeta,
-    interactive: bool,
+    login: SshLogin,
 ) -> Result<Session> {
     let Some(g) = &p.gateway else {
-        return authenticate_leg(lane, store, p, interactive, None, None).await;
+        return authenticate_leg(lane, store, p, login, None, None).await;
     };
-    let gateway = {
+    let profiles = {
         let s = guard(store)?;
         live_profile(&s, p)?;
-        s.snapshot().profiles.into_iter().find(|row| row.protocol==Protocol::Ssh && row.gateway.is_none() && portico_model::GatewayRef::from_profile(row)==*g && row.has_password).context("Шлюз изменился или нет сохранённого пароля / Gateway changed or has no saved password")?
+        s.snapshot().profiles
+    };
+    let resolve = |key: &portico_model::GatewayRef| {
+        profiles.iter().find(|row| {
+            row.id == key.id && row.protocol == Protocol::Ssh && row.has_password
+                && portico_model::GatewayRef::from_profile(row).as_ref() == key
+        }).context("Шлюз изменился или нет сохранённого пароля / Gateway changed or has no saved password")
     };
     let j = Journey {
-        gateway: &gateway,
+        first: g.via.as_deref().map(resolve).transpose()?,
+        gateway: resolve(g)?,
         target: p,
     };
-    let outer = authenticate_leg(lane, store, &gateway, false, None, Some(j)).await?;
-    let ep = Endpoint::new(p.host.clone(), p.port)?;
-    let route = portico_ssh::JumpRoute::new(outer, ep)?;
-    let (expected, event) = j.question(lane, JumpStep::Continue, None);
-    let check = || {
-        let s = guard(store)?;
-        live_profile(&s, p)?;
-        live_profile(&s, &gateway)?;
-        Ok(s)
-    };
-    if !matches!(
-        lane.ask_checked(expected, event, check).await?,
-        Reply::Jump(JumpStep::Continue, None, true)
-    ) {
-        bail!(lane.text("Подключение отменено.", "Connection cancelled."));
+    let mut route = None;
+    for gateway in j.first.into_iter().chain([j.gateway]) {
+        let session =
+            authenticate_leg(lane, store, gateway, SshLogin::Standard, route, Some(j)).await?;
+        let (step, next) = if gateway.id == j.gateway.id {
+            (JumpStep::Continue, p)
+        } else {
+            (JumpStep::ContinueToGateway, j.gateway)
+        };
+        let ep = Endpoint::new(next.host.clone(), next.port)?;
+        route = Some(portico_ssh::JumpRoute::new(session, ep)?);
+        let (expected, event) = j.question(lane, step, None);
+        let check = || {
+            let s = guard(store)?;
+            j.check(&s)?;
+            Ok(s)
+        };
+        if !matches!(lane.ask_checked(expected, event, check).await?,
+            Reply::Jump(answer, None, true) if answer == step
+        ) {
+            bail!(lane.text("Подключение отменено.", "Connection cancelled."));
+        }
+        drop(check()?);
+        if *lane.stop.borrow() {
+            bail!("Cancelled")
+        }
     }
-    drop(check()?);
-    if *lane.stop.borrow() {
-        bail!("Cancelled")
-    };
-    authenticate_leg(lane, store, p, interactive, Some(route), Some(j)).await
+    let route = route.context("Missing SSH gateway")?;
+    authenticate_leg(lane, store, p, login, Some(route), Some(j)).await
 }
 async fn authenticate_leg(
     lane: &Lane,
     store: &SharedStore,
     p: &ProfileMeta,
-    interactive: bool,
+    login: SshLogin,
     mut route: Option<portico_ssh::JumpRoute>,
     journey: Option<Journey<'_>>,
 ) -> Result<Session> {
     let endpoint = Endpoint::new(p.host.clone(), p.port).map_err(|e| from_ssh(lane, e))?;
+    let is_gateway = journey.is_some_and(|j| j.target.id != p.id);
+    let check_route = |s: &Store| match journey {
+        Some(j) => j.check(s),
+        None => live_profile(s, p),
+    };
     let known = {
         let s = guard(store)?;
-        live_profile(&s, p)?;
+        check_route(&s)?;
         s.ssh_pin(&p.host, p.port)?.map(str::to_owned)
     };
     let (_keep, mut cancel) = tokio::sync::oneshot::channel(); // lane cancellation drops this entire future, including its owned gateway
@@ -427,7 +479,7 @@ async fn authenticate_leg(
     match known.as_deref() {
         Some(prior) if prior != fp && journey.is_some() => bail!(
             "{} · {}:{}",
-            if route.is_some() {
+            if !is_gateway {
                 lane.text(
                     "Ключ конечного сервера SSH изменился; вход запрещён",
                     "Target SSH host key changed; login refused",
@@ -448,8 +500,10 @@ async fn authenticate_leg(
         Some(_) => (),
         None => {
             let (expected, event) = if let Some(j) = journey {
-                let step = if route.is_some() {
+                let step = if !is_gateway {
                     JumpStep::TargetKey
+                } else if route.is_some() {
+                    JumpStep::SecondGatewayKey
                 } else {
                     JumpStep::GatewayKey
                 };
@@ -489,7 +543,13 @@ async fn authenticate_leg(
     }
     // Verify the live key again before recording the human decision or consulting credentials.
     let pin = observed.approve();
-    let is_gateway = journey.is_some() && route.is_none();
+    {
+        let s = guard(store)?;
+        check_route(&s)?;
+    }
+    if *lane.stop.borrow() {
+        bail!("Cancelled");
+    }
     let verified = match route {
         Some(r) => r.connect(&pin, &mut cancel).await,
         None => connect_verified(&endpoint, &pin).await,
@@ -501,11 +561,7 @@ async fn authenticate_leg(
         if *stopped {
             bail!("Cancelled");
         }
-        live_profile(&s, p)?;
-        if let Some(j) = journey {
-            live_profile(&s, j.target)?;
-            live_profile(&s, j.gateway)?;
-        }
+        check_route(&s)?;
         if known.is_some() {
             verified_identity(&s, p, &fp)?;
         } else {
@@ -514,7 +570,16 @@ async fn authenticate_leg(
     }
     lane.publish(lane.state(Stage::Authenticating, String::new()))
         .await?;
-    if interactive {
+    if login == SshLogin::Agent {
+        let approved = || checked_pin(store, p, &fp).is_ok_and(|_store| !*lane.stop.borrow());
+        let session = verified
+            .authenticate_agent(&p.username, approved)
+            .await
+            .map_err(|e| from_ssh(lane, e))?;
+        drop(checked_pin(store, p, &fp)?);
+        return Ok(session);
+    }
+    if login == SshLogin::Interactive {
         drop(checked_pin(store, p, &fp)?);
         if *lane.stop.borrow() {
             bail!("Cancelled");
@@ -861,7 +926,7 @@ async fn file_operation(
                 .collect();
             let mut remote_sides = Vec::with_capacity(listing.entries.len());
             // Even a non-comparable entry occupies a name in the fresh sync listing.
-            let mut occupied = std::collections::HashSet::new();
+            let mut occupied = portico_ssh::OccupiedNames::default();
             for e in &listing.entries {
                 let kind = match e.mode.map(|m| m & 0o170000) {
                     Some(0o100000) => portico_ssh::TreeKind::File,
@@ -870,7 +935,7 @@ async fn file_operation(
                     // mode at all: not comparable as a file, so counted rather
                     // than guessed.
                     _ => {
-                        occupied.insert(e.name.to_lowercase());
+                        occupied.record(&e.name);
                         skipped += 1;
                         continue;
                     }
@@ -892,8 +957,8 @@ async fn file_operation(
                 anyhow!(
                     "{}: {name}",
                     lane.text(
-                        "Два имени в одном списке совпадают без учёта регистра",
-                        "Two names in one listing fold to the same name"
+                        "Неоднозначное совпадение имён без учёта регистра",
+                        "Ambiguous case-insensitive name match"
                     )
                 )
             })?;
@@ -902,10 +967,7 @@ async fn file_operation(
                 .iter()
                 .map(|row| portico_model::compare::Line {
                     name: row.name.to_owned(),
-                    verdict: if row.verdict == Verdict::OnlyLocal
-                        && !occupied.is_empty()
-                        && occupied.contains(&row.name.to_lowercase())
-                    {
+                    verdict: if row.verdict == Verdict::OnlyLocal && occupied.contains(row.name) {
                         Verdict::Unverifiable
                     } else {
                         row.verdict
@@ -984,19 +1046,11 @@ async fn file_operation(
                         report.bytes += written;
                     }
                     portico_model::sync::Step::Folder { name } => {
-                        let target = format!("{}/{name}", root.trim_end_matches('/'));
-                        channel
-                            .mkdir(&target)
-                            .await
-                            .map_err(|e| from_ssh(lane, e))?;
-                        report.dirs += 1;
-                        check_root()?;
-                        // Every published file is compared with its source byte
-                        // for byte, so a partial folder is never reported whole.
                         let tree = channel
-                            .upload_tree_controlled(
-                                &local.join(name),
-                                &target,
+                            .upload_new_folder(
+                                local,
+                                &root,
+                                name,
                                 portico_ssh::TreeLimits::default(),
                                 step_gate,
                             )
@@ -1270,6 +1324,19 @@ async fn accept(
         .publish(pending.state(lane.id, TransferState::Queued))
         .await
         .is_err()
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    if let FileOp::Download { local, .. } = &pending.op
+        && lane
+            .publish(Event::DownloadTarget {
+                pane: lane.id,
+                transfer: id,
+                local: local.clone(),
+            })
+            .await
+            .is_err()
     {
         return false;
     }
@@ -1724,14 +1791,14 @@ async fn connect_session(
     lane: &Lane,
     store: &SharedStore,
     p: &ProfileMeta,
-    interactive: bool,
+    login: SshLogin,
     size: TerminalSize,
 ) -> Result<(Arc<Session>, Pty)> {
     let mut stop = lane.stop.clone();
     let session = tokio::select! {
         biased;
         _ = cancelled(&mut stop) => bail!("Cancelled"),
-        session = authenticate(lane, store, p, interactive) => Arc::new(session?),
+        session = authenticate(lane, store, p, login) => Arc::new(session?),
     };
     let pty = session
         .open_pty("xterm-256color", net_size(size))
@@ -1799,7 +1866,7 @@ async fn reconnect(
     lane: &Lane,
     store: &SharedStore,
     p: &ProfileMeta,
-    interactive: bool,
+    login: SshLogin,
     size: TerminalSize,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<(Arc<Session>, Pty)>> {
@@ -1824,7 +1891,7 @@ async fn reconnect(
     let mut connect = || {
         let (lane, store, p, slot) = (lane.clone(), store.clone(), p.clone(), slot.clone());
         async move {
-            let result = connect_session(&lane, &store, &p, interactive, size).await;
+            let result = connect_session(&lane, &store, &p, login, size).await;
             if let Err(error) = &result
                 && let Ok(mut held) = slot.lock()
             {
@@ -1862,7 +1929,7 @@ pub(crate) async fn run(
     lane: &Lane,
     store: SharedStore,
     p: ProfileMeta,
-    interactive: bool,
+    login: SshLogin,
     size: TerminalSize,
     mut ops: mpsc::Receiver<Op>,
 ) -> Result<String> {
@@ -1873,10 +1940,10 @@ pub(crate) async fn run(
             tokio::select! {
                 biased;
                 _ = cancelled(&mut stop) => return Ok(String::new()),
-                pair = connect_session(lane, &store, &p, interactive, size) => pair?,
+                pair = connect_session(lane, &store, &p, login, size) => pair?,
             }
         } else {
-            match reconnect(lane, &store, &p, interactive, size, &mut stop).await? {
+            match reconnect(lane, &store, &p, login, size, &mut stop).await? {
                 Some(pair) => pair,
                 None => return Ok(String::new()),
             }
@@ -1904,6 +1971,48 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cleanup_keeps_the_localized_cause_without_exposing_peer_details() {
+        use portico_model::Language;
+        for lang in [Language::Ru, Language::En] {
+            let lane = Lane {
+                id: 1,
+                lang,
+                bus: crate::routing::Bus(std::sync::mpsc::sync_channel(1).0),
+                stop: watch::channel(false).1,
+                gate: Arc::new(Mutex::new(None)),
+                ready: Arc::default(),
+                connected_at: Arc::default(),
+            };
+            for cause in [
+                Error::Conflict,
+                Error::Cancelled,
+                Error::Timeout("peer detail"),
+            ] {
+                let warning = lane.text(
+                    "Не удалось подтвердить очистку временного файла.",
+                    "Staging file cleanup could not be confirmed.",
+                );
+                let expected = match cause {
+                    Error::Conflict => from_ssh(&lane, Error::Conflict),
+                    Error::Cancelled => from_ssh(&lane, Error::Cancelled),
+                    _ => from_ssh(&lane, Error::Timeout("other")),
+                };
+                let with_cleanup = |cause| Error::Cleanup {
+                    operation: Box::new(cause),
+                    cleanup: Box::new(Error::Timeout("private detail")),
+                };
+                let nested = matches!(cause, Error::Timeout(_));
+                let err = with_cleanup(cause);
+                let err = if nested { with_cleanup(err) } else { err };
+                assert_eq!(
+                    from_ssh(&lane, err).to_string(),
+                    format!("{expected} {warning}")
+                );
+            }
+        }
+    }
+
     #[test]
     fn conflict_blocks_keep_each_side_in_its_own_field() {
         let from_transport = [

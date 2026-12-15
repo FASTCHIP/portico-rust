@@ -120,6 +120,23 @@ impl Selection {
         self.test_dialog_open = true;
     }
 
+    fn apply_answer(&mut self, result: Result) {
+        match result {
+            Ok(Some(path)) => {
+                self.manual = path.to_string_lossy().into_owned();
+                self.native = Some(path);
+                self.failed = false;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                // A failed new choice must not confirm the previous target.
+                self.manual.clear();
+                self.native = None;
+                self.failed = true;
+            }
+        }
+    }
+
     pub(crate) fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -131,14 +148,7 @@ impl Selection {
         let answer = self.pending.as_mut().and_then(Pending::poll);
         if let Some(result) = answer {
             self.pending = None;
-            match result {
-                Ok(Some(path)) => {
-                    self.manual = path.to_string_lossy().into_owned();
-                    self.native = Some(path);
-                }
-                Ok(None) => {}
-                Err(_) => self.failed = true,
-            }
+            self.apply_answer(result);
         }
         let folder = self.folder;
         if AVAILABLE
@@ -152,7 +162,7 @@ impl Selection {
             self.failed = false;
             match start(save_as, folder) {
                 Ok(child) => self.pending = Some(Pending::new(child, folder)),
-                Err(_) => self.failed = true,
+                Err(error) => self.apply_answer(Err(error)),
             }
         }
         if self.pending.is_some() {
@@ -332,7 +342,10 @@ fn decode(success: bool, stdout: Vec<u8>, folder: bool) -> Result {
         let path = PathBuf::from(OsString::from_wide(&units));
         // A folder path may be a drive root, which has no file name; a file
         // selection still has to name one.
-        if !path.is_absolute() || (!folder && path.file_name().is_none()) {
+        if !path.is_absolute()
+            || units.iter().any(|&unit| unit < 32)
+            || (!folder && !crate::forms::has_file_leaf(&path))
+        {
             return Err(std::io::Error::other("Invalid file selection"));
         }
         Ok(Some(path))
@@ -347,6 +360,71 @@ fn decode(success: bool, stdout: Vec<u8>, folder: bool) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn native_choice_file_needs_a_literal_leaf_but_folders_allow_a_root() {
+        let bytes = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for path in [
+            r"C:\",
+            r"C:\draft\",
+            r"C:\draft\.",
+            "C:/draft/",
+            "C:/draft/.",
+        ] {
+            assert!(decode(true, bytes(path), false).is_err(), "{path}");
+            assert_eq!(
+                decode(true, bytes(path), true)
+                    .unwrap()
+                    .unwrap()
+                    .as_os_str(),
+                path
+            );
+        }
+        let path = r"C:\копия🌐.txt";
+        assert_eq!(decode(true, bytes(path), false).unwrap(), Some(path.into()));
+        assert!(decode(true, vec![], false).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_choice_refuses_embedded_controls_in_both_modes() {
+        for folder in [true, false] {
+            for path in ["C:\\a\0b", "C:\\a\nb"] {
+                let bytes = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                assert!(decode(true, bytes, folder).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn picker_error_invalidates_the_old_target_but_cancel_keeps_it() {
+        let old = std::env::temp_dir().join("old");
+        let next = std::env::temp_dir().join("next");
+        for mut selection in [Selection::default(), Selection::folder()] {
+            for native in [true, false] {
+                if native {
+                    selection.apply_answer(Ok(Some(old.clone())));
+                } else {
+                    selection.native = None;
+                    selection.manual = old.to_string_lossy().into_owned();
+                }
+                selection.apply_answer(Ok(None));
+                assert_eq!(selection.path().as_ref(), Some(&old));
+                selection.apply_answer(Err(std::io::ErrorKind::InvalidData.into()));
+                assert!(selection.failed);
+                assert_eq!(selection.path(), None);
+                assert!(selection.manual.is_empty() && selection.native.is_none());
+                selection.apply_answer(Ok(None));
+                assert_eq!(selection.path(), None);
+                selection.manual = next.to_string_lossy().into_owned();
+                assert_eq!(selection.path().as_ref(), Some(&next));
+                selection.apply_answer(Ok(Some(old.clone())));
+                assert!(!selection.failed);
+                assert_eq!(selection.path().as_ref(), Some(&old));
+            }
+        }
+    }
 
     #[test]
     fn a_path_chosen_in_the_local_pane_is_offered_as_it_is() {

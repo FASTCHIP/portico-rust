@@ -12,6 +12,8 @@ fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
 }
 mod editor;
 mod exchange;
+#[cfg(windows)]
+mod explorer;
 mod find;
 mod forms;
 mod metrics_view;

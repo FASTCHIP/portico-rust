@@ -286,15 +286,14 @@ impl Sftp {
             return Err(Error::Limit("editor save bytes"));
         }
         active(reply)?;
+        let stage = upload_stage(
+            parent(&save.remote)?,
+            RandomState::new().hash_one((&save.remote, save.bytes.len())),
+        )?;
         let original = self
             .check_original(&save.remote, &save.expect, &save.base, reply)
             .await?;
         active(reply)?;
-        let stage = format!(
-            "{}/.portico-{:016x}.part",
-            parent(&save.remote)?.trim_end_matches('/'),
-            RandomState::new().hash_one((&save.remote, save.bytes.len()))
-        );
         let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
         let attrs = Attrs {
             permissions: Some(0o600),
@@ -303,28 +302,13 @@ impl Sftp {
         let handle = control("create editor stage", self.raw.open(&stage, flags, attrs))
             .await?
             .handle;
-        let staged = match checked_handle(&handle) {
-            Err(e) => {
-                let _ = self.close(&handle).await;
-                return Err(e);
-            }
-            Ok(_) => match self
-                .stage_copy(&handle, &original, &save.bytes, limit, reply)
-                .await
-            {
-                Ok(staged) => match self.close(&handle).await {
-                    Ok(()) => staged,
-                    Err(e) => {
-                        let _ = self.remove_stage(&stage, &save.remote).await;
-                        return Err(e);
-                    }
-                },
-                Err(e) => {
-                    let closed = self.close(&handle).await;
-                    let _ = self.remove_stage(&stage, &save.remote).await;
-                    return combine(Err(e), closed);
-                }
-            },
+        // Exclusive creation succeeded. Even a rejected handle needs cleanup.
+        let copy = self
+            .stage_copy(&handle, &original, &save.bytes, limit, reply)
+            .await;
+        let staged = match combine(copy, self.close(&handle).await) {
+            Ok(staged) => staged,
+            Err(e) => return combine(Err(e), self.remove_stage(&stage, &save.remote).await),
         };
         // The stage must still be the file this session wrote before publishing.
         let after = match control("recheck editor stage", self.raw.lstat(&stage)).await {
@@ -342,13 +326,9 @@ impl Sftp {
         if let Err(e) = self
             .check_original(&save.remote, &save.expect, &save.base, reply)
             .await
+            .and_then(|_| active(reply))
         {
-            let _ = self.remove_stage(&stage, &save.remote).await;
-            return Err(e);
-        }
-        if let Err(e) = active(reply) {
-            let _ = self.remove_stage(&stage, &save.remote).await;
-            return Err(e);
+            return combine(Err(e), self.remove_stage(&stage, &save.remote).await);
         }
         match control(
             "replace original atomically",
@@ -397,8 +377,8 @@ impl Sftp {
         )
         .await?
         .handle;
-        let h = checked_handle(&handle)?;
         let result = async {
+            let h = checked_handle(&handle)?;
             let inside = self.fstat(h).await?;
             if !same_stamp(&before, &inside) {
                 return Err(Error::Conflict);
@@ -501,5 +481,364 @@ impl Sftp {
             Err(ref e) if status(e, StatusCode::NoSuchFile) => Ok(()),
             other => other.map(drop),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh_sftp::protocol::{self, Data, Handle, Status};
+    use std::result::Result as StdResult;
+
+    fn original() -> Attrs {
+        Attrs {
+            size: Some(0),
+            permissions: Some(0o100600),
+            uid: Some(1),
+            gid: Some(1),
+            atime: Some(7),
+            mtime: Some(7),
+            ..Default::default()
+        }
+    }
+    struct Peer {
+        reject_stage: bool,
+        invalid: Vec<u8>,
+        fail_close: bool,
+        stage: Option<String>,
+        trace: std::sync::mpsc::Sender<&'static str>,
+    }
+    impl russh_sftp::server::Handler for Peer {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::Failure
+        }
+        async fn lstat(&mut self, id: u32, name: String) -> StdResult<protocol::Attrs, StatusCode> {
+            assert_eq!(name, "/text");
+            Ok(protocol::Attrs {
+                id,
+                attrs: original(),
+            })
+        }
+        async fn open(
+            &mut self,
+            id: u32,
+            name: String,
+            flags: OpenFlags,
+            _: Attrs,
+        ) -> StdResult<Handle, StatusCode> {
+            if name == "/text" {
+                assert_eq!(flags.bits(), (OpenFlags::READ | OpenFlags::WRITE).bits());
+                if self.reject_stage {
+                    return Ok(Handle {
+                        id,
+                        handle: "source".into(),
+                    });
+                }
+            } else {
+                assert!(
+                    self.reject_stage && flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE)
+                );
+                self.stage = Some(name);
+            }
+            self.trace.send("open").unwrap();
+            Ok(Handle {
+                id,
+                handle: self.invalid.clone().into(),
+            })
+        }
+        async fn fstat(
+            &mut self,
+            id: u32,
+            h: SftpHandle,
+        ) -> StdResult<protocol::Attrs, StatusCode> {
+            if h.as_bytes() != b"source" {
+                self.trace.send("invalid stat").unwrap();
+                return Err(StatusCode::Failure);
+            }
+            Ok(protocol::Attrs {
+                id,
+                attrs: original(),
+            })
+        }
+        async fn read(
+            &mut self,
+            _: u32,
+            h: SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> StdResult<Data, StatusCode> {
+            assert_eq!(h.as_bytes(), b"source");
+            assert_eq!((offset, len), (0, 1));
+            Err(StatusCode::Eof)
+        }
+        async fn close(&mut self, _: u32, h: SftpHandle) -> StdResult<Status, StatusCode> {
+            if h.as_bytes() == b"source" {
+                self.trace.send("source closed").unwrap();
+                return Err(StatusCode::Ok);
+            }
+            assert_eq!(h.as_bytes(), self.invalid);
+            self.trace.send("close").unwrap();
+            Err(if self.fail_close {
+                StatusCode::Failure
+            } else {
+                StatusCode::Ok
+            })
+        }
+        async fn remove(&mut self, _: u32, path: String) -> StdResult<Status, StatusCode> {
+            assert_eq!(self.stage.take(), Some(path));
+            self.trace.send("remove").unwrap();
+            Err(StatusCode::Ok)
+        }
+    }
+    struct RecheckPeer {
+        stage: Option<String>,
+        cancel: Option<oneshot::Receiver<Result<SaveOutcome>>>,
+        fail_remove: bool,
+        trace: std::sync::mpsc::Sender<&'static str>,
+    }
+    impl russh_sftp::server::Handler for RecheckPeer {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            self.trace.send("unexpected").unwrap();
+            StatusCode::Failure
+        }
+        async fn lstat(&mut self, id: u32, name: String) -> StdResult<protocol::Attrs, StatusCode> {
+            let mut attrs = original();
+            if name == "/text" {
+                if self.stage.is_some() {
+                    self.trace.send("recheck source").unwrap();
+                    if self.cancel.is_none() {
+                        attrs.mtime = Some(8);
+                    }
+                }
+            } else {
+                assert_eq!(self.stage.as_ref(), Some(&name));
+                self.trace.send("recheck stage").unwrap();
+            }
+            Ok(protocol::Attrs { id, attrs })
+        }
+        async fn open(
+            &mut self,
+            id: u32,
+            name: String,
+            flags: OpenFlags,
+            _: Attrs,
+        ) -> StdResult<Handle, StatusCode> {
+            let handle = if name == "/text" {
+                "source"
+            } else {
+                assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE));
+                assert!(self.stage.replace(name).is_none());
+                "stage"
+            };
+            Ok(Handle {
+                id,
+                handle: handle.into(),
+            })
+        }
+        async fn fstat(
+            &mut self,
+            id: u32,
+            _: SftpHandle,
+        ) -> StdResult<protocol::Attrs, StatusCode> {
+            Ok(protocol::Attrs {
+                id,
+                attrs: original(),
+            })
+        }
+        async fn read(
+            &mut self,
+            _: u32,
+            _: SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> StdResult<Data, StatusCode> {
+            assert_eq!((offset, len), (0, 1));
+            Err(StatusCode::Eof)
+        }
+        async fn close(&mut self, _: u32, h: SftpHandle) -> StdResult<Status, StatusCode> {
+            if h.as_bytes() == b"source" {
+                self.trace.send("source closed").unwrap();
+                if self.stage.is_some() {
+                    drop(self.cancel.take().unwrap());
+                }
+            } else {
+                assert_eq!(h.as_bytes(), b"stage");
+                self.trace.send("stage closed").unwrap();
+            }
+            Err(StatusCode::Ok)
+        }
+        async fn remove(&mut self, _: u32, path: String) -> StdResult<Status, StatusCode> {
+            assert_eq!(self.stage.take(), Some(path));
+            self.trace.send("remove").unwrap();
+            Err(if self.fail_remove {
+                StatusCode::PermissionDenied
+            } else {
+                StatusCode::Ok
+            })
+        }
+        async fn extended(
+            &mut self,
+            _: u32,
+            _: String,
+            _: Vec<u8>,
+        ) -> StdResult<protocol::Packet, StatusCode> {
+            self.trace.send("unexpected rename").unwrap();
+            Err(StatusCode::Failure)
+        }
+    }
+    #[tokio::test]
+    async fn editor_stage_path_checked_before_source_io() {
+        struct Probe(std::sync::mpsc::Sender<String>);
+        impl russh_sftp::server::Handler for Probe {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::Failure
+            }
+            async fn lstat(
+                &mut self,
+                _: u32,
+                name: String,
+            ) -> StdResult<protocol::Attrs, StatusCode> {
+                self.0.send(name).unwrap();
+                Err(StatusCode::NoSuchFile)
+            }
+        }
+        let (trace, events) = std::sync::mpsc::channel();
+        let mut sftp = super::super::tests::session(Probe(trace)).await;
+        let save = |len| {
+            let folder = format!("/é{}", "a".repeat(len - 3usize));
+            assert_eq!(folder.len(), len);
+            SaveRequest {
+                remote: format!("{folder}/x"),
+                expect: original(),
+                base: digest(b""),
+                bytes: Zeroizing::new(Vec::new()),
+            }
+        };
+        let (reply, _keep) = oneshot::channel();
+        assert!(matches!(
+            sftp.editor_save(save(4066), &reply).await,
+            Err(Error::ReplaceUnsupported)
+        ));
+        sftp.posix_rename = true;
+        let (cancelled, rx) = oneshot::channel();
+        drop(rx);
+        assert!(matches!(
+            sftp.editor_save(save(4066), &cancelled).await,
+            Err(Error::Cancelled)
+        ));
+        let valid = save(4065);
+        let source = valid.remote.clone();
+        assert!(matches!(
+            sftp.editor_save(valid, &reply).await,
+            Err(Error::MissingSource)
+        ));
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [source]);
+        let invalid = sftp.editor_save(save(4066), &reply).await;
+        assert_eq!(events.try_iter().count(), 0);
+        assert!(matches!(invalid, Err(Error::InvalidRemotePath)));
+    }
+
+    #[tokio::test]
+    async fn editor_recheck_preserves_cleanup_failure_before_rename() {
+        for cancel in [false, true] {
+            for fail_remove in [false, true] {
+                let (trace, events) = std::sync::mpsc::channel();
+                let (reply, rx) = oneshot::channel();
+                let mut live = Some(rx);
+                let mut sftp = super::super::tests::session(RecheckPeer {
+                    stage: None,
+                    cancel: if cancel { live.take() } else { None },
+                    fail_remove,
+                    trace,
+                })
+                .await;
+                sftp.posix_rename = true;
+                // An empty document still requires a verified exclusive stage.
+                let save = SaveRequest {
+                    remote: "/text".into(),
+                    expect: original(),
+                    base: digest(b""),
+                    bytes: Zeroizing::new(Vec::new()),
+                };
+                let Err(err) = sftp.editor_save(save, &reply).await else {
+                    panic!("unexpected publication")
+                };
+                let mut expected = vec![
+                    "source closed",
+                    "stage closed",
+                    "recheck stage",
+                    "recheck source",
+                ];
+                if cancel {
+                    expected.push("source closed");
+                }
+                expected.push("remove");
+                assert_eq!(events.try_iter().collect::<Vec<_>>(), expected);
+                let primary = if fail_remove {
+                    let Error::Cleanup { operation, cleanup } = err else {
+                        panic!("lost cleanup error: {err:?}")
+                    };
+                    assert!(status(&cleanup, StatusCode::PermissionDenied));
+                    *operation
+                } else {
+                    err
+                };
+                assert!(matches!(
+                    (cancel, primary),
+                    (false, Error::Conflict) | (true, Error::Cancelled)
+                ));
+            }
+        }
+    }
+
+    async fn rejected_handle(reject_stage: bool) {
+        for len in [0, 257] {
+            for fail_close in [false, true] {
+                let (trace, events) = std::sync::mpsc::channel();
+                let mut sftp = super::super::tests::session(Peer {
+                    reject_stage,
+                    invalid: vec![0xab; len],
+                    fail_close,
+                    stage: None,
+                    trace,
+                })
+                .await;
+                sftp.posix_rename = true;
+                let (reply, _rx) = oneshot::channel();
+                let save = SaveRequest {
+                    remote: "/text".into(),
+                    expect: original(),
+                    base: digest(b""),
+                    bytes: Zeroizing::new(b"edit".to_vec()),
+                };
+                let Err(err) = sftp.editor_save(save, &reply).await else {
+                    panic!("invalid handle accepted")
+                };
+                let seen = events.try_iter().collect::<Vec<_>>();
+                if reject_stage {
+                    assert_eq!(seen, ["source closed", "open", "close", "remove"])
+                } else {
+                    assert_eq!(seen, ["open", "close"])
+                }
+                if fail_close {
+                    assert!(
+                        matches!(err,Error::Cleanup{operation,cleanup} if matches!(*operation,Error::SftpProtocol) && status(&cleanup,StatusCode::Failure))
+                    );
+                } else {
+                    assert!(matches!(err, Error::SftpProtocol))
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn editor_rejected_source_handle_is_closed() {
+        rejected_handle(false).await;
+    }
+    #[tokio::test]
+    async fn editor_rejected_stage_handle_is_closed_and_removed() {
+        rejected_handle(true).await;
     }
 }

@@ -44,6 +44,8 @@ pub struct ImportRow {
     pub host: String,
     pub port: u16,
     pub username: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl From<SessionFields> for ImportRow {
@@ -58,6 +60,7 @@ impl From<SessionFields> for ImportRow {
             host: f.host,
             port: f.port,
             username: f.username,
+            tags: f.tags,
         }
     }
 }
@@ -76,7 +79,7 @@ impl ImportRow {
             host: self.host.clone(),
             port: self.port,
             username: self.username.clone(),
-            tags: Vec::new(),
+            tags: self.tags.clone(),
         })
     }
 }

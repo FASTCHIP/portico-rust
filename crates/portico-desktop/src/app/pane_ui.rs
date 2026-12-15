@@ -254,30 +254,54 @@ impl PorticoApp {
                 }
             });
         ui.horizontal_wrapped(|ui| {
-            let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-            let prev = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Enter));
+            // consume_key(NONE, Enter) also matches Shift+Enter and Alt+Enter.
+            let (enter, prev) = ui.input_mut(|input| {
+                let (mut enter, mut prev) = (false, false);
+                input.events.retain(|event| {
+                    let egui::Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    if *modifiers == egui::Modifiers::SHIFT {
+                        prev = true;
+                    } else if *modifiers == egui::Modifiers::NONE {
+                        enter = true;
+                    } else {
+                        return true;
+                    }
+                    false
+                });
+                (enter, prev)
+            });
+            // An unchanged query on this revision already has a scan or results.
+            let can_start = f.permitted() && !f.busy() && !f.done();
             if ui
-                .add_enabled(f.permitted(), Button::new(t("Искать", "Search")))
+                .add_enabled(can_start, Button::new(t("Искать", "Search")))
                 .clicked()
-                || ((enter || prev) && !f.done())
+                || ((enter || prev) && can_start)
             {
                 f.start(term.screen(), rev);
             }
             let available = f.done() && !f.hits.is_empty();
-            if ui
+            let back = ui
                 .add_enabled(available, Button::new(t("Назад", "Previous match")))
-                .clicked()
-                || (prev && available)
-            {
-                f.step(true);
-                jump = true;
-            }
-            if ui
+                .clicked();
+            let forward = ui
                 .add_enabled(available, Button::new(t("Вперёд", "Next match")))
-                .clicked()
-                || (enter && available)
-            {
-                f.step(false);
+                .clicked();
+            // Resolve one direction per frame. An explicit click wins over Enter.
+            let (back, forward) = if back || forward {
+                (back, forward)
+            } else {
+                (prev, enter)
+            };
+            if available && back != forward {
+                f.step(back);
                 jump = true;
             }
             if f.done() {

@@ -10,6 +10,45 @@ fn exact_text_roundtrips_and_new_lines_follow_source() {
     assert_eq!(&*d.encode(), "\u{feff}a\r\nb\r\n");
 }
 #[test]
+fn local_draft_requires_a_literal_file_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("draft.txt");
+    for suffix in [
+        "/",
+        "/.",
+        "//.",
+        #[cfg(windows)]
+        "\\",
+        #[cfg(windows)]
+        "\\.",
+    ] {
+        let mut path = target.clone();
+        path.as_mut_os_string().push(suffix);
+        assert_eq!(
+            save_new(&path, b"draft").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{suffix}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+    save_new(&target, b"draft").unwrap();
+    assert_eq!(std::fs::read(target).unwrap(), b"draft");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn local_draft_rejects_a_linked_parent_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let linked = crate::state::linked_test_folder(dir.path());
+    let result = save_new(&linked.join("draft.txt"), b"draft");
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("other")).unwrap().count(),
+        0
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn local_draft_never_overwrites_or_leaves_stage() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("draft.txt");
@@ -342,6 +381,74 @@ fn an_applied_merge_is_kept_and_earlier_versions_survive() {
     assert_eq!(kept.restore(1), Some("one\ntwo\nthree\ndraft\n"));
 }
 #[test]
+fn ssh_config_open_paints_directives_and_saves_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "# café 界\nHost узел\n  Include \"путь #1\" # хвост\nMatch host узел\n";
+    for (name, original) in [
+        (
+            "ssh_config",
+            format!("\u{feff}{}", body.replace('\n', "\r\n")),
+        ),
+        ("sshd_config", body.to_owned()),
+    ] {
+        let path = dir.path().join(name);
+        let mut e = Editor::new(1, 17, format!("/etc/ssh/{name}"));
+        e.receive(
+            EditorReply::Opened {
+                text: SecretText::new(original.clone()),
+                encoding: EditorEncoding::Utf8,
+            },
+            Language::En,
+        );
+        let mut frame = editor_frames(Language::En);
+        let shown = frame(&mut e, None);
+        assert_eq!(e.mode().label(), "SSH config", "{name}");
+        assert!(editor_has_text(&shown, "SSH config"));
+        let job = shown
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == body => Some(&t.galley.job),
+                _ => None,
+            })
+            .expect("painted editor body");
+        let color = |token: &str| {
+            job.sections
+                .iter()
+                .find(|s| body[s.byte_range.start.0..s.byte_range.end.0].contains(token))
+                .unwrap_or_else(|| panic!("missing styled section {token}"))
+                .format
+                .color
+        };
+        assert_eq!(color("Host"), color("Include"));
+        assert_eq!(color("Host"), color("Match"));
+        assert_eq!(color("# café 界"), color("# хвост"));
+        assert_ne!(color("Host"), color("# хвост"));
+        assert_ne!(color("Host"), color("узел"));
+        assert_ne!(color("# хвост"), color("узел"));
+        assert_ne!(color("\"путь #1\""), color("# хвост"));
+        assert!(!e.dirty);
+        e.picker = Selection::chosen(path.clone());
+        frame(&mut e, Some("Save local copy"));
+        assert!(e.writing.is_some());
+        wait_for_local_write(&mut e);
+        assert!(e.store_notice.contains("Local copy saved"));
+        assert_eq!(std::fs::read(path).unwrap(), original.as_bytes());
+    }
+}
+
+fn wait_for_local_write(e: &mut Editor) {
+    let ctx = egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while e.writing.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = ctx.run_ui(Default::default(), |_| {
+            assert!(matches!(e.show(&ctx, Language::En, false), Action::Stay))
+        });
+    }
+}
+
+#[test]
 fn save_guard_local_write_dismisses_discard_and_waits_for_ack() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copy.txt");
@@ -365,14 +472,7 @@ fn save_guard_local_write_dismisses_discard_and_waits_for_ack() {
             && e.dirty
             && !e.discard
             && !editor_has_text(&shot, "Discard and close");
-        let ctx = egui::Context::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while e.writing.is_some() {
-            assert!(std::time::Instant::now() < deadline);
-            let _ = ctx.run_ui(Default::default(), |_| {
-                assert!(matches!(e.show(&ctx, Language::En, false), Action::Stay))
-            });
-        }
+        wait_for_local_write(&mut e);
         assert!(guarded);
         assert_eq!(e.dirty, exists);
         assert_eq!(std::fs::read(&path).unwrap(), b"first\r\n");
@@ -382,6 +482,280 @@ fn save_guard_local_write_dismisses_discard_and_waits_for_ack() {
             "Local copy saved"
         }));
     }
+}
+
+#[test]
+fn same_frame_save_shortcut_and_local_click_start_only_one_write() {
+    for (connected, checking, shortcut) in [
+        (true, false, true),
+        (true, false, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.txt");
+        let mut e = Editor::new(1, 17, "sample.txt".into());
+        e.receive(
+            EditorReply::Opened {
+                text: SecretText::new("draft\r\n".into()),
+                encoding: EditorEncoding::Utf8,
+            },
+            Language::En,
+        );
+        e.pending = checking;
+        e.dirty = true;
+        e.picker = Selection::chosen(path.clone());
+        let action = click_with_shortcut(&mut e, connected, "Save local copy", shortcut);
+        let remote = connected && !checking && shortcut;
+        let local = e.writing.take().map(|rx| {
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(matches!(action, Action::Save), remote);
+        assert_eq!(e.remote_saving, remote);
+        assert_eq!(e.pending, remote || checking);
+        assert_eq!(local, (!remote).then(|| path.clone()));
+        if remote {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(std::fs::read(path).unwrap(), b"draft\r\n");
+        }
+    }
+}
+
+#[test]
+fn same_frame_save_keeps_embedded_editor_visible() {
+    for shortcut in [false, true] {
+        let mut e = Editor::new(1, 17, "sample.txt".into());
+        e.receive(
+            EditorReply::Opened {
+                text: SecretText::new("draft".into()),
+                encoding: EditorEncoding::Utf8,
+            },
+            Language::En,
+        );
+        e.dirty = true;
+        let action = click_with_shortcut(&mut e, true, "Minimize to terminal", shortcut);
+        assert_eq!(matches!(action, Action::Save), shortcut);
+        assert_eq!(e.remote_saving, shortcut);
+        assert_eq!(e.pending, shortcut);
+        assert_eq!(e.hidden, !shortcut);
+        assert!(e.dirty);
+    }
+}
+
+#[test]
+fn same_frame_save_and_close_preserve_the_remote_write() {
+    for dirty in [false, true] {
+        for shortcut in [false, true] {
+            let mut e = Editor::new(1, 17, "sample.txt".into());
+            e.receive(
+                EditorReply::Opened {
+                    text: SecretText::new("text".into()),
+                    encoding: EditorEncoding::Utf8,
+                },
+                Language::En,
+            );
+            e.dirty = dirty;
+            let action = click_with_shortcut(&mut e, true, "Close editor", shortcut);
+            assert_eq!(matches!(action, Action::Save), shortcut);
+            assert_eq!(matches!(action, Action::Close), !dirty && !shortcut);
+            assert_eq!(e.discard, dirty && !shortcut);
+            assert_eq!(e.pending, shortcut);
+            assert_eq!(e.remote_saving, shortcut);
+            assert!(e.writing.is_none());
+        }
+    }
+}
+
+#[test]
+fn fullscreen_shortcuts_toggle_once_and_only_without_modifiers() {
+    use egui::{Key, Modifiers, ViewportCommand, ViewportId};
+    let mut e = Editor::new(1, 17, "sample.txt".into());
+    let ctx = egui::Context::default();
+    let mut frame = |full, key, pressed, modifiers| {
+        let mut raw = egui::RawInput::default();
+        raw.viewports.get_mut(&ViewportId::ROOT).unwrap().fullscreen = Some(full);
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+        let out = ctx.run_ui(raw, |ui| {
+            assert!(matches!(
+                e.controls(ui, Language::En, true, false, false, true),
+                Action::Stay
+            ));
+        });
+        out.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                ViewportCommand::Fullscreen(value) => Some(*value),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let none = Modifiers::NONE;
+    assert_eq!(frame(false, Key::F11, true, none), [true]);
+    // egui marks a second down without an intervening release as a repeat.
+    assert!(frame(true, Key::F11, true, none).is_empty());
+    assert!(frame(true, Key::F11, false, none).is_empty());
+    for key in [Key::F11, Key::Escape] {
+        for mods in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::CTRL] {
+            assert!(frame(true, key, true, mods).is_empty());
+            assert!(frame(true, key, false, mods).is_empty());
+        }
+        assert_eq!(frame(true, key, true, none), [false]);
+        assert!(frame(false, key, false, none).is_empty());
+    }
+    assert!(frame(false, Key::Escape, true, none).is_empty());
+}
+
+#[test]
+fn remote_save_click_consumes_simultaneous_shortcut_once() {
+    for shortcut in [false, true] {
+        let mut e = Editor::new(1, 17, "sample.txt".into());
+        e.receive(
+            EditorReply::Opened {
+                text: SecretText::new("draft".into()),
+                encoding: EditorEncoding::Utf8,
+            },
+            Language::En,
+        );
+        let action = click_with_shortcut(&mut e, true, "Write to server", shortcut);
+        assert!(matches!(action, Action::Save));
+        assert!(e.pending && e.remote_saving && e.writing.is_none());
+    }
+}
+
+fn click_with_shortcut(e: &mut Editor, connected: bool, label: &str, shortcut: bool) -> Action {
+    let ctx = egui::Context::default();
+    let mut action = Action::Stay;
+    let mut frame = |events| {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 1200.),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            let writing = e.remote_saving || e.writing.is_some();
+            let next = e.controls(ui, Language::En, connected, writing, false, false);
+            if matches!(next, Action::Save) {
+                assert!(
+                    !ui.input(|i| i.key_pressed(egui::Key::S)),
+                    "unconsumed save shortcut"
+                );
+            }
+            if !matches!(next, Action::Stay) {
+                assert!(matches!(action, Action::Stay));
+                action = next;
+            }
+        })
+    };
+    frame(vec![]);
+    let shot = frame(vec![]);
+    let pos = shot
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == label => {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+    let mut events = vec![button(false)];
+    if shortcut {
+        events.push(egui::Event::Key {
+            key: egui::Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+    }
+    frame(events);
+    action
+}
+
+#[test]
+fn remote_shortcut_only_saves_once_per_exact_press_even_after_ack() {
+    use egui::{Key, Modifiers as M};
+    let mut e = Editor::new(1, 17, "sample.txt".into());
+    e.receive(
+        EditorReply::Opened {
+            text: SecretText::new("draft".into()),
+            encoding: EditorEncoding::Utf8,
+        },
+        Language::En,
+    );
+    let ctx = egui::Context::default();
+    let frame = |e: &mut Editor, connected, modifiers, pressed, expected: bool| {
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::S,
+                physical_key: Some(Key::S),
+                pressed,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut saves = 0;
+        let mut retained = false;
+        let _ = ctx.run_ui(raw, |ui| {
+            match e.controls(ui, Language::En, connected, e.remote_saving, false, false) {
+                Action::Save => saves += 1,
+                Action::Stay => (),
+                _ => panic!("unexpected action"),
+            }
+            // A second layout pass does not receive events again.
+            retained |= ui.input(|i| {
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Key { key: Key::S, .. }))
+            });
+        });
+        assert_eq!(saves, usize::from(expected), "{modifiers:?}");
+        assert_eq!(retained, !expected, "{connected} {pressed} {modifiers:?}");
+    };
+    let save = M::CTRL | M::COMMAND;
+    for (connected, mods) in [
+        (true, save | M::SHIFT),
+        (true, save | M::ALT),
+        (false, save),
+    ] {
+        frame(&mut e, connected, mods, true, false);
+        frame(&mut e, connected, mods, false, false);
+        assert!(!e.pending && !e.remote_saving);
+    }
+    frame(&mut e, true, save, true, true);
+    assert!(e.pending && e.remote_saving);
+    e.receive(
+        EditorReply::Saved {
+            bytes: 5,
+            retained: false,
+        },
+        Language::En,
+    );
+    assert!(!e.pending && !e.remote_saving);
+    frame(&mut e, true, save, true, false);
+    frame(&mut e, true, save, false, false);
+    frame(&mut e, true, save, true, true);
 }
 
 #[test]
@@ -523,7 +897,22 @@ fn merge_budget_counts_multibyte_text_bom_and_restored_crlf_before_commit() {
             .as_mut()
             .unwrap()
             .choose_all(merge_view::Side::Local);
+        e.pending = true;
         assert!(e.apply_merge());
+        // Keeping our version of a conflicting file still needs close protection.
+        assert!(e.merge.is_none() && e.dirty && !e.discard);
+        assert!(e.pending && !e.check_stale);
+        assert_eq!(e.history.as_ref().unwrap().len(), 1);
+        assert!(e.draft.as_ref().unwrap().encode() == original);
+        e.receive(
+            EditorReply::Checked {
+                unchanged: true,
+                conflict: None,
+            },
+            Language::En,
+        );
+        assert_eq!(e.notice, "Source unchanged at time of check.");
+        assert!(e.dirty && !e.pending);
         let mut e = merge_at_size(Language::En, bom, nl, MAX);
         assert!(e.apply_merge());
         assert_eq!(e.draft.as_ref().unwrap().encode().len(), MAX);
@@ -615,6 +1004,66 @@ fn dismissing_comparison_removes_only_the_view_instruction() {
             lang.text("Записано на сервер", "Written to server")
         ));
     }
+}
+
+#[test]
+fn restore_current_version_keeps_the_inflight_comparison_valid() {
+    let mut e = Editor::new(1, 15, "history.txt".into());
+    e.receive(
+        EditorReply::Opened {
+            text: SecretText::new("a".into()),
+            encoding: EditorEncoding::Utf8,
+        },
+        Language::En,
+    );
+    let mut frame = editor_frames(Language::En);
+    e.pending = true;
+    frame(&mut e, Some("Draft history"));
+    frame(&mut e, Some("Restore"));
+    assert!(e.pending);
+    assert!(!e.check_stale);
+    assert!(!e.dirty);
+    assert_eq!(e.draft.as_ref().unwrap().body.as_str(), "a");
+    let kept = e.history.as_ref().unwrap();
+    assert_eq!(kept.position(), Some(0));
+    assert_eq!(kept.len(), 1);
+    e.receive(
+        EditorReply::Checked {
+            unchanged: true,
+            conflict: None,
+        },
+        Language::En,
+    );
+    assert!(editor_has_text(
+        &frame(&mut e, None),
+        "Source unchanged at time of check."
+    ));
+}
+
+#[test]
+fn restore_equal_text_moves_the_cursor_without_invalidating_a_check() {
+    let mut e = Editor::new(1, 16, "history.txt".into());
+    e.receive(
+        EditorReply::Opened {
+            text: SecretText::new("a".into()),
+            encoding: EditorEncoding::Utf8,
+        },
+        Language::En,
+    );
+    for value in ["b", "a"] {
+        *e.draft.as_mut().unwrap().body = value.into();
+        e.remember(history::Reason::Manual);
+    }
+    let mut frame = editor_frames(Language::En);
+    e.pending = true;
+    e.dirty = true;
+    frame(&mut e, Some("Draft history"));
+    frame(&mut e, Some("Restore"));
+    assert_eq!(e.history.as_ref().unwrap().position(), Some(0));
+    assert!(e.dirty && e.pending && !e.check_stale);
+    frame(&mut e, Some("Redo"));
+    assert_eq!(e.draft.as_ref().unwrap().body.as_str(), "b");
+    assert!(e.dirty && e.pending && e.check_stale);
 }
 
 #[test]

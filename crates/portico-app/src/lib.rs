@@ -118,6 +118,7 @@ enum Requested {
     Saved(String),
     Confirmed(ProfileMeta),
     Interactive(ProfileMeta),
+    Agent(ProfileMeta),
 }
 impl Requested {
     fn resolve(self, profiles: Vec<ProfileMeta>) -> Result<Option<ProfileMeta>> {
@@ -128,7 +129,7 @@ impl Requested {
                     "Подключение не найдено / Profile no longer exists",
                 )?))
             }
-            Self::Confirmed(target) | Self::Interactive(target) => Ok(Some(
+            Self::Confirmed(target) | Self::Interactive(target) | Self::Agent(target) => Ok(Some(
                 profiles
                     .into_iter()
                     .find(|p| p.same_destination(&target))
@@ -326,12 +327,19 @@ impl Controller {
         }
         let snap = guard(&self.store)?.snapshot();
         let lang = snap.settings.language;
-        let interactive = matches!(&profile, Requested::Interactive(_));
+        use portico_model::SshLogin;
+        let login = match &profile {
+            Requested::Interactive(_) => SshLogin::Interactive,
+            Requested::Agent(_) => SshLogin::Agent,
+            _ => SshLogin::Standard,
+        };
         let meta = profile.resolve(snap.profiles)?;
-        if interactive && !meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh) {
+        if login != SshLogin::Standard
+            && !meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh)
+        {
             bail!(lang.text(
-                "Интерактивный вход доступен только для SSH.",
-                "Interactive login is only available for SSH."
+                "Этот способ входа доступен только для SSH.",
+                "This login method is only available for SSH."
             ));
         }
         let ssh = meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh);
@@ -353,7 +361,9 @@ impl Controller {
             stop,
             gate: gate.clone(),
             ready: ready.clone(),
+            connected_at: Arc::default(),
         };
+        let history = meta.as_ref().map(|p| (self.store.clone(), p.id.clone()));
         let store = self.store.clone();
         self.bus
             .send(lane.state(Stage::Connecting, String::new()))?;
@@ -361,7 +371,7 @@ impl Controller {
             let end = match meta {
                 Some(p) if p.protocol == Protocol::Rdp => rdp::run(&lane, store, p, ops).await,
                 Some(p) if p.protocol == Protocol::Ssh => {
-                    ssh::run(&lane, store, p, interactive, size, ops).await
+                    ssh::run(&lane, store, p, login, size, ops).await
                 }
                 Some(p) => terminals::telnet(&lane, p, size, ops).await,
                 None => terminals::local(&lane, size, ops).await,
@@ -369,6 +379,22 @@ impl Controller {
             lane.ready.store(false, Ordering::Release);
             if let Ok(mut g) = lane.gate.lock() {
                 g.take();
+            }
+            // Exactly once per completed transport, including an explicit close
+            // or application shutdown. Never wait for the UI while holding Store.
+            if let (Some((book, profile)), Some(start)) = (history, lane.connected_at.get()) {
+                let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let saved = tokio::task::spawn_blocking(move || -> Result<()> {
+                    guard(&book)?.record_session(&profile, ms)?;
+                    Ok(())
+                })
+                .await;
+                if !matches!(saved, Ok(Ok(()))) {
+                    let _ = lane.bus.0.try_send(Event::Notice(lane.text(
+                        "Не удалось сохранить длительность сеанса.",
+                        "Could not save session duration.",
+                    )));
+                }
             }
             let (stage, message) = match end {
                 Ok(m) => (Stage::Closed, m),
@@ -548,6 +574,12 @@ impl Controller {
                 cols,
                 rows,
             } => self.opening(rt, pane, Requested::Confirmed(target), cols, rows),
+            Command::ConnectAgent {
+                pane,
+                target,
+                cols,
+                rows,
+            } => self.opening(rt, pane, Requested::Agent(target), cols, rows),
             Command::ConnectInteractive {
                 pane,
                 target,
@@ -768,8 +800,12 @@ impl Controller {
                             s.save_profile(draft, password).map(|_| ())
                         }
                         Command::SaveGroup { drafts } => s.save_profiles(drafts).map(|_| ()),
+                        Command::AddDynamicGroup(group) => s.add_dynamic_group(group),
+                        Command::RemoveDynamicGroup(group) => s.remove_dynamic_group(&group),
+                        Command::SetFavorite { id, enabled } => s.set_favorite(&id, enabled),
                         Command::DeleteProfile(id) => s.delete_profile(&id),
                         Command::AddFolder(f) => s.add_folder(&f),
+                        Command::SetFolderTags { path, tags } => s.set_folder_tags(&path, &tags),
                         Command::RenameFolder { path, name } => s.rename_folder(&path, &name),
                         Command::DeleteFolder { path } => s.delete_folder(&path),
                         Command::MoveProfile { id, folder } => s.move_profile(&id, &folder),

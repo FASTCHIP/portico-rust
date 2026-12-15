@@ -67,15 +67,32 @@ impl Tracker {
         // The size is fixed per attempt. Reject stale or contradictory
         // reports. An upload with total=0 may be a real empty file.
         let done = if total == 0 { done } else { done.min(total) };
-        if self
-            .seen
-            .is_some_and(|seen| done < seen || self.total != total)
+        self.observe(done, total, now, false)
+    }
+
+    fn observe(
+        &mut self,
+        done: u64,
+        total: u64,
+        now: Instant,
+        finishing: bool,
+    ) -> Option<TransferSample> {
+        if self.delivered == Some(self.total)
+            || self
+                .seen
+                .is_some_and(|seen| done < seen || self.total != total)
         {
             return None;
         }
         let first = self.seen.is_none();
         self.seen = Some(done);
         self.total = total;
+        // Only a successful completion may flush an empty file or a paused
+        // offset. Neither supplies a new interval for the speed estimate.
+        if finishing && (self.paused || total == 0) {
+            self.delivered = Some(done);
+            return Some(self.sample_of(done, total));
+        }
         if self.paused {
             return None;
         }
@@ -112,14 +129,10 @@ impl Tracker {
     /// Consume the final observation even if no notification reached the UI.
     /// A zero-length transfer has no chunks. Its final offset is still real.
     pub fn finish(&mut self, p: Progress, now: Instant) -> Option<TransferSample> {
-        if p.done != p.total || self.delivered == Some(p.done) {
+        if p.done != p.total {
             return None;
         }
-        if p.total == 0 && self.seen.unwrap_or(0) == 0 {
-            self.delivered = Some(0);
-            return Some(self.sample_of(0, 0));
-        }
-        self.sample(p.done, p.total, now)
+        self.observe(p.done, p.total, now, true)
     }
     /// The user paused the transfer: no sample while paused.
     pub fn pause(&mut self, _now: Instant) {
@@ -215,6 +228,68 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn final_flush_respects_the_announced_size_and_highest_offset() {
+        let t = Instant::now();
+        let empty = Progress::default();
+        let mut p = Tracker::new();
+        assert_eq!(p.sample(0, 8, t), None);
+        assert_eq!(p.finish(empty, t), None);
+        assert_eq!(p.finish(Progress { done: 8, total: 8 }, t).unwrap().done, 8);
+        let mut p = Tracker::new();
+        p.pause(t);
+        assert_eq!(p.sample(3, 0, t), None);
+        assert_eq!(p.finish(empty, t), None);
+        p.resume(t);
+        assert_eq!(p.sample(3, 0, at(t, 250)).unwrap().done, 3);
+    }
+
+    #[test]
+    fn final_flush_empty_cannot_be_followed_by_nonempty_progress() {
+        let t = Instant::now();
+        let mut p = Tracker::new();
+        p.pause(t);
+        assert_eq!(p.finish(Progress::default(), t).unwrap().done, 0);
+        p.resume(t);
+        assert_eq!(p.sample(8, 8, t), None);
+        assert_eq!(p.sample(8, 0, at(t, 500)), None);
+        assert_eq!(p.finish(Progress::default(), t), None);
+    }
+
+    #[test]
+    fn final_flush_while_paused_keeps_the_last_active_speed() {
+        let t = Instant::now();
+        let mut p = Tracker::new();
+        p.sample(100, 400, t);
+        let active = p.sample(200, 400, at(t, 250)).unwrap();
+        assert_eq!(active.per_second, 400);
+        p.pause(at(t, 300));
+        assert_eq!(p.sample(400, 400, at(t, 500)), None);
+        assert_eq!(
+            p.finish(
+                Progress {
+                    done: 300,
+                    total: 300
+                },
+                at(t, 900)
+            ),
+            None
+        );
+        let end = Progress {
+            done: 400,
+            total: 400,
+        };
+        let last = p.finish(end, at(t, 5000)).unwrap();
+        assert_eq!(
+            (last.done, last.total, last.per_second, last.eta),
+            (400, 400, active.per_second, None)
+        );
+        assert!(p.paused);
+        assert_eq!(p.finish(end, at(t, 5100)), None);
+        p.resume(at(t, 5200));
+        assert_eq!(p.sample(400, 400, at(t, 5300)), None);
     }
 
     #[test]

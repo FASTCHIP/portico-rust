@@ -1,6 +1,7 @@
 use crate::app::CommandSink;
 use portico_model::{
-    Command, Entry, Event, Language, PaneId, ProfileMeta, Protocol, Settings, Snapshot, Stage,
+    Command, Entry, Event, Language, PaneId, ProfileMeta, Protocol, Settings, Snapshot, SshLogin,
+    Stage,
     command_queue::{MAX_PANES, MAX_RDP_INPUT, RDP_INPUT_CANCELLED, SubmitError},
     interchange::{Operation, ResultEvent},
 };
@@ -25,14 +26,16 @@ mod tree;
 pub(crate) use forwards::SavedForwards;
 pub(crate) use history::{Durations, human_duration};
 pub(crate) use keys::{KeyEdit, SavedKeys, short_fingerprint};
-pub(crate) use local::{LocalPane, child as local_child, has_windows_path_alias};
+#[cfg(all(test, any(unix, windows)))]
+pub(crate) use local::linked_test_folder;
+pub(crate) use local::{LocalPane, child as local_child, has_windows_path_alias, plain_folder};
 pub(crate) use panes::{Group, Split};
 pub(crate) use pins::PinnedCerts;
 pub(crate) use selection::ClickMods;
 pub(crate) use share::{DriveOutcome, RdpDrive, RdpShare};
 
 /// How many last-known session durations the Home view keeps.
-const DURATION_LIMIT: usize = 8;
+const DURATION_LIMIT: usize = portico_model::RECENT_LIMIT;
 
 /// A connection that has not been closed yet: which profile it belongs to and
 /// how long it has been open. Only a session that reached `Connected` is timed,
@@ -152,6 +155,8 @@ pub(crate) struct Sftp {
     pub socks_port: Option<u16>,
     /// Transfers of this pane, oldest first.
     pub transfers: Vec<TransferRow>,
+    #[cfg(windows)]
+    pub export: Option<crate::explorer::Export>,
     /// The local folder shown beside the remote listing. It belongs to the tab,
     /// not to the server, so a session restart keeps it.
     pub local: LocalPane,
@@ -310,6 +315,10 @@ impl Sftp {
     }
     fn retire_transfers(&mut self) {
         use portico_model::TransferState::*;
+        #[cfg(windows)]
+        {
+            self.export = None;
+        }
         for row in &mut self.transfers {
             if row.state.active()
                 && let Some(p) = row.progress.as_mut()
@@ -987,10 +996,10 @@ impl Workspace {
         }
     }
     fn open(&mut self, profile: Option<ProfileMeta>) {
-        self.open_with_mode(profile, false);
+        self.open_with_mode(profile, SshLogin::Standard);
     }
     fn track_session(&mut self, pane: PaneId, profile: &ProfileMeta) {
-        history::push_recent(&mut self.recent, &profile.id, 8);
+        history::push_recent(&mut self.recent, &profile.id, DURATION_LIMIT);
         self.sessions.insert(
             pane,
             SessionStart {
@@ -999,8 +1008,8 @@ impl Workspace {
             },
         );
     }
-    fn open_with_mode(&mut self, profile: Option<ProfileMeta>, interactive: bool) {
-        let Some(pane) = self.spawn_pane(profile.as_ref(), interactive) else {
+    fn open_with_mode(&mut self, profile: Option<ProfileMeta>, login: SshLogin) {
+        let Some(pane) = self.spawn_pane(profile.as_ref(), login) else {
             return;
         };
         if let Some(target) = &profile {
@@ -1012,7 +1021,7 @@ impl Workspace {
             split: Split::One,
             focus: pane,
             target: profile,
-            interactive,
+            login,
         });
         self.set_active(Some(pane));
         self.layout_dirty = true;
@@ -1107,7 +1116,7 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|t| t.id == pane) else {
             return;
         };
-        let Some(replacement) = self.queue_tab(Some(&profile), false) else {
+        let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard) else {
             return;
         };
         // Replace in place only after queue acceptance. Reconnecting a closed
@@ -1138,7 +1147,7 @@ impl Workspace {
             self.send(Command::Close(pane));
         }
     }
-    fn spawn_pane(&mut self, profile: Option<&ProfileMeta>, interactive: bool) -> Option<PaneId> {
+    fn spawn_pane(&mut self, profile: Option<&ProfileMeta>, login: SshLogin) -> Option<PaneId> {
         if self.tabs.len() >= MAX_PANES {
             self.notice = self
                 .snapshot
@@ -1148,29 +1157,15 @@ impl Workspace {
                 .into();
             return None;
         }
-        let tab = self.queue_tab(profile, interactive)?;
+        let tab = self.queue_tab(profile, login)?;
         let pane = tab.id;
         self.tabs.push(tab);
         Some(pane)
     }
-    fn queue_tab(&mut self, profile: Option<&ProfileMeta>, interactive: bool) -> Option<Tab> {
+    fn queue_tab(&mut self, profile: Option<&ProfileMeta>, login: SshLogin) -> Option<Tab> {
         let pane = self.id();
         let (cols, rows) = self.geometry;
-        let command = match profile {
-            Some(p) if interactive => Command::ConnectInteractive {
-                pane,
-                target: p.clone(),
-                cols,
-                rows,
-            },
-            Some(p) => Command::ConnectChecked {
-                pane,
-                target: p.clone(),
-                cols,
-                rows,
-            },
-            None => Command::OpenLocal { pane, cols, rows },
-        };
+        let command = login.command(profile, pane, cols, rows);
         if !self.send(command) {
             return None;
         }
@@ -1199,7 +1194,7 @@ impl Workspace {
             metrics: None,
             journal: None,
             style: Tab::new_style(&self.snapshot.settings),
-            interactive: interactive.then(interactive::Login::default),
+            interactive: (login == SshLogin::Interactive).then(interactive::Login::default),
         })
     }
     // A disconnected tab can outlive the session and even its successor.
@@ -1667,33 +1662,32 @@ impl Workspace {
             }
             Event::Snapshot(snapshot) => {
                 self.book_epoch = self.book_epoch.wrapping_add(1);
+                // Only seed Home on startup. A later book edit must not roll
+                // back newer durations or reorder tabs opened in this run.
+                if !self.ready {
+                    for (id, ms) in snapshot.recent.iter().rev() {
+                        history::push_recent(&mut self.recent, id, DURATION_LIMIT);
+                        self.durations.record(id, u128::from(*ms), DURATION_LIMIT);
+                    }
+                }
                 self.snapshot = snapshot;
                 self.ready = true;
                 // Deleted rows leave the multi-selection; a profile that vanished
                 // must never stay in a batch that is about to be saved.
-                let ids: Vec<String> = self
-                    .snapshot
-                    .profiles
-                    .iter()
-                    .map(|p| p.id.clone())
-                    .collect();
-                self.selection.retain(|id| ids.iter().any(|v| v == id));
-                if self.profile().is_none() {
-                    self.unpick();
-                }
-                self.recent
-                    .retain(|id| self.snapshot.profiles.iter().any(|p| &p.id == id));
-                let ids: Vec<&str> = self
+                let ids: std::collections::HashSet<&str> = self
                     .snapshot
                     .profiles
                     .iter()
                     .map(|p| p.id.as_str())
                     .collect();
+                self.selection.retain(|id| ids.contains(id));
+                self.selected = self.selection.active().map(str::to_owned);
+                self.recent.retain(|id| ids.contains(id.as_str()));
                 // A live tab may outlast its profile. Never attach its duration
                 // to a new profile that happens to reuse the same ID.
                 self.sessions
-                    .retain(|_, start| ids.contains(&start.profile.as_str()));
-                self.durations.retain(|id| ids.contains(&id));
+                    .retain(|_, start| ids.contains(start.profile.as_str()));
+                self.durations.retain(|id| ids.contains(id));
             }
             Event::Metrics { pane, state } => {
                 if let Some(tab) = self
@@ -2080,6 +2074,18 @@ impl Workspace {
             Event::Transfer { pane, message } => {
                 if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
                     tab.sftp.message = message;
+                }
+            }
+            #[cfg(windows)]
+            Event::DownloadTarget {
+                pane,
+                transfer,
+                local,
+            } => {
+                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh())
+                    && let Some(export) = &mut tab.sftp.export
+                {
+                    export.bind(transfer, &local, &tab.sftp.transfers);
                 }
             }
             Event::TransferChannelClosed(pane) => {

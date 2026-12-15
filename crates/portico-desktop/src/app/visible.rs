@@ -1,5 +1,11 @@
 //! Fixed single-line button lists. Measure one actual row, including theme-dependent spacing.
 use super::*;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn rows(
     ui: &mut Ui,
     len: usize,
@@ -9,29 +15,15 @@ pub(super) fn rows(
     if len == 0 {
         return;
     }
+    #[cfg(test)]
+    let mut row = |ui: &mut Ui, index| {
+        BUILT.set(BUILT.get() + 1);
+        row(ui, index);
+    };
     let top = ui.cursor().top();
     row(ui, 0);
     let step = ui.cursor().top() - top;
-    // Keep a complete navigation map on keyboard frames, including off-screen Home/End targets.
-    let walk = ui.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: Key::ArrowDown
-                        | Key::ArrowUp
-                        | Key::ArrowLeft
-                        | Key::ArrowRight
-                        | Key::Home
-                        | Key::End
-                        | Key::Tab,
-                    pressed: true,
-                    ..
-                }
-            )
-        })
-    });
-    if len < 32 || !step.is_finite() || step <= 0.0 || walk {
+    if len < 32 || !step.is_finite() || step <= 0.0 {
         for i in 1..len {
             row(ui, i);
         }
@@ -50,16 +42,35 @@ pub(super) fn rows(
             ui.skip_ahead_auto_ids(n);
         }
     };
-    // egui applies a scroll request on a later pass. A focused offscreen row must
-    // survive the interim pass or the next arrow key loses its destination.
-    let gap = |ui: &mut Ui, lo: usize, hi: usize, draw: &mut dyn FnMut(&mut Ui, usize)| {
-        if let Some(i) = keep.filter(|i| (lo..hi).contains(i)) {
-            skip(ui, i - lo);
-            draw(ui, i);
-            skip(ui, hi - i - 1);
-        } else {
-            skip(ui, hi - lo);
+    // Only the owner of the focused widget interprets a key. Even if a field
+    // owns it, keeping the group boundaries and immediate neighbours is cheap.
+    // Row zero is already present. The anchor must survive delayed scrolling.
+    let navigate = ui.input(|i| {
+        [Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End, Key::Tab]
+            .iter()
+            .any(|&key| i.key_pressed(key))
+    });
+    let gap = |ui: &mut Ui, mut lo: usize, hi: usize, draw: &mut dyn FnMut(&mut Ui, usize)| {
+        let mut include = |i: usize| {
+            if (lo..hi).contains(&i) {
+                skip(ui, i - lo);
+                draw(ui, i);
+                lo = i + 1;
+            }
+        };
+        if navigate {
+            include(1);
         }
+        if let Some(i) = keep.filter(|&i| i < len) {
+            let radius = usize::from(navigate);
+            for j in i.saturating_sub(radius)..=i + radius {
+                include(j);
+            }
+        }
+        if navigate {
+            include(len - 1);
+        }
+        skip(ui, hi - lo);
     };
     gap(ui, 1, first, &mut row);
     for i in first..end {

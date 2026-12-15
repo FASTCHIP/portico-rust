@@ -133,6 +133,40 @@ fn round(tx: &Sender<Event>, pane: PaneId, round: u64, labels: &[&str]) {
 }
 
 #[test]
+fn explicit_agent_button_sends_only_the_selected_target() {
+    let (mut app, _tx, cmd) = fixture();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    assert!(has_text(&frame(&mut app, &ctx, 0., vec![]), "SSH: агент"));
+    app.ws.snapshot.settings.language = Language::En;
+    let tree = frame(&mut app, &ctx, 0.1, vec![]);
+    click_at(&mut app, &ctx, 0.2, label(&tree, "QA target"));
+    assert!(cmd.try_recv().is_err());
+    let toolbar = frame(&mut app, &ctx, 0.3, vec![]);
+    let login = button(&toolbar, "SSH: agent");
+    frame(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![request(login, accesskit::Action::Click)],
+    );
+    let Command::ConnectAgent { pane, target, .. } = cmd.try_recv().unwrap() else {
+        panic!("expected agent only");
+    };
+    assert_eq!(target.username, "qa");
+    assert_eq!(target.host, "fixture.invalid");
+    assert_eq!(app.ws.active, Some(pane));
+    app.ws
+        .change_layout(pane, crate::state::Split::Columns, true);
+    assert!(
+        matches!(cmd.try_recv().unwrap(), Command::ConnectAgent { pane: other, target: again, .. } if other != pane && again.same_destination(&target))
+    );
+    app.ws.offline = true;
+    app.ws.connect_agent();
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
 fn accesskit_round_keys_mask_and_route_ordered_manual_answers() {
     use accesskit::Action::{Click, Focus, SetValue};
     let (mut app, tx, cmd) = fixture();

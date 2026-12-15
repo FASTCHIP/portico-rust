@@ -89,6 +89,16 @@ impl Store {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            dynamic_groups: self.db.dynamic_groups.clone(),
+            folder_tags: self.db.folder_tags.clone(),
+            recent: self.db.recent.clone(),
+            favorites: self
+                .db
+                .profiles
+                .iter()
+                .filter(|p| p.favorite)
+                .map(|p| p.id.clone())
+                .collect(),
             macros: self.shelf.metadata(),
             accounts: self
                 .db
@@ -243,6 +253,7 @@ impl Store {
             }
         };
         let row = Profile {
+            favorite: index.is_some_and(|i| db.profiles[i].favorite),
             gateway,
             id,
             fields,
@@ -276,10 +287,55 @@ impl Store {
         Ok(metas)
     }
 
+    pub fn add_dynamic_group(&mut self, group: portico_model::DynamicGroup) -> Result<()> {
+        if !group.can_add_to(&self.db.dynamic_groups) {
+            return Err(Error::InvalidInput("dynamic_group"));
+        }
+        let mut next = self.db.clone();
+        next.dynamic_groups.push(group);
+        self.commit(next)
+    }
+
+    pub fn remove_dynamic_group(&mut self, group: &portico_model::DynamicGroup) -> Result<()> {
+        // A stale menu must not remove a different rule with the same name.
+        let index = self
+            .db
+            .dynamic_groups
+            .iter()
+            .position(|g| g == group)
+            .ok_or(Error::InvalidInput("dynamic_group"))?;
+        let mut next = self.db.clone();
+        next.dynamic_groups.remove(index);
+        self.commit(next)
+    }
+
+    pub fn set_favorite(&mut self, id: &str, enabled: bool) -> Result<()> {
+        let index = profile_index(&self.db, id)?;
+        if self.db.profiles[index].favorite == enabled {
+            return self.check_unchanged();
+        }
+        let mut next = self.db.clone();
+        next.profiles[index].favorite = enabled;
+        self.commit(next)
+    }
+
+    /// A pane can finish after the profile or its parent folder was deleted.
+    pub fn record_session(&mut self, id: &str, elapsed_ms: u64) -> Result<()> {
+        if !self.db.profiles.iter().any(|row| row.id == id) {
+            return Ok(());
+        }
+        let mut next = self.db.clone();
+        next.recent.retain(|(key, _)| key != id);
+        next.recent.insert(0, (id.to_owned(), elapsed_ms));
+        next.recent.truncate(portico_model::RECENT_LIMIT);
+        self.commit(next)
+    }
+
     pub fn delete_profile(&mut self, id: &str) -> Result<()> {
         let index = profile_index(&self.db, id)?;
         let mut next = self.db.clone();
         next.profiles.remove(index);
+        next.recent.retain(|(key, _)| key != id);
         // The drive consent goes with the profile it was given for; a later row
         // that reuses the folder is a new identity and starts refused.
         self.clear_rdp_share(id)?;
@@ -348,6 +404,23 @@ impl Store {
         }
         let mut next = self.db.clone();
         next.folders.insert(path);
+        self.commit(next)
+    }
+
+    pub fn set_folder_tags(&mut self, path: &str, tags: &[String]) -> Result<()> {
+        let path = folder_path(path)?;
+        if !folder_set(&self.db).contains(path.as_str()) {
+            return Err(Error::NotFound);
+        }
+        let tags = normalize_tags(tags);
+        let mut next = self.db.clone();
+        if tags.is_empty() {
+            next.folder_tags.remove(&path);
+        } else {
+            // A tagged implicit parent must survive moving its last child out.
+            next.folders.insert(path.clone());
+            next.folder_tags.insert(path, tags);
+        }
         self.commit(next)
     }
 
@@ -480,7 +553,10 @@ impl Store {
         }
         let mut next = self.db.clone();
         next.folders.retain(|p| !within(p, &path));
+        next.folder_tags.retain(|p, _| !within(p, &path));
         next.profiles.retain(|p| !within(&p.fields.folder, &path));
+        next.recent
+            .retain(|(id, _)| next.profiles.iter().any(|row| row.id == *id));
         self.commit(next)
     }
 
@@ -654,6 +730,7 @@ impl Store {
             fields.validate()?;
             if known.insert(fields.import_identity()) {
                 next.profiles.push(Profile {
+                    favorite: false,
                     gateway: None,
                     id: new_id(),
                     fields,
@@ -734,6 +811,11 @@ impl Store {
         };
         let mut next = self.db.clone();
         next.folders = self.db.folders.iter().map(|p| remap(p)).collect();
+        next.folder_tags = next
+            .folder_tags
+            .into_iter()
+            .map(|(path, tags)| (remap(&path), tags))
+            .collect();
         for row in &mut next.profiles {
             row.fields.folder = remap(&row.fields.folder);
         }
@@ -820,6 +902,7 @@ fn copy_row(source: &Profile, folder: &str, used: &mut HashSet<String>) -> Resul
         None => None,
     };
     Ok(Profile {
+        favorite: false,
         gateway: source.gateway.clone(),
         id,
         fields,

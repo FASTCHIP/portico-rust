@@ -47,50 +47,69 @@ pub struct Row<'a> {
 /// Why a listing could not be compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Clash {
-    /// Two entries of one listing fold to the same destination name.
+    /// Two entries share a key, or a name matches multiple entries on the other side.
     Duplicate(String),
 }
 
 /// Compare one directory listing of each side, name by name.
 pub fn compare<'a>(local: &[Side<'a>], remote: &[Side<'a>]) -> Result<Vec<Row<'a>>, Clash> {
-    fn index<'s, 'a>(sides: &'s [Side<'a>]) -> Result<HashMap<String, &'s Side<'a>>, Clash> {
-        let mut map: HashMap<String, &Side<'a>> = HashMap::with_capacity(sides.len());
-        for side in sides {
-            let key = side.name.to_lowercase();
-            if map.insert(key.clone(), side).is_some() {
-                return Err(Clash::Duplicate(key));
+    #[derive(Default)]
+    struct Index {
+        lower: HashMap<String, usize>,
+        upper: HashMap<String, usize>,
+    }
+    fn index(sides: &[Side<'_>]) -> Result<Index, Clash> {
+        let mut map = Index::default();
+        for (i, side) in sides.iter().enumerate() {
+            if map.lower.insert(side.name.to_lowercase(), i).is_some() {
+                return Err(Clash::Duplicate(side.name.to_lowercase()));
+            }
+            if map.upper.insert(super::upper_name(side.name), i).is_some() {
+                return Err(Clash::Duplicate(super::upper_name(side.name)));
             }
         }
         Ok(map)
     }
 
+    // Validate local uniqueness too, but only remote lookups need an index afterwards.
+    index(local)?;
     let right = index(remote)?;
-    let left = index(local)?;
-    let mut keys: Vec<String> = left.keys().cloned().collect();
-    for key in right.keys() {
-        if !left.contains_key(key) {
-            keys.push(key.clone());
-        }
-    }
-    keys.sort();
-
-    let mut rows = Vec::with_capacity(keys.len());
-    for key in keys {
-        let l = left.get(&key).copied();
-        let r = right.get(&key).copied();
-        let (name, verdict) = match (l, r) {
-            (Some(l), None) => (l.name, Verdict::OnlyLocal),
-            (None, Some(r)) => (r.name, Verdict::OnlyRemote),
-            (Some(l), Some(r)) => (l.name, judge(l, r)),
-            (None, None) => continue,
+    let mut matched = vec![false; remote.len()];
+    let mut rows = Vec::with_capacity(local.len().max(remote.len()));
+    // Matching either key is not transitive. Reject one-to-many in both
+    // directions rather than leaving an arbitrary spelling available for sync.
+    for l in local {
+        let lower = right.lower.get(&l.name.to_lowercase());
+        let upper = right.upper.get(&super::upper_name(l.name));
+        let other = match (lower, upper) {
+            (Some(a), Some(b)) if a != b => return Err(Clash::Duplicate(l.name.into())),
+            (Some(&i), _) | (_, Some(&i)) => {
+                if matched[i] {
+                    return Err(Clash::Duplicate(remote[i].name.into()));
+                }
+                matched[i] = true;
+                Some(&remote[i])
+            }
+            _ => None,
         };
         rows.push(Row {
-            name,
-            verdict,
-            local: l.cloned(),
-            remote: r.cloned(),
+            name: l.name,
+            verdict: other.map_or(Verdict::OnlyLocal, |r| judge(l, r)),
+            local: Some(l.clone()),
+            remote: other.cloned(),
         });
     }
+    for (r, used) in remote.iter().zip(matched) {
+        if !used {
+            rows.push(Row {
+                name: r.name,
+                verdict: Verdict::OnlyRemote,
+                local: None,
+                remote: Some(r.clone()),
+            });
+        }
+    }
+    rows.sort_by_cached_key(|row| row.name.to_lowercase());
     Ok(rows)
 }
 
@@ -223,6 +242,42 @@ mod tests {
         assert_eq!(rows[0].verdict, Verdict::CaseAlias);
         assert_eq!(rows[0].name, "Report.TXT");
         assert!(rows[0].remote.is_some());
+    }
+
+    #[test]
+    fn dual_case_compare_pairs_aliases_but_does_not_expand_sharp_s() {
+        for (l, r) in [("I.txt", "ı.txt"), ("ſ.txt", "S.txt"), ("ος", "οσ")] {
+            let local = [file(l, 4, 1), dir("ß")];
+            let remote = [dir(r), file("ss", 5, 1)];
+            let rows = compare(&local, &remote).unwrap();
+            assert_eq!(rows.len(), 3);
+            let row = rows.iter().find(|row| row.name == l).unwrap();
+            assert_eq!(row.verdict, Verdict::CaseAlias);
+            assert_eq!(row.remote.as_ref(), Some(&remote[0]));
+            assert!(
+                rows.iter()
+                    .any(|row| row.name == "ß" && row.verdict == Verdict::OnlyLocal)
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.name == "ss" && row.verdict == Verdict::OnlyRemote)
+            );
+            let dup = [file(l, 4, 1), dir(r)];
+            assert!(compare(&dup, &[]).is_err());
+            assert!(compare(&[], &dup).is_err());
+        }
+    }
+
+    #[test]
+    fn dual_case_compare_rejects_ambiguous_pairs_in_either_direction() {
+        let pivot = [dir("KI.txt")];
+        let mut pair = [dir("Ki.txt"), dir("Kı.txt")];
+        for _ in 0..2 {
+            assert_eq!(compare(&pair, &[]).unwrap().len(), 2);
+            assert!(compare(&pivot, &pair).is_err());
+            assert!(compare(&pair, &pivot).is_err());
+            pair.reverse();
+        }
     }
 
     #[test]

@@ -87,10 +87,144 @@ impl PorticoApp {
             });
         });
     }
+    fn group_menu(&mut self, ui: &mut Ui, lang: Language) {
+        use crate::forms::protocol_name;
+        let t = |a, b| lang.text(a, b);
+        let groups = &self.ws.snapshot.dynamic_groups;
+        if self
+            .active_group
+            .as_ref()
+            .is_some_and(|g| !groups.contains(g))
+        {
+            self.active_group = None;
+        }
+        let mut remove = None;
+        ui.menu_button(t("Группы", "Groups"), |ui| {
+            if ui.button(t("Без группы", "No group filter")).clicked() {
+                self.active_group = None;
+                ui.close();
+            }
+            ScrollArea::vertical().max_height(180.).show(ui, |ui| {
+                for g in groups {
+                    let label = format!("{} · {} #{}", g.name, protocol_name(g.protocol), g.tag);
+                    if ui
+                        .selectable_label(self.active_group.as_ref() == Some(g), label)
+                        .clicked()
+                    {
+                        self.active_group = Some(g.clone());
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            if ui
+                .add_enabled(
+                    groups.len() < portico_model::DynamicGroup::LIMIT && self.group_draft.is_none(),
+                    Button::new(t("Создать группу", "Create group")),
+                )
+                .clicked()
+            {
+                self.group_draft = Some(Default::default());
+                ui.close();
+            }
+            if let Some(g) = &self.active_group
+                && ui
+                    .button(t("Удалить группу", "Delete group"))
+                    .on_hover_text(t(
+                        "Подключения останутся в книге",
+                        "Keep all saved sessions",
+                    ))
+                    .clicked()
+            {
+                remove = Some(g.clone());
+                ui.close();
+            }
+        });
+        if let Some(group) = remove {
+            self.ws.send(Command::RemoveDynamicGroup(group));
+        }
+    }
+
+    fn group_form(&mut self, ui: &mut Ui, lang: Language) {
+        let t = |a, b| lang.text(a, b);
+        if let Some(g) = &self.active_group {
+            ui.label(format!(
+                "{} · {} #{}",
+                g.name,
+                crate::forms::protocol_name(g.protocol),
+                g.tag
+            ));
+        }
+        let Some(draft) = &mut self.group_draft else {
+            return;
+        };
+        ui.label(t("Имя группы", "Group name"));
+        ui.add(
+            egui::TextEdit::singleline(&mut draft.name)
+                .id_salt("group-name")
+                .desired_width(f32::INFINITY)
+                .char_limit(48),
+        );
+        ui.label(t("Метка", "Tag"));
+        ui.add(
+            egui::TextEdit::singleline(&mut draft.tag)
+                .id_salt("group-tag")
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for protocol in [Protocol::Ssh, Protocol::Rdp, Protocol::Telnet] {
+                ui.selectable_value(
+                    &mut draft.protocol,
+                    protocol,
+                    crate::forms::protocol_name(protocol),
+                );
+            }
+        });
+        let group = portico_model::DynamicGroup {
+            name: draft.name.trim().to_owned(),
+            tag: draft
+                .tag
+                .trim()
+                .trim_start_matches('#')
+                .trim_start()
+                .to_lowercase(),
+            protocol: draft.protocol,
+        };
+        let valid = group.can_add_to(&self.ws.snapshot.dynamic_groups);
+        if !valid && !group.name.is_empty() && !group.tag.is_empty() {
+            ui.label(t(
+                "Нужно уникальное имя и метка до 24 знаков",
+                "Use a unique name and a tag up to 24 characters",
+            ));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(valid, Button::new(t("Сохранить группу", "Save group")))
+                .clicked()
+                && self.ws.send(Command::AddDynamicGroup(group))
+                || ui.button(t("Отмена", "Cancel")).clicked()
+            {
+                self.group_draft = None;
+            }
+        });
+    }
+
     fn tree(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
         let t = |a, b| lang.text(a, b);
         ui.add_space(4.0);
-        let heading = ui.strong(t("Сессии пользователя", "User sessions")).rect;
+        let heading = ui
+            .horizontal_wrapped(|ui| {
+                let rect = ui.strong(t("Сессии пользователя", "User sessions")).rect;
+                ui.toggle_value(&mut self.favorites_only, t("Избранное", "Favorites"))
+                    .on_hover_text(t(
+                        "Только избранные. Добавить через меню подключения",
+                        "Show favorites only. Add from the session menu",
+                    ));
+                self.group_menu(ui, lang);
+                rect
+            })
+            .inner;
+        self.group_form(ui, lang);
         let mut collapse = false;
         ui.horizontal(|ui| {
             ui.add(
@@ -111,9 +245,10 @@ impl PorticoApp {
         let mut index = std::mem::take(&mut self.book_index);
         index.refresh(
             self.ws.book_epoch,
-            &self.ws.snapshot.folders,
-            &self.ws.snapshot.profiles,
+            &self.ws.snapshot,
             query,
+            self.favorites_only.then_some(&self.ws.snapshot.favorites),
+            self.active_group.as_ref(),
         );
         if collapse {
             self.folded.clone_from(&index.paths);
@@ -387,8 +522,7 @@ impl PorticoApp {
         if !ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) {
             return;
         }
-        let press =
-            |ui: &mut Ui, key: Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let press = |ui: &mut Ui, key: Key| consume_plain_key(ui, key, true);
         // egui moves keyboard focus geometrically on arrow keys; keep it here.
         let keep = |ui: &mut Ui, id: egui::Id| {
             ui.memory_mut(|m| {
@@ -397,7 +531,8 @@ impl PorticoApp {
             });
         };
         let row_id = nav[index].0;
-        let filtered = !self.query.trim().is_empty();
+        let filtered =
+            self.favorites_only || self.active_group.is_some() || !self.query.trim().is_empty();
         if let TreeItem::Folder(path) = &nav[index].2
             && !filtered
         {
@@ -406,7 +541,7 @@ impl PorticoApp {
                 keep(ui, row_id);
                 return;
             }
-            if press(ui, Key::ArrowLeft) && !self.folded.contains(path) {
+            if !self.folded.contains(path) && press(ui, Key::ArrowLeft) {
                 self.folded.insert(path.clone());
                 keep(ui, row_id);
                 return;
@@ -460,17 +595,8 @@ impl PorticoApp {
             children,
             lang,
         } = *rows;
-        if !query.is_empty()
-            && !path.to_lowercase().contains(query)
-            && !profiles.iter().any(|(group, rows)| {
-                !rows.is_empty()
-                    && (group == path
-                        || group.strip_prefix(path).is_some_and(|s| s.starts_with('/')))
-            })
-        {
-            return;
-        }
-        let expanded = !query.is_empty() || !self.folded.contains(path);
+        let filtered = self.favorites_only || self.active_group.is_some() || !query.is_empty();
+        let expanded = filtered || !self.folded.contains(path);
         ui.push_id(path, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
@@ -485,7 +611,7 @@ impl PorticoApp {
                     } else {
                         lang.text("Раскрыть", "Expand")
                     },
-                    query.is_empty(),
+                    !filtered,
                 )
                 .clicked()
                 {
@@ -525,6 +651,20 @@ impl PorticoApp {
                         });
                         ui.close();
                     }
+                    if ui
+                        .add_enabled(
+                            editable,
+                            Button::new(lang.text("Метки папки…", "Folder tags…")),
+                        )
+                        .clicked()
+                    {
+                        let tags = self.ws.snapshot.folder_tags.get(path);
+                        self.dialog = Some(Dialog::FolderTags {
+                            path: path.into(),
+                            text: tags.map(|t| t.join(", ")).unwrap_or_default(),
+                        });
+                        ui.close();
+                    }
                     // Copies the folder, its subfolders and connections beside the
                     // original under a free "… (copy)" name; the source is untouched.
                     if ui
@@ -548,7 +688,7 @@ impl PorticoApp {
                         ui.close();
                     }
                 });
-                if query.is_empty() && row_key(ui, &response, Key::Enter) {
+                if !filtered && row_key(ui, &response, Key::Enter) {
                     if expanded {
                         self.folded.insert(path.into());
                     } else {
@@ -628,6 +768,15 @@ impl PorticoApp {
                 );
                 let is_selected = self.ws.selection.contains(&p.id);
                 let response=ui.add(crate::session_icons::row(ui,p.icon,p.protocol,&p.name).selected(is_selected).frame_when_inactive(is_selected).sense(Sense::click_and_drag())).on_hover_text(target);
+                if self.ws.snapshot.favorites.contains(&p.id) {
+                    ui.painter().text(
+                        response.rect.left_center() - egui::vec2(10.0, 0.0),
+                        egui::Align2::CENTER_CENTER,
+                        "★",
+                        egui::FontId::proportional(14.0),
+                        ui.visuals().text_color(),
+                    );
+                }
                 response.dnd_set_drag_payload(DragNode::Profile(p.id.clone()));
                 nav.push((
                     response.id,
@@ -681,6 +830,22 @@ impl PorticoApp {
                             Some(p.clone()),
                             String::new(),
                         )));
+                        ui.close();
+                    }
+                    let favorite = self.ws.snapshot.favorites.contains(&p.id);
+                    let action = if favorite {
+                        lang.text("Убрать из избранного", "Remove from favorites")
+                    } else {
+                        lang.text("В избранное", "Add to favorites")
+                    };
+                    if ui
+                        .add_enabled(self.ws.ready && !self.ws.offline, Button::new(action))
+                        .clicked()
+                    {
+                        self.ws.send(Command::SetFavorite {
+                            id: p.id.clone(),
+                            enabled: !favorite,
+                        });
                         ui.close();
                     }
                     // A copy keeps its own saved password (re-bound inside the
@@ -786,7 +951,7 @@ impl PorticoApp {
                 true,
             )
             .clicked();
-            if refresh || (address.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+            if refresh || (address.lost_focus() && fresh_plain_key(ui, Key::Enter)) {
                 request = Some(remote.address.clone());
             }
         });
@@ -802,6 +967,8 @@ impl PorticoApp {
         let path = remote.path.clone();
         let enable_transfer = remote.listing_ready();
         let mut transfer = None;
+        #[cfg(windows)]
+        let mut prepare = false;
         let mut cancel = None;
         let mut pause = None;
         let mut list = Listing {
@@ -840,6 +1007,29 @@ impl PorticoApp {
                 list.action = Some(FileAction::Edit(remote_join(dir, name)));
             }
         });
+        #[cfg(windows)]
+        if let Some(export) = &mut remote.export {
+            if !export.show(
+                ui,
+                lang,
+                &remote.transfers,
+                &mut cancel,
+                &mut remote.message,
+            ) {
+                remote.export = None;
+            }
+        } else {
+            // Keep the row and its widget id stable when a file becomes
+            // selected. Inserting a control on selection steals list focus.
+            let can_prepare = enable_transfer
+                && remote
+                    .selection
+                    .as_ref()
+                    .is_some_and(|(_, name)| name.is_some());
+            prepare = ui.add_enabled(can_prepare, raised(t("Для Проводника", "Prepare for Explorer")))
+                .on_hover_text(t("Скачать временную копию, затем перетащить её в Проводник. Оригинал останется на сервере.", "Download a temporary copy, then drag it to Explorer. The original stays on the server."))
+                .clicked();
+        }
         // Rows come only from lane events: the button asks for a cancel and the
         // row changes when the lane confirms it, never optimistically.
         if !remote.transfers.is_empty() {
@@ -967,7 +1157,7 @@ impl PorticoApp {
                     true,
                 )
                 .clicked();
-                if refresh || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                if refresh || (field.lost_focus() && fresh_plain_key(ui, Key::Enter)) {
                     read = true;
                 }
             });
@@ -1265,6 +1455,21 @@ impl PorticoApp {
                 local,
             }
         });
+        #[cfg(windows)]
+        let export_source = if prepare
+            && ui.is_enabled()
+            && self.dialog.is_none()
+            && request.is_none()
+            && list.action.is_none()
+            && let Some((dir, Some(name))) = &remote.selection
+            && list.nav.iter().any(|(_, _, row)| {
+                matches!(row,
+                FileRow::File { dir: d, name: n } if d == dir && n == name)
+            }) {
+            Some((dir.clone(), name.clone()))
+        } else {
+            None
+        };
         match list.action {
             Some(FileAction::Select(dir, name)) => remote.selection = Some((dir, name)),
             Some(FileAction::Open(dir)) => request = Some(dir),
@@ -1288,6 +1493,26 @@ impl PorticoApp {
                 })
             }
             None => {}
+        }
+        #[cfg(windows)]
+        if let Some((dir, name)) = export_source {
+            if let Some(export) = crate::explorer::Export::new(&dir, &name) {
+                if self.ws.send(Command::Download {
+                    pane,
+                    dir,
+                    name,
+                    local: export.local.clone(),
+                }) && let Some(tab) = self.ws.tab_mut(pane)
+                {
+                    tab.sftp.export = Some(export);
+                }
+            } else if let Some(tab) = self.ws.tab_mut(pane) {
+                tab.sftp.message = t(
+                    "Не удалось подготовить временный путь.",
+                    "Cannot prepare a temporary path.",
+                )
+                .into();
+            }
         }
         if let Some(addr) = request {
             self.ws.list(pane, addr);
@@ -1353,7 +1578,18 @@ impl PorticoApp {
             if !dropped.is_empty() {
                 let dir = drop_dir(&list.targets, pointer, &path);
                 for local in dropped {
-                    if !local.is_file() {
+                    // A drag that ends back over Portico must not upload its
+                    // own temporary copy to this or another SSH connection.
+                    #[cfg(windows)]
+                    if self
+                        .ws
+                        .tabs
+                        .iter()
+                        .any(|t| t.sftp.export.as_ref().is_some_and(|e| e.local == local))
+                    {
+                        continue;
+                    }
+                    if super::dialogs::check_upload(&local).is_err() {
                         continue;
                     }
                     if !self.ws.send(Command::Upload {
@@ -1402,7 +1638,7 @@ fn file_keys(
     if !ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) {
         return None;
     }
-    let press = |ui: &mut Ui, key: Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+    let press = |ui: &mut Ui, key: Key| consume_plain_key(ui, key, true);
     // egui moves keyboard focus geometrically on arrow keys; keep it on the row.
     let keep = |ui: &mut Ui, id: egui::Id| {
         ui.memory_mut(|m| {
@@ -1413,12 +1649,17 @@ fn file_keys(
     let row_id = nav[index].0;
     if let FileRow::Dir { parent, name } = &nav[index].2 {
         let child = remote_join(parent, name);
+        // Toggle also cancels a pending expansion, so only Left may issue it again.
+        let open_or_loading = tree.branches.contains_key(&child)
+            || tree
+                .branch_pending
+                .as_ref()
+                .is_some_and(|(_, path, _)| path == &child);
         if press(ui, Key::ArrowRight) {
             keep(ui, row_id);
-            return (!tree.branches.contains_key(&child))
-                .then(|| FileAction::Toggle(parent.clone(), name.clone()));
+            return (!open_or_loading).then(|| FileAction::Toggle(parent.clone(), name.clone()));
         }
-        if press(ui, Key::ArrowLeft) && tree.branches.contains_key(&child) {
+        if open_or_loading && press(ui, Key::ArrowLeft) {
             keep(ui, row_id);
             return Some(FileAction::Toggle(parent.clone(), name.clone()));
         }
@@ -1446,7 +1687,7 @@ fn file_keys(
         });
         return None;
     }
-    if !press(ui, Key::Enter) {
+    if !fresh_plain_key(ui, Key::Enter) {
         return None;
     }
     Some(match &nav[index].2 {
@@ -1660,8 +1901,27 @@ struct TreeRows<'a> {
 fn indent(ui: &mut Ui, depth: usize) {
     ui.add_space((depth.min(12) * 10) as f32);
 }
+fn fresh_plain_key(ui: &mut Ui, key: Key) -> bool {
+    consume_plain_key(ui, key, false)
+}
+fn consume_plain_key(ui: &mut Ui, key: Key, allow_repeat: bool) -> bool {
+    ui.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key { key: k, pressed: true, repeat, modifiers, .. }
+                    if *k == key && *modifiers == egui::Modifiers::NONE && (allow_repeat || !repeat)
+            )
+        });
+        input.events.len() != before
+    })
+}
 fn row_key(ui: &mut Ui, r: &egui::Response, key: Key) -> bool {
-    r.enabled() && r.has_focus() && ui.memory(|m|m.is_above_modal_layer(ui.layer_id())) && ui.input_mut(|i|{let pressed=i.events.iter().any(|e|matches!(e,egui::Event::Key{key:k,pressed:true,repeat:false,modifiers,..} if *k==key && *modifiers==egui::Modifiers::NONE));if pressed {i.consume_key(egui::Modifiers::NONE,key);}pressed})
+    r.enabled()
+        && r.has_focus()
+        && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+        && fresh_plain_key(ui, key)
 }
 fn tree_button(ui: &mut Ui, label: String, selected: bool) -> egui::Response {
     ui.add_sized(

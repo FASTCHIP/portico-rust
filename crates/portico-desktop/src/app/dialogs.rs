@@ -151,6 +151,26 @@ impl PorticoApp {
                         DialogAction::Stay
                     }
                 }
+                Dialog::FolderTags { path, text } => {
+                    ui.heading(t("Метки папки", "Folder tags"));
+                    ui.label(RichText::new(path.as_str()).monospace());
+                    egui::Grid::new("folder-tags").show(ui, |ui| {
+                        field(ui, t("Метки", "Tags"), text)
+                    });
+                    ui.small(t(
+                        "Через запятую или пробел. Поиск по #метке включает вложенные сессии.",
+                        "Separate with commas or spaces. Searching by #tag includes nested sessions.",
+                    ));
+                    let editable = folder_editable(ui);
+                    if ui.add_enabled(editable, Button::new(t("Сохранить", "Save"))).clicked() {
+                        DialogAction::Send(Command::SetFolderTags {
+                            path: path.clone(),
+                            tags: parse_tags(text),
+                        })
+                    } else {
+                        DialogAction::Stay
+                    }
+                }
                 Dialog::RenameFolder { path, name } => {
                     ui.heading(t("Переименовать папку", "Rename folder"));
                     ui.label(RichText::new(path.as_str()).monospace());
@@ -224,7 +244,7 @@ impl PorticoApp {
                         DialogAction::Stay
                     }
                 }
-                Dialog::Telnet(profile) => {
+                Dialog::Telnet(profile) | Dialog::RestoredTelnet { profile, .. } => {
                     ui.heading(t("Подключиться по Telnet?", "Connect using Telnet?"));
                     ui.label(format!("{} — {}:{}", profile.name, profile.host, profile.port));
                     warning(ui, t(
@@ -443,30 +463,37 @@ impl PorticoApp {
                             "The remote file will use the local basename.",
                         ));
                     }
-                    let path = local.path().filter(|path| name.is_some() || path.is_file());
-                    // A download must not be proposed onto a name that is
-                    // already taken: the transport refuses such a publish, but
-                    // only after the whole file has crossed the wire. The
-                    // dialog refuses first and says why, so nothing is sent.
-                    let refusal = match (&name, path.as_deref()) {
-                        (Some(_), Some(dest)) => download_refusal(dest),
-                        _ => None,
-                    };
+                    let path = local.path();
+                    let refusal = path.as_deref().and_then(|path| {
+                        if name.is_some() {
+                            check_download(path).err()
+                        } else {
+                            check_upload(path).err()
+                        }
+                    });
                     if let Some(reason) = refusal {
                         warning(
                             ui,
                             match reason {
-                                DownloadRefusal::Taken => t(
+                                TransferRefusal::Taken => t(
                                     "Файл с таким именем уже есть. Выберите другое имя: существующий файл не заменяется.",
                                     "That name is already taken. Choose another one: an existing file is never replaced.",
                                 ),
-                                DownloadRefusal::NoFolder => t(
-                                    "Папка назначения не существует. Укажите путь внутри существующей папки.",
-                                    "The destination folder does not exist. Point inside an existing folder.",
+                                TransferRefusal::NoFolder => t(
+                                    "Локальная папка не существует. Укажите путь внутри существующей папки.",
+                                    "The local folder does not exist. Choose an existing folder.",
                                 ),
-                                DownloadRefusal::Unreadable => t(
-                                    "Путь назначения недоступен для проверки.",
-                                    "The destination path cannot be checked.",
+                                TransferRefusal::NotPlainFolder => t(
+                                    "Выберите обычную папку, а не ссылку или точку подключения.",
+                                    "Choose a regular folder, not a link or junction.",
+                                ),
+                                TransferRefusal::NotPlainFile => t(
+                                    "Выберите существующий локальный файл, а не папку или ссылку.",
+                                    "Choose an existing local file, not a folder or link.",
+                                ),
+                                TransferRefusal::Unreadable => t(
+                                    "Не удалось проверить локальный путь.",
+                                    "The local path cannot be checked.",
                                 ),
                             },
                         );
@@ -572,7 +599,13 @@ impl PorticoApp {
                     } else {
                         self.focus_terminal = true;
                     }
-                } else if matches!(dialog, Dialog::Folder(_) | Dialog::RenameFolder { .. }) {
+                } else if let Dialog::GroupEdit(form) = &mut dialog {
+                    form.send_refused();
+                    self.dialog = Some(dialog);
+                } else if matches!(
+                    dialog,
+                    Dialog::Folder(_) | Dialog::FolderTags { .. } | Dialog::RenameFolder { .. }
+                ) {
                     self.dialog = Some(dialog);
                 }
             }
@@ -616,7 +649,13 @@ impl PorticoApp {
                 self.focus_terminal = true;
             }
             DialogAction::ConnectTelnet(profile) => {
-                self.ws.confirm_telnet(&profile);
+                match dialog {
+                    Dialog::RestoredTelnet { pane, .. } => {
+                        self.ws.confirm_restored_telnet(pane, &profile);
+                    }
+                    Dialog::Telnet(_) => self.ws.confirm_telnet(&profile),
+                    _ => return,
+                }
                 self.focus_terminal = true;
             }
             DialogAction::Forwards(edit) => {
@@ -1121,7 +1160,13 @@ impl PorticoApp {
             let trust = match challenge {
                 Challenge::Jump{step,gateway,target,fingerprint,..} => {
                     use portico_model::JumpStep::*;
-                    ui.heading(match step { GatewayKey=>t("Проверка ключа шлюза","Verify gateway host key"),TargetKey=>t("Проверка ключа конечного сервера","Verify target host key"),Continue=>t("Вход на шлюз выполнен","Signed in to gateway") });
+                    ui.heading(match step {
+                        GatewayKey => t("Проверка ключа шлюза", "Verify gateway host key"),
+                        SecondGatewayKey => t("Проверка ключа второго шлюза", "Verify second gateway host key"),
+                        ContinueToGateway => t("Переход ко второму шлюзу", "Continue to second gateway"),
+                        TargetKey => t("Проверка ключа конечного сервера", "Verify target host key"),
+                        Continue => t("Вход на шлюз выполнен", "Signed in to gateway"),
+                    });
                     ui.label(format!("{}: {gateway}",t("Шлюз","Gateway")));ui.label(format!("{}: {target}",t("Назначение","Target")));
                     if let Some(fp)=fingerprint {ui.label(RichText::new(fp).monospace());ui.label(t("Сверьте отпечаток с администратором.","Verify the fingerprint with your administrator."));} else {ui.label(t("Соединение с конечным сервером ещё не открыто.","No connection to the target has been opened yet."));} true
                 }
@@ -1160,7 +1205,12 @@ impl PorticoApp {
                 if first && trust { cancel.request_focus(); }
                 let key = self.challenge_key.as_ref().filter(|_| !rdp).and_then(|key| key.path()).filter(|p| p.is_file());
                 let valid = trust || if !rdp && self.challenge_key.is_some() { key.is_some() } else { !self.challenge_secret.empty() };
-                let accept = ui.add_enabled(valid, Button::new(if matches!(challenge, Challenge::Jump{step:portico_model::JumpStep::Continue,..}) {t("Продолжить к серверу","Continue to target")} else if trust { t("Доверять", "Trust") } else { t("Отправить", "Send") }));
+                let accept = ui.add_enabled(valid, Button::new(match challenge {
+                    Challenge::Jump { step:portico_model::JumpStep::ContinueToGateway, .. } => t("Продолжить ко второму шлюзу", "Connect to second gateway"),
+                    Challenge::Jump { step:portico_model::JumpStep::Continue, .. } => t("Продолжить к серверу", "Continue to target"),
+                    _ if trust => t("Доверять", "Trust"),
+                    _ => t("Отправить", "Send"),
+                }));
                 (cancel.clicked(), accept.clicked(), key)
             }).inner
         });
@@ -1226,35 +1276,41 @@ impl PorticoApp {
         }
     }
 }
-/// Why a download destination is refused before a command leaves the window.
-///
-/// The transport already refuses an existing destination and never replaces it,
-/// but that answer arrives only after the whole file has been read from the
-/// server. The dialog answers the same question first, from the local
-/// filesystem as it is now: a name, a size and an mtime do not identify the
-/// bytes of the document that already sits there, so nothing is replaced.
+/// The worker checks again when the transfer starts: this is only preflight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum DownloadRefusal {
-    /// Something already occupies this exact path: a file, a folder or a link.
+pub(super) enum TransferRefusal {
     Taken,
-    /// The parent folder does not exist, so no private stage can be created.
     NoFolder,
-    /// The path exists or not cannot be decided: permissions or a broken link.
+    NotPlainFolder,
+    NotPlainFile,
     Unreadable,
 }
 
-/// `None` when a download may be proposed at this path, otherwise the reason.
-pub(crate) fn download_refusal(path: &std::path::Path) -> Option<DownloadRefusal> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => return Some(DownloadRefusal::Taken),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Some(DownloadRefusal::Unreadable),
+/// Check the folder before querying a child through a possible directory link.
+fn check_parent(path: &std::path::Path) -> Result<(), TransferRefusal> {
+    let folder = path.parent().ok_or(TransferRefusal::NoFolder)?;
+    match crate::state::plain_folder(folder) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(TransferRefusal::NotPlainFolder),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(TransferRefusal::NoFolder),
+        Err(_) => Err(TransferRefusal::Unreadable),
     }
-    match path.parent().map(std::fs::metadata).transpose() {
-        Ok(Some(meta)) if meta.is_dir() => None,
-        Ok(_) => Some(DownloadRefusal::NoFolder),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(DownloadRefusal::NoFolder),
-        Err(_) => Some(DownloadRefusal::Unreadable),
+}
+
+pub(super) fn check_upload(path: &std::path::Path) -> Result<(), TransferRefusal> {
+    check_parent(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        _ => Err(TransferRefusal::NotPlainFile),
+    }
+}
+
+fn check_download(path: &std::path::Path) -> Result<(), TransferRefusal> {
+    check_parent(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(TransferRefusal::Taken),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(TransferRefusal::Unreadable),
     }
 }
 

@@ -250,8 +250,8 @@ fn same_folder(stored: Option<&Path>, picked: &Path) -> bool {
     let Some(stored) = stored else {
         return false;
     };
-    let kept = comparable(stored);
-    let chosen = comparable(picked);
+    let kept = comparable_for(stored, cfg!(windows));
+    let chosen = comparable_for(picked, cfg!(windows));
     if cfg!(windows) {
         kept.eq_ignore_ascii_case(&chosen)
     } else {
@@ -261,8 +261,16 @@ fn same_folder(stored: Option<&Path>, picked: &Path) -> bool {
 
 /// The bytes of `path` with exactly those spelling differences the filesystem
 /// itself ignores removed, and nothing else.
-fn comparable(path: &Path) -> Vec<u8> {
+fn comparable_for(path: &Path, windows: bool) -> Vec<u8> {
     let bytes = path.as_os_str().as_encoded_bytes();
+    if !windows {
+        // A backslash is part of the folder name on POSIX.
+        let end = bytes
+            .iter()
+            .rposition(|&b| b != b'/')
+            .map_or(bytes.len().min(1), |i| i + 1);
+        return bytes[..end].to_vec();
+    }
     let mut out = match bytes.strip_prefix(br"\\?\") {
         Some(rest)
             if rest
@@ -285,6 +293,22 @@ fn comparable(path: &Path) -> Vec<u8> {
         out.pop();
     }
     out
+}
+
+fn gateway_label(p: &ProfileMeta) -> String {
+    let last = format!("{} · {}@{}:{}", p.name, p.username, p.host, p.port);
+    match &p.gateway {
+        Some(first) => format!("{}@{}:{} → {last}", first.username, first.host, first.port),
+        None => last,
+    }
+}
+
+fn eligible_gateway(p: &ProfileMeta, exclude: Option<&str>) -> bool {
+    p.has_password
+        && Some(p.id.as_str()) != exclude
+        && p.gateway.as_ref().is_none_or(|first| {
+            p.protocol == Protocol::Ssh && first.via.is_none() && Some(first.id.as_str()) != exclude
+        })
 }
 
 pub(crate) struct ProfileForm {
@@ -568,9 +592,7 @@ impl ProfileForm {
                         if plan::shows(self.draft.protocol, plan::FormField::SshGateway) {
                             ui.label(t("SSH-шлюз", "SSH gateway"));
                             let direct = t("Напрямую", "Direct");
-                            let label = |p: &ProfileMeta| {
-                                format!("{} · {}@{}:{}", p.name, p.username, p.host, p.port)
-                            };
+                            let label = gateway_label;
                             let current = self
                                 .draft
                                 .gateway
@@ -591,9 +613,7 @@ impl ProfileForm {
                                     ui.selectable_value(&mut self.draft.gateway, None, direct);
                                     for p in profiles.iter().filter(|p| {
                                         p.protocol == Protocol::Ssh
-                                            && p.has_password
-                                            && p.gateway.is_none()
-                                            && Some(&p.id) != self.draft.id.as_ref()
+                                            && eligible_gateway(p, self.draft.id.as_deref())
                                     }) {
                                         ui.selectable_value(
                                             &mut self.draft.gateway,
@@ -1088,8 +1108,11 @@ impl ProfileForm {
         {
             let mut draft = self.draft.clone();
             draft.port = port.expect("validated port");
-            // Same parser as the filter, so what the user types is what the list matches.
-            draft.tags = crate::app::parse_tags(&self.tags_text);
+            // Stored tags can contain spaces or commas. Their display text is
+            // not reversible, so only parse it when the user changes the field.
+            if self.tags_text != draft.tags.join(", ") {
+                draft.tags = crate::app::parse_tags(&self.tags_text);
+            }
             for field in [
                 &mut draft.name,
                 &mut draft.folder,
@@ -1164,7 +1187,7 @@ impl ProfileForm {
 /// every profile untouched.
 pub(crate) struct GroupEditForm {
     drafts: Vec<ProfileDraft>,
-    names: Vec<String>,
+    saved_passwords: Vec<bool>,
     folder: String,
     tags: String,
     port: String,
@@ -1173,7 +1196,17 @@ pub(crate) struct GroupEditForm {
     gateways: Vec<(String, Box<portico_model::GatewayRef>, String)>,
     gateway: Option<String>,
     mixed: bool,
-    error: Option<plan::GroupEditError>,
+    preview: Option<Result<GroupPreview, plan::GroupEditError>>,
+    refused: bool,
+}
+
+#[derive(Default)]
+struct GroupPreview {
+    changed: Vec<ProfileDraft>,
+    folders: usize,
+    tags: usize,
+    ports: usize,
+    gateways: usize,
 }
 
 fn draft_of(p: &ProfileMeta) -> ProfileDraft {
@@ -1198,14 +1231,15 @@ impl GroupEditForm {
         let Some(first) = selected.first() else {
             return Self {
                 drafts: Vec::new(),
-                names: Vec::new(),
+                saved_passwords: Vec::new(),
                 folder: String::new(),
                 tags: String::new(),
                 port: String::new(),
                 gateways: Vec::new(),
                 gateway: None,
                 mixed: false,
-                error: Some(plan::GroupEditError::Empty),
+                preview: None,
+                refused: false,
             };
         };
         let mixed = selected.iter().any(|p| p.protocol != first.protocol);
@@ -1218,21 +1252,22 @@ impl GroupEditForm {
             all.iter()
                 .filter(|p| {
                     p.protocol == uniform
-                        && p.has_password
-                        && p.gateway.is_none()
-                        && !selected.iter().any(|s| s.id == p.id)
+                        && eligible_gateway(p, None)
+                        && !selected.iter().any(|s| {
+                            s.id == p.id || p.gateway.as_ref().is_some_and(|first| first.id == s.id)
+                        })
                 })
                 .map(|p| {
                     (
                         p.id.clone(),
                         portico_model::GatewayRef::from_profile(p),
-                        format!("{} · {}@{}:{}", p.name, p.username, p.host, p.port),
+                        gateway_label(p),
                     )
                 })
                 .collect()
         };
         Self {
-            names: selected.iter().map(|p| p.name.clone()).collect(),
+            saved_passwords: selected.iter().map(|p| p.has_password).collect(),
             drafts: selected.iter().map(draft_of).collect(),
             folder: String::new(),
             tags: String::new(),
@@ -1240,7 +1275,8 @@ impl GroupEditForm {
             gateways,
             gateway: None,
             mixed,
-            error: None,
+            preview: None,
+            refused: false,
         }
     }
 
@@ -1259,8 +1295,21 @@ impl GroupEditForm {
             .as_ref()
             .and_then(|id| self.gateways.iter().find(|(gid, _, _)| gid == id))
             .map(|(_, reference, _)| reference.clone());
+        // Match the store's folder spelling before counting changes.
+        let folder = self.folder.trim();
+        let parts: Vec<_> = folder
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if folder.chars().count() > 2048
+            || parts.len() > 32
+            || (!folder.is_empty() && parts.is_empty())
+            || parts.iter().any(|s| !folder_segment_ok(s))
+        {
+            return Err(plan::GroupEditError::InvalidFolder);
+        }
         Ok(plan::GroupPatch {
-            folder: Some(self.folder.clone()),
+            folder: Some(parts.join("/")),
             tags_add: crate::app::parse_tags(&self.tags),
             port,
             gateway,
@@ -1272,8 +1321,43 @@ impl GroupEditForm {
         plan::apply_group(&self.drafts, &self.patch()?)
     }
 
+    fn build_preview(&self) -> Result<GroupPreview, plan::GroupEditError> {
+        let mut preview = GroupPreview::default();
+        for ((old, saved), new) in self
+            .drafts
+            .iter()
+            .zip(&self.saved_passwords)
+            .zip(self.plan()?)
+        {
+            if *old == new {
+                continue;
+            }
+            // Store::save_profiles keeps credentials bound to the old destination.
+            if *saved && (old.port != new.port || old.gateway != new.gateway) {
+                return Err(plan::GroupEditError::ConsentRequired);
+            }
+            preview.folders += usize::from(old.folder != new.folder);
+            preview.tags += usize::from(old.tags != new.tags);
+            preview.ports += usize::from(old.port != new.port);
+            preview.gateways += usize::from(old.gateway != new.gateway);
+            preview.changed.push(new);
+        }
+        Ok(preview)
+    }
+
+    pub(crate) fn send_refused(&mut self) {
+        self.refused = true;
+    }
+
     fn error_text(err: plan::GroupEditError, lang: Language) -> &'static str {
         match err {
+            plan::GroupEditError::InvalidFolder => {
+                lang.text("Проверьте путь папки.", "Check the folder path.")
+            }
+            plan::GroupEditError::ConsentRequired => lang.text(
+                "Меняйте порт или шлюз профиля с сохранённым паролем отдельно.",
+                "Edit the port or gateway separately for a profile with a saved password.",
+            ),
             plan::GroupEditError::Empty => {
                 lang.text("Ни одна сессия не выбрана.", "No session is selected.")
             }
@@ -1293,6 +1377,7 @@ impl GroupEditForm {
         self.folder = folder.to_owned();
         self.tags = tags.to_owned();
         self.port = port.to_owned();
+        self.preview = None;
     }
 
     #[cfg(test)]
@@ -1307,6 +1392,7 @@ impl GroupEditForm {
             return false;
         };
         self.gateway = Some(id.clone());
+        self.preview = None;
         true
     }
 
@@ -1318,42 +1404,50 @@ impl GroupEditForm {
             self.drafts.len()
         ));
         let shown = self
-            .names
+            .drafts
             .iter()
             .take(6)
-            .cloned()
+            .map(|p| p.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         ui.label(shown);
-        if self.names.len() > 6 {
-            ui.small(format!("{} +{}", t("и ещё", "and"), self.names.len() - 6));
+        if self.drafts.len() > 6 {
+            ui.small(format!("{} +{}", t("и ещё", "and"), self.drafts.len() - 6));
         }
         ui.small(t(
-            "Пустое поле не меняет значение. Пароли и адреса не затрагиваются.",
-            "An empty field keeps the current value. Passwords and endpoints are untouched.",
+            "Пустое поле не меняет значение. Пароли и адреса узлов не затрагиваются.",
+            "Empty fields keep current values. Passwords and host names are untouched.",
         ));
         if self.mixed {
             ui.small(t(
-                "Выбраны разные протоколы: шлюз и порт применяются ко всем выбранным.",
-                "Different protocols are selected: gateway and port apply to every selected entry.",
+                "Разные протоколы: порт общий, выбор шлюза недоступен.",
+                "Mixed protocols: the port applies to all, the gateway cannot be changed.",
             ));
         }
+        let mut edited = false;
+        let previous_gateway = self.gateway.clone();
         egui::Grid::new("group-edit-fields")
             .num_columns(2)
             .spacing([14.0, 8.0])
             .show(ui, |ui| {
-                field(ui, t("Папка", "Folder"), &mut self.folder).on_hover_text(t(
-                    "Пусто — оставить прежнюю",
-                    "Empty keeps the current folder",
-                ));
-                field(ui, t("Добавить метки", "Add tags"), &mut self.tags).on_hover_text(t(
-                    "Через запятую или пробел; добавляются к существующим",
-                    "Comma or space separated; added to the existing tags",
-                ));
-                field(ui, t("Порт", "Port"), &mut self.port).on_hover_text(t(
-                    "Пусто — оставить прежний",
-                    "Empty keeps the current port",
-                ));
+                edited |= field(ui, t("Папка", "Folder"), &mut self.folder)
+                    .on_hover_text(t(
+                        "Пусто — оставить прежнюю",
+                        "Empty keeps the current folder",
+                    ))
+                    .changed();
+                edited |= field(ui, t("Добавить метки", "Add tags"), &mut self.tags)
+                    .on_hover_text(t(
+                        "Через запятую или пробел; добавляются к существующим",
+                        "Comma or space separated; added to the existing tags",
+                    ))
+                    .changed();
+                edited |= field(ui, t("Порт", "Port"), &mut self.port)
+                    .on_hover_text(t(
+                        "Пусто — оставить прежний",
+                        "Empty keeps the current port",
+                    ))
+                    .changed();
                 if !self.gateways.is_empty() {
                     ui.label(t("Шлюз", "Gateway"));
                     let direct = t("Не менять", "Leave unchanged");
@@ -1382,30 +1476,58 @@ impl GroupEditForm {
                     ui.end_row();
                 }
             });
-        if let Some(err) = self.error {
-            warning(ui, Self::error_text(err, lang));
+        // Derive the preview after all controls, including edits in the Apply frame.
+        // Idle repaints reuse it; submission moves this exact vector into the queue.
+        if edited || previous_gateway != self.gateway || self.preview.is_none() {
+            self.preview = Some(self.build_preview());
         }
-        let dirty = !self.folder.trim().is_empty()
-            || !self.tags.trim().is_empty()
-            || !self.port.trim().is_empty()
-            || self.gateway.is_some();
-        if !dirty {
-            ui.small(t(
-                "Заполните хотя бы одно поле.",
-                "Fill in at least one field.",
-            ));
+        if self.refused {
+            warning(
+                ui,
+                t(
+                    "Изменения не отправлены. Повторите попытку.",
+                    "Changes not sent. Please retry.",
+                ),
+            );
         }
-        if ui
-            .add_enabled(dirty, Button::new(t("Применить", "Apply")))
-            .clicked()
-        {
-            match self.plan() {
-                Ok(drafts) => return Some(Command::SaveGroup { drafts }),
-                Err(err) => {
-                    self.error = Some(err);
-                    return None;
-                }
+        let enabled = match self.preview.as_ref()? {
+            Err(err) => {
+                warning(ui, Self::error_text(*err, lang));
+                false
             }
+            Ok(p) if p.changed.is_empty() => {
+                ui.label(t("Нет изменений", "No changes"));
+                false
+            }
+            Ok(p) => {
+                ui.strong(format!(
+                    "{}: {} {} {}",
+                    t("Изменятся профили", "Profiles to change"),
+                    p.changed.len(),
+                    t("из", "of"),
+                    self.drafts.len()
+                ));
+                ui.label(format!(
+                    "{}: {} · {}: {} · {}: {} · {}: {}",
+                    t("Папка", "Folder"),
+                    p.folders,
+                    t("Метки", "Tags"),
+                    p.tags,
+                    t("Порт", "Port"),
+                    p.ports,
+                    t("Шлюз", "Gateway"),
+                    p.gateways
+                ));
+                true
+            }
+        };
+        if ui
+            .add_enabled(enabled, Button::new(t("Применить", "Apply")))
+            .clicked()
+            && enabled
+        {
+            let drafts = self.preview.take()?.ok()?.changed;
+            return Some(Command::SaveGroup { drafts });
         }
         None
     }
@@ -1582,6 +1704,10 @@ pub(crate) enum Dialog {
         name: String,
     },
     Folder(String),
+    FolderTags {
+        path: String,
+        text: String,
+    },
     /// Rename only the last segment; children and sessions move with the folder.
     RenameFolder {
         path: String,
@@ -1592,6 +1718,10 @@ pub(crate) enum Dialog {
         path: String,
     },
     Telnet(ProfileMeta),
+    RestoredTelnet {
+        pane: portico_model::PaneId,
+        profile: ProfileMeta,
+    },
     DeleteRemote {
         pane: u64,
         dir: String,
@@ -1881,20 +2011,23 @@ pub(crate) fn settings_ui(ui: &mut egui::Ui, form: &mut Settings, lang: Language
         DialogAction::Stay
     }
 }
+/// `file_name` ignores trailing separators and `/.`. Require the actual
+/// spelling to end in that name, without lossy conversion of native paths.
+pub(crate) fn has_file_leaf(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        path.as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    })
+}
+
 pub(crate) fn valid_local(path: &str) -> Option<PathBuf> {
-    // Check the literal suffix before Path normalises a trailing slash or /.
     // Never trim a typed filename into a different document.
-    if path.chars().any(char::is_control)
-        || path.ends_with(std::path::is_separator)
-        || path
-            .strip_suffix('.')
-            .is_some_and(|s| s.ends_with(std::path::is_separator))
-        || crate::state::has_windows_path_alias(path)
-    {
+    if path.chars().any(char::is_control) || crate::state::has_windows_path_alias(path) {
         return None;
     }
     let p = PathBuf::from(path);
-    (p.is_absolute() && p.file_name().is_some()).then_some(p)
+    (p.is_absolute() && has_file_leaf(&p)).then_some(p)
 }
 /// A folder the grant page may redirect, typed by hand. The system dialog
 /// already answers with a drive root for a folder, so a root typed by hand has
@@ -2340,18 +2473,42 @@ mod rdp_share_page_tests {
     /// The comparison itself, on the spellings a folder dialog and the store
     /// can disagree about — and only on those.
     #[test]
+    fn folder_spelling_respects_the_platform_separator() {
+        let plain = Path::new("/data/work");
+        let literal = Path::new(r"/data/work\");
+        assert_ne!(comparable_for(plain, false), comparable_for(literal, false));
+        assert_eq!(
+            comparable_for(plain, false),
+            comparable_for(Path::new("/data/work///"), false)
+        );
+        assert_eq!(
+            comparable_for(Path::new(r"/data/work\/"), false),
+            br"/data/work\"
+        );
+        assert_eq!(comparable_for(Path::new("/"), false), b"/");
+        assert_eq!(comparable_for(plain, true), comparable_for(literal, true));
+        assert_eq!(same_folder(Some(plain), literal), cfg!(windows));
+    }
+
+    #[test]
     fn one_folder_has_one_spelling_on_the_page() {
         let verbatim = Path::new(r"\\?\C:\Work\");
-        assert!(same_folder(Some(verbatim), Path::new(r"\\?\C:\Work")));
+        assert_eq!(
+            same_folder(Some(verbatim), Path::new(r"\\?\C:\Work")),
+            cfg!(windows)
+        );
         assert_eq!(
             same_folder(Some(verbatim), Path::new(r"C:\work")),
             cfg!(windows),
             "case is ignored only where the filesystem ignores it"
         );
-        assert!(same_folder(
-            Some(Path::new(r"\\?\UNC\Server\Share\")),
-            Path::new(r"\\Server\Share")
-        ));
+        assert_eq!(
+            same_folder(
+                Some(Path::new(r"\\?\UNC\Server\Share\")),
+                Path::new(r"\\Server\Share")
+            ),
+            cfg!(windows)
+        );
         assert!(!same_folder(
             Some(Path::new(r"C:\Work")),
             Path::new(r"C:\Work2")

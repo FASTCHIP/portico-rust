@@ -309,7 +309,18 @@ fn configuration(
     let (width, height) = resolution.size();
     Config {
         desktop_size: DesktopSize { width, height },
-        monitor_layout: None,
+        // GCC uses inclusive edges. Advertise the profile's one virtual screen,
+        // never the host's monitors. The connector gates this block on the
+        // server's EXTENDED_CLIENT_DATA_SUPPORTED flag, also on reconnect.
+        monitor_layout: Some(ironrdp_pdu::gcc::ClientMonitorData {
+            monitors: vec![ironrdp_pdu::gcc::Monitor {
+                left: 0,
+                top: 0,
+                right: i32::from(width) - 1,
+                bottom: i32::from(height) - 1,
+                flags: ironrdp_pdu::gcc::MonitorFlags::PRIMARY,
+            }],
+        }),
         desktop_scale_factor: 0,
         desktop_physical_size: None,
         desktop_orientation: None,
@@ -403,6 +414,14 @@ mod tests {
         for r in portico_model::rdp::Resolution::ALL {
             let c = configuration(r, Default::default());
             assert_eq!((c.desktop_size.width, c.desktop_size.height), r.size());
+            let (width, height) = r.size();
+            let layout = c.monitor_layout.expect("missing GCC client monitor data");
+            assert_eq!(layout.monitors.len(), 1);
+            let primary = &layout.monitors[0];
+            assert_eq!(primary.flags, ironrdp_pdu::gcc::MonitorFlags::PRIMARY);
+            assert_eq!((primary.left, primary.top), (0, 0));
+            assert_eq!(primary.right, i32::from(width) - 1);
+            assert_eq!(primary.bottom, i32::from(height) - 1);
             assert!(c.enable_credssp && !c.enable_standard_rdp_security);
         }
     }
@@ -412,7 +431,9 @@ mod tests {
         assert!(c.enable_credssp && c.enable_tls);
         assert!(!c.enable_standard_rdp_security && !c.autologon);
         assert!(!c.enable_audio_playback && !c.enable_audio_capture);
-        assert!(c.monitor_layout.is_none() && c.monitor_extended_layout.is_none());
+        assert_eq!(c.monitor_layout.unwrap().monitors.len(), 1);
+        assert!(c.monitor_extended_layout.is_none());
+        assert!(c.desktop_physical_size.is_none());
         assert!(!c.remote_application_mode);
         assert_eq!(
             c.platform,

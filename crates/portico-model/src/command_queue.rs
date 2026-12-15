@@ -92,6 +92,7 @@ pub fn opening(c: &Command) -> Option<PaneId> {
         Command::OpenLocal { pane, .. }
         | Command::Connect { pane, .. }
         | Command::ConnectChecked { pane, .. }
+        | Command::ConnectAgent { pane, .. }
         | Command::ConnectInteractive { pane, .. } => Some(*pane),
         _ => None,
     }

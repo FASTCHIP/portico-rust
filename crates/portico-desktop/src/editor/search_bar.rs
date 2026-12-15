@@ -144,9 +144,26 @@ impl Search {
         let t = |ru, en| l.text(ru, en);
         let find = body.with("find");
         let replace = body.with("replace");
-        let focused = ui.memory(|m| m.focused());
-        let in_find = focused == Some(find);
-        let in_replace = focused == Some(replace);
+        // egui clears focus at the start of a plain Escape frame. Only
+        // reclaim events for the field that actually owned the previous frame.
+        let (focused, last_field) = ui.memory(|m| {
+            (
+                m.focused(),
+                [find, replace]
+                    .into_iter()
+                    .find(|&id| m.had_focus_last_frame(id)),
+            )
+        });
+        let dismissed = focused.is_none()
+            && last_field.is_some()
+            && ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. }
+                        if *modifiers == Modifiers::NONE)
+                })
+            });
+        let in_find = focused == Some(find) || (dismissed && last_field == Some(find));
+        let in_replace = focused == Some(replace) || (dismissed && last_field == Some(replace));
         let own = native
             || in_find
             || in_replace
@@ -159,27 +176,57 @@ impl Search {
         let mut focus = None;
         if own {
             ui.input_mut(|input| {
-                if input.consume_key(Modifiers::COMMAND, Key::F) {
-                    focus = Some(find);
-                }
-                if input.consume_key(Modifiers::COMMAND, Key::H) {
-                    focus = Some(replace);
-                }
-                back = input.consume_key(Modifiers::SHIFT, Key::F3);
-                forward = input.consume_key(Modifiers::NONE, Key::F3);
-                if in_find || in_replace {
-                    if input.consume_key(Modifiers::SHIFT, Key::Enter) {
+                let mut replace_one = false;
+                input.events.retain(|event| {
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    if matches!(key, Key::F | Key::H) && modifiers.matches_exact(Modifiers::COMMAND)
+                    {
+                        // Consume repeats without reselecting text. Replace wins a simultaneous pair.
+                        if !repeat && (*key == Key::H || focus.is_none()) {
+                            focus = Some(if *key == Key::H { replace } else { find });
+                        }
+                        return false;
+                    }
+                    // TextEdit maps even Ctrl+Alt+H and Ctrl+Shift+H to Backspace.
+                    if *key == Key::H
+                        && modifiers.ctrl
+                        && (focused == Some(body) || in_find || in_replace)
+                    {
+                        return false;
+                    }
+                    let enter = *key == Key::Enter && (in_find || in_replace);
+                    if !enter && *key != Key::F3 {
+                        return true;
+                    }
+                    if modifiers.matches_exact(Modifiers::SHIFT) {
                         back = true;
-                    } else if input.consume_key(Modifiers::NONE, Key::Enter) {
-                        if in_replace {
-                            change = Some(Update::One);
+                    } else if modifiers.matches_exact(Modifiers::NONE) {
+                        if enter && in_replace {
+                            replace_one |= !repeat;
                         } else {
                             forward = true;
                         }
+                    } else {
+                        // A single-line field would surrender focus on Alt+Enter.
+                        return !enter || !modifiers.alt || modifiers.ctrl || modifiers.command;
                     }
-                    if input.consume_key(Modifiers::NONE, Key::Escape) {
-                        focus = Some(body);
-                    }
+                    false
+                });
+                // Dismissal or a focus shortcut wins in either event order.
+                if (in_find || in_replace) && input.consume_key(Modifiers::NONE, Key::Escape) {
+                    focus = Some(body);
+                }
+                if replace_one && focus.is_none() && !back && !forward {
+                    change = Some(Update::One);
                 }
             });
         }
@@ -232,8 +279,12 @@ impl Search {
             let next = ui
                 .button("↓")
                 .on_hover_text(t("Далее · F3 или Enter", "Next · F3 or Enter"));
-            back |= prev.clicked();
-            forward |= next.clicked();
+            let (prev, next) = (prev.clicked(), next.clicked());
+            if prev || next {
+                // Don't apply a pending Enter to the newly selected match.
+                change = None;
+                (back, forward) = (prev, next);
+            }
             changed |= ui
                 .toggle_value(&mut self.query.case_sensitive, "Aa")
                 .on_hover_text(t("Учитывать регистр", "Match case"))
@@ -265,7 +316,7 @@ impl Search {
             } else if self.stale {
                 self.refresh(text, self.hit().map_or(0, |h| h.0), false);
             }
-            if back || forward {
+            if back != forward {
                 self.move_by(back);
             }
             if !self.query.text.is_empty()

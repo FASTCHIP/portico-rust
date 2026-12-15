@@ -58,12 +58,7 @@ fn frame(ctx: &Context, ed: &mut Editor, events: Vec<Event>, w: f32) -> Vec<(Str
     labels
 }
 fn ctrl(ctx: &Context, ed: &mut Editor, k: Key) {
-    frame(
-        ctx,
-        ed,
-        vec![key(k, Modifiers::CTRL | Modifiers::COMMAND)],
-        840.,
-    );
+    search_press(ctx, ed, k, Modifiers::CTRL | Modifiers::COMMAND);
 }
 fn type_text(ctx: &Context, ed: &mut Editor, t: &str) {
     frame(ctx, ed, vec![Event::Text(t.into())], 840.);
@@ -170,6 +165,241 @@ fn navigation_selects_cyrillic_in_real_text_edit_and_wraps() {
     assert_eq!(selected(&ed), "ёЖ");
     assert!(!ed.dirty);
 }
+
+fn search_press(ctx: &Context, ed: &mut Editor, k: Key, mods: Modifiers) {
+    let mut up = key(k, mods);
+    frame(ctx, ed, vec![up.clone()], 840.);
+    if let Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    frame(ctx, ed, vec![up], 840.);
+}
+
+#[test]
+fn search_shortcuts_leave_modified_keys_in_the_document() {
+    let command = Modifiers::CTRL | Modifiers::COMMAND;
+    for k in [Key::F, Key::H] {
+        let ctx = Context::default();
+        let mut ed = opened("draft");
+        let body = egui::Id::new(("sftp-document-body", ed.pane, ed.doc));
+        frame(&ctx, &mut ed, vec![], 840.);
+        ctx.memory_mut(|m| m.request_focus(body));
+        for extra in [Modifiers::ALT, Modifiers::SHIFT] {
+            search_press(&ctx, &mut ed, k, command | extra);
+            assert!(ctx.memory(|m| m.has_focus(body)), "{k:?} {extra:?}");
+            assert_eq!(
+                ed.draft.as_ref().unwrap().body.as_str(),
+                "draft",
+                "{k:?} {extra:?}"
+            );
+            assert!(!ed.dirty, "{k:?} {extra:?}");
+        }
+        search_press(&ctx, &mut ed, k, command);
+        let field = body.with(if k == Key::F { "find" } else { "replace" });
+        assert!(ctx.memory(|m| m.has_focus(field)));
+        assert!(!ed.dirty);
+    }
+}
+
+#[test]
+fn search_shortcuts_held_key_does_not_reselect_typed_text() {
+    for k in [Key::F, Key::H] {
+        let ctx = Context::default();
+        let mut ed = opened("ab");
+        frame(&ctx, &mut ed, vec![], 840.);
+        let down = key(k, Modifiers::CTRL | Modifiers::COMMAND);
+        frame(&ctx, &mut ed, vec![down.clone()], 840.);
+        type_text(&ctx, &mut ed, "a");
+        frame(&ctx, &mut ed, vec![down], 840.);
+        type_text(&ctx, &mut ed, "b");
+        search_press(
+            &ctx,
+            &mut ed,
+            Key::H,
+            Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT,
+        );
+        if k == Key::F {
+            assert_eq!(ed.search.hit(), Some((0, 2)));
+        } else {
+            ctrl(&ctx, &mut ed, Key::F);
+            type_text(&ctx, &mut ed, "b");
+            click(&ctx, &mut ed, "one");
+            assert_eq!(ed.draft.as_ref().unwrap().body.as_str(), "aab");
+        }
+    }
+}
+
+#[test]
+fn search_exact_navigation_ignores_alt_and_wraps_in_both_directions() {
+    for k in [Key::F3, Key::Enter] {
+        let ctx = Context::default();
+        let mut ed = opened("A a A");
+        frame(&ctx, &mut ed, vec![], 840.);
+        ctrl(&ctx, &mut ed, Key::F);
+        type_text(&ctx, &mut ed, "a");
+        assert_eq!(ed.search.hit(), Some((0, 1)));
+        for (mods, start) in [
+            (Modifiers::ALT, 0),
+            (Modifiers::ALT | Modifiers::SHIFT, 0),
+            (Modifiers::SHIFT, 4),
+            (Modifiers::NONE, 0),
+            (Modifiers::NONE, 2),
+        ] {
+            search_press(&ctx, &mut ed, k, mods);
+            assert_eq!(ed.search.hit(), Some((start, start + 1)), "{k:?} {mods:?}");
+            assert!(!ed.dirty);
+        }
+    }
+}
+
+#[test]
+fn search_click_wins_over_opposing_f3_and_mixed_keys_stay_put() {
+    let ctx = Context::default();
+    let mut ed = opened("a a a");
+    frame(&ctx, &mut ed, vec![], 840.);
+    ctrl(&ctx, &mut ed, Key::F);
+    type_text(&ctx, &mut ed, "a");
+    for (arrow, mods, start) in [("↓", Modifiers::SHIFT, 2), ("↑", Modifiers::NONE, 0)] {
+        let labels = frame(&ctx, &mut ed, vec![], 840.);
+        let pos = labels.iter().find(|(t, _)| t == arrow).unwrap().1.center();
+        for pressed in [true, false] {
+            let mut events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            if !pressed {
+                events.push(key(Key::F3, mods));
+            }
+            frame(&ctx, &mut ed, events, 840.);
+        }
+        assert_eq!(ed.search.hit(), Some((start, start + 1)), "{arrow}");
+    }
+    for mods in [
+        [Modifiers::NONE, Modifiers::SHIFT],
+        [Modifiers::SHIFT, Modifiers::NONE],
+    ] {
+        frame(&ctx, &mut ed, mods.map(|m| key(Key::F3, m)).to_vec(), 840.);
+        assert_eq!(ed.search.hit(), Some((0, 1)));
+    }
+    assert!(!ed.dirty);
+    assert_eq!(ed.draft.as_ref().unwrap().body.as_str(), "a a a");
+}
+
+#[test]
+fn search_click_skips_simultaneous_keyboard_replacement() {
+    let ctx = Context::default();
+    let mut ed = opened("a a a");
+    frame(&ctx, &mut ed, vec![], 840.);
+    ctrl(&ctx, &mut ed, Key::F);
+    type_text(&ctx, &mut ed, "a");
+    ctrl(&ctx, &mut ed, Key::H);
+    type_text(&ctx, &mut ed, "x");
+    let labels = frame(&ctx, &mut ed, vec![], 840.);
+    let pos = labels.iter().find(|(t, _)| t == "↓").unwrap().1.center();
+    frame(&ctx, &mut ed, vec![Event::PointerMoved(pos)], 840.);
+    let replace = egui::Id::new(("sftp-document-body", ed.pane, ed.doc)).with("replace");
+    assert!(ctx.memory(|m| m.has_focus(replace)));
+    let click = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &ctx,
+        &mut ed,
+        vec![key(Key::Enter, Modifiers::NONE), click(true), click(false)],
+        840.,
+    );
+    assert_eq!(ed.draft.as_ref().unwrap().body.as_str(), "a a a");
+    assert!(!ed.dirty);
+    assert_eq!(ed.search.hit(), Some((2, 3)));
+}
+
+#[test]
+fn search_focus_wins_over_replace_enter_in_either_order() {
+    for k in [Key::F, Key::H, Key::Escape] {
+        for reverse in [false, true] {
+            let ctx = Context::default();
+            let mut ed = opened("cat cat");
+            frame(&ctx, &mut ed, vec![], 840.);
+            ctrl(&ctx, &mut ed, Key::F);
+            type_text(&ctx, &mut ed, "cat");
+            ctrl(&ctx, &mut ed, Key::H);
+            type_text(&ctx, &mut ed, "dog");
+            let body = egui::Id::new(("sftp-document-body", ed.pane, ed.doc));
+            assert!(ctx.memory(|m| m.has_focus(body.with("replace"))));
+            let mut events = vec![
+                key(
+                    k,
+                    if k == Key::Escape {
+                        Modifiers::NONE
+                    } else {
+                        Modifiers::CTRL | Modifiers::COMMAND
+                    },
+                ),
+                key(Key::Enter, Modifiers::NONE),
+            ];
+            if reverse {
+                events.reverse();
+            }
+            frame(&ctx, &mut ed, events.clone(), 840.);
+            for e in &mut events {
+                if let Event::Key { pressed, .. } = e {
+                    *pressed = false;
+                }
+            }
+            frame(&ctx, &mut ed, events, 840.);
+            let field = match k {
+                Key::Escape => body,
+                Key::F => body.with("find"),
+                _ => body.with("replace"),
+            };
+            assert_eq!(
+                ed.draft.as_ref().unwrap().body.as_str(),
+                "cat cat",
+                "{k:?} {reverse}"
+            );
+            assert_eq!(ctx.memory(|m| m.focused()), Some(field), "{k:?} {reverse}");
+            assert!(!ed.dirty);
+            ctrl(&ctx, &mut ed, Key::H);
+            search_press(&ctx, &mut ed, Key::Enter, Modifiers::NONE);
+            assert_eq!(ed.draft.as_ref().unwrap().body.as_str(), "dog cat");
+            assert!(ed.dirty);
+        }
+    }
+}
+
+#[test]
+fn search_exact_replacement_requires_a_fresh_plain_enter() {
+    let ctx = Context::default();
+    let mut ed = opened("a a a");
+    frame(&ctx, &mut ed, vec![], 840.);
+    ctrl(&ctx, &mut ed, Key::F);
+    type_text(&ctx, &mut ed, "a");
+    ctrl(&ctx, &mut ed, Key::H);
+    type_text(&ctx, &mut ed, "x");
+    let replace = egui::Id::new(("sftp-document-body", ed.pane, ed.doc)).with("replace");
+    assert!(ctx.memory(|m| m.has_focus(replace)));
+    search_press(&ctx, &mut ed, Key::Enter, Modifiers::ALT);
+    assert_eq!(ed.draft.as_ref().unwrap().body.as_str(), "a a a");
+    assert!(!ed.dirty);
+    search_press(&ctx, &mut ed, Key::Enter, Modifiers::SHIFT);
+    assert_eq!(ed.search.hit(), Some((4, 5)));
+    assert!(!ed.dirty);
+    for _ in 0..2 {
+        assert!(ctx.memory(|m| m.has_focus(replace)));
+        frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)], 840.);
+        assert_eq!(ed.draft.as_ref().unwrap().body.as_str(), "a a x");
+        assert!(ed.dirty);
+    }
+}
+
 #[test]
 fn late_check_does_not_apply_old_ranges_to_equal_length_edits() {
     for action in ["type", "one", "all", "undo"] {

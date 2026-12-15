@@ -165,7 +165,7 @@ pub(crate) struct LocalPane {
 
 // Check the directory itself even when the typed path ends with a separator
 // or `/.`. On Windows a junction can look like an ordinary directory.
-fn plain_folder(folder: &Path) -> std::io::Result<bool> {
+pub(crate) fn plain_folder(folder: &Path) -> std::io::Result<bool> {
     let meta = fs::symlink_metadata(folder.components().as_path())?;
     #[cfg(windows)]
     {
@@ -176,6 +176,27 @@ fn plain_folder(folder: &Path) -> std::io::Result<bool> {
         }
     }
     Ok(meta.is_dir())
+}
+
+#[cfg(all(test, any(unix, windows)))]
+pub(crate) fn linked_test_folder(root: &Path) -> PathBuf {
+    let target = root.join("other");
+    let link = root.join("listed");
+    fs::create_dir(&target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .current_dir(root)
+            .args(["/d", "/c", "mklink", "/j", "listed", "other"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(link.canonicalize().unwrap(), target.canonicalize().unwrap());
+    link
 }
 
 impl LocalPane {
@@ -411,9 +432,7 @@ mod tests {
         let folder = root.path().join("listed");
         let other = root.path().join("other");
         fs::create_dir(&folder).unwrap();
-        fs::create_dir(&other).unwrap();
         fs::write(folder.join("row"), b"listed").unwrap();
-        fs::write(other.join("row"), b"other").unwrap();
         let mut pane = LocalPane::default();
         let address = format!("{}/", folder.display());
         assert!(pane.open(&address, Language::En));
@@ -421,18 +440,8 @@ mod tests {
         assert_eq!(pane.selected_file(), Some(folder.join("row")));
         assert_eq!(pane.save_target("new"), Some(folder.join("new")));
         fs::rename(&folder, root.path().join("old")).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&other, &folder).unwrap();
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd.exe")
-                .current_dir(root.path())
-                .args(["/d", "/c", "mklink", "/j", "listed", "other"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        assert_eq!(linked_test_folder(root.path()), folder);
+        fs::write(other.join("row"), b"other").unwrap();
         assert_eq!(fs::read(folder.join("row")).unwrap(), b"other");
         assert_eq!(pane.selected_file(), None);
         assert_eq!(pane.save_target("new"), None);

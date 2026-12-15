@@ -357,6 +357,15 @@ impl Capture {
     }
 
     fn event(&mut self, rect: Rect, size: (u16, u16), event: &Event, out: &mut Vec<Input>) {
+        // Never clamp a missing coordinate to an arbitrary remote pixel.
+        let event = match event {
+            Event::PointerMoved(pos) | Event::PointerButton { pos, .. }
+                if !pos.x.is_finite() || !pos.y.is_finite() =>
+            {
+                &Event::PointerGone
+            }
+            other => other,
+        };
         match *event {
             Event::PointerMoved(pos) => {
                 self.pointer = Some(pos);
@@ -440,10 +449,11 @@ impl Capture {
                     };
                     // egui follows the content; RDP's positive horizontal wheel is rightward.
                     for (horizontal, amount) in [(false, delta.y), (true, -delta.x)] {
+                        let remainder = &mut self.wheel_remainder[usize::from(horizontal)];
                         if !amount.is_finite() {
+                            *remainder = 0.;
                             continue;
                         }
-                        let remainder = &mut self.wheel_remainder[usize::from(horizontal)];
                         let units = (factor * amount + *remainder).clamp(-1920., 1920.);
                         let mut remaining = units as i16;
                         *remainder = units.fract();
@@ -475,7 +485,8 @@ impl Capture {
                 modifiers,
             } if self.active => {
                 self.sync_modifiers(modifiers, out);
-                if let Some(scan) = physical_key.and_then(scancode).or_else(|| scancode(key)) {
+                // An unsupported physical key must not release a different held key.
+                if let Some(scan) = scancode(physical_key.unwrap_or(key)) {
                     let send = if pressed {
                         if repeat {
                             self.keys.contains(&scan)
@@ -650,6 +661,54 @@ fn scancode(key: Key) -> Option<(u8, bool)> {
 mod tests {
     use super::*;
     use crate::rdp_resize::Decision;
+
+    #[test]
+    fn physical_identity_unsupported_keys_do_not_repeat_or_release_a_held_key() {
+        let mut capture = Capture {
+            active: true,
+            ..Default::default()
+        };
+        let a = scancode(Key::A).unwrap();
+        assert!(scancode(Key::F13).is_none());
+        for (physical_key, key, pressed, repeat, emit, held) in [
+            (Some(Key::A), Key::A, true, false, true, true),
+            (Some(Key::F13), Key::A, true, false, false, true),
+            (Some(Key::F13), Key::A, true, true, false, true),
+            (Some(Key::F13), Key::A, false, false, false, true),
+            (Some(Key::A), Key::A, true, true, true, true),
+            (Some(Key::A), Key::A, false, false, true, false),
+            (Some(Key::F13), Key::A, true, false, false, false),
+            (Some(Key::A), Key::B, true, false, true, true),
+            (Some(Key::A), Key::B, false, false, true, false),
+            (None, Key::A, true, false, true, true),
+            (None, Key::A, false, false, true, false),
+        ] {
+            let mut out = vec![];
+            let event = Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat,
+                modifiers: Modifiers::NONE,
+            };
+            capture.event(Rect::NOTHING, (8, 8), &event, &mut out);
+            let expected = Input::Key {
+                code: a.0,
+                extended: a.1,
+                down: pressed,
+            };
+            assert!(
+                if emit {
+                    out == [expected]
+                } else {
+                    out.is_empty()
+                },
+                "{event:?}"
+            );
+            assert_eq!(capture.keys.contains(&a), held);
+            assert_eq!(capture.keys.len(), usize::from(held));
+        }
+    }
 
     #[test]
     fn reattach_gap_observes_physical_release_only_in_a_focused_window() {
@@ -830,6 +889,89 @@ mod tests {
             Decision::Send(1280, 800),
             "a new session must not wait out the cooldown of the session it replaced"
         );
+    }
+
+    #[test]
+    fn invalid_pointer_button_does_not_invent_an_edge_or_release_keys() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
+        let key = scancode(Key::A).unwrap();
+        for pressed in [false, true] {
+            let mut c = Capture {
+                active: true,
+                keys: BTreeSet::from([key]),
+                buttons: [true, false, false],
+                last: (37, 24),
+                ..Default::default()
+            };
+            let mut out = vec![];
+            let event = Event::PointerButton {
+                pos: Pos2::new(1., f32::NAN),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            c.event(rect, (100, 100), &event, &mut out);
+            assert!(
+                out == [Input::Button {
+                    which: Button::Left,
+                    down: false,
+                    x: 37,
+                    y: 24
+                }]
+            );
+            assert!(c.active && c.keys == BTreeSet::from([key]) && c.pointer.is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_pointer_during_drag_releases_at_the_last_valid_pixel_only_once() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
+        let size = (100, 100);
+        let key = scancode(Key::A).unwrap();
+        for pos in [
+            Pos2::new(f32::NAN, 9.),
+            Pos2::new(8., f32::NAN),
+            Pos2::new(f32::INFINITY, 9.),
+            Pos2::new(8., f32::NEG_INFINITY),
+            Pos2::new(120., 50.),
+        ] {
+            let mut c = Capture {
+                active: true,
+                keys: BTreeSet::from([key]),
+                buttons: [true, true, false],
+                last: (31, 42),
+                pointer: Some(Pos2::new(31., 42.)),
+                wheel_remainder: [0.5, -0.5],
+                ..Default::default()
+            };
+            let mut out = vec![];
+            let movement = Event::PointerMoved(pos);
+            c.event(rect, size, &movement, &mut out);
+            assert_eq!(c.wheel_remainder, [0.; 2]);
+            assert!(c.active && c.keys == BTreeSet::from([key]));
+            if pos.x.is_finite() && pos.y.is_finite() {
+                assert!(out == [Input::Move { x: 99, y: 50 }]);
+                assert_eq!(c.buttons, [true, true, false]);
+                assert_eq!(c.pointer, Some(pos));
+                continue;
+            }
+            assert!(
+                out == [Button::Left, Button::Right].map(|which| Input::Button {
+                    which,
+                    down: false,
+                    x: 31,
+                    y: 42
+                }),
+                "{pos:?}"
+            );
+            assert_eq!(c.last, (31, 42));
+            assert_eq!(c.pointer, None);
+            assert_eq!(c.buttons, [false; 3]);
+            out.clear();
+            c.event(rect, size, &movement, &mut out);
+            c.event(rect, size, &Event::PointerGone, &mut out);
+            assert!(out.is_empty());
+        }
     }
 
     #[test]
@@ -1118,6 +1260,54 @@ mod tests {
                 ]
             ));
             assert_eq!(c.wheel_remainder, [0.125; 2]);
+        }
+    }
+
+    #[test]
+    fn smooth_wheel_breaks_only_the_axis_with_a_nonfinite_sample() {
+        use egui::TouchPhase::{End, Move, Start};
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for horizontal in [false, true] {
+                for sign in [-1, 1] {
+                    let mut capture = Capture {
+                        active: true,
+                        pointer: Some(rect.center()),
+                        ..Default::default()
+                    };
+                    let mut scroll = |phase, broken: f32, other: f32| {
+                        let (x, y) = if horizontal {
+                            (broken, other)
+                        } else {
+                            (other, broken)
+                        };
+                        let mut out = vec![];
+                        capture.event(
+                            rect,
+                            (100, 100),
+                            &Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: Vec2::new(-x, y) * f32::from(sign),
+                                phase,
+                                modifiers: Modifiers::NONE,
+                            },
+                            &mut out,
+                        );
+                        out
+                    };
+                    let tick = |horizontal| Input::Wheel {
+                        horizontal,
+                        delta: sign,
+                        x: 50,
+                        y: 50,
+                    };
+                    assert!(scroll(Start, 0.25, 0.25).is_empty());
+                    assert!(scroll(Move, invalid, 0.125) == [tick(!horizontal)]);
+                    assert!(scroll(Move, 0.125, 0.25).is_empty());
+                    assert!(scroll(End, 0.25, 0.125) == [tick(false), tick(true)]);
+                    assert_eq!(capture.wheel_remainder, [0.; 2]);
+                }
+            }
         }
     }
 

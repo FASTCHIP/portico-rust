@@ -71,13 +71,12 @@ pub fn plan(names: &[String], local_root: &Path, remote_names: &[String], limits
     // in the same byte order in which the caller will publish the steps.
     let mut ordered: Vec<_> = names.iter().collect();
     ordered.sort_unstable();
-    // Match the Unicode lowercase keys used by comparison and tree planning.
-    let remote: std::collections::HashSet<_> = remote_names
-        .iter()
-        .map(|name| name.to_lowercase())
-        .collect();
+    let mut remote = super::OccupiedNames::default();
+    for name in remote_names {
+        remote.record(name);
+    }
     let mut previous = None;
-    let mut reserved = std::collections::HashSet::new();
+    let mut reserved = super::OccupiedNames::default();
     for name in ordered {
         if previous.replace(name) == Some(name) {
             out.refused.push((name.clone(), Refusal::Duplicate));
@@ -87,8 +86,7 @@ pub fn plan(names: &[String], local_root: &Path, remote_names: &[String], limits
             out.refused.push((name.clone(), Refusal::UnsafeName));
             continue;
         }
-        let key = name.to_lowercase();
-        if remote.contains(&key) {
+        if remote.contains(name) {
             out.refused.push((name.clone(), Refusal::AppearedRemotely));
             continue;
         }
@@ -112,13 +110,16 @@ pub fn plan(names: &[String], local_root: &Path, remote_names: &[String], limits
         if !kind.is_file() && !kind.is_dir() {
             // A link, a device or a socket: its target is never read.
             out.refused.push((name.clone(), Refusal::NotAFileOrFolder));
-        } else if !reserved.insert(key) {
-            // Only a valid step can occupy a destination in this batch.
+        } else if reserved.contains(name) {
             out.refused.push((name.clone(), Refusal::Duplicate));
-        } else if kind.is_file() {
-            out.steps.push(Step::File { name: name.clone() });
         } else {
-            out.steps.push(Step::Folder { name: name.clone() });
+            // A rejected alias must not reserve its other spelling.
+            reserved.record(name);
+            out.steps.push(if kind.is_file() {
+                Step::File { name: name.clone() }
+            } else {
+                Step::Folder { name: name.clone() }
+            });
         }
     }
     out
@@ -224,6 +225,56 @@ mod tests {
         assert!(plan.steps.is_empty());
         assert_eq!(plan.refused[0].1, Refusal::AppearedRemotely);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dual_case_sync_only_reserves_accepted_destinations() {
+        let dir = tempdir("two-keys");
+        let mut names = ["SK.txt", "ſK.txt", "ſK.txt"].map(String::from);
+        for name in &names {
+            if !dir.join(name).exists() {
+                fs::write(dir.join(name), b"x").unwrap();
+            }
+        }
+        for _ in 0..2 {
+            let batch = plan(&names, &dir, &[], Limits::default());
+            assert_eq!(batch.refused, [("ſK.txt".into(), Refusal::Duplicate)]);
+            // The middle name matches the first by upper and the last by lower.
+            assert_eq!(
+                batch.steps,
+                ["SK.txt", "ſK.txt"].map(|n| Step::File { name: n.into() })
+            );
+            names.reverse();
+        }
+        let fresh = plan(&names[1..], &dir, &["SK.txt".into()], Limits::default());
+        assert_eq!(
+            fresh.refused,
+            [("ſK.txt".into(), Refusal::AppearedRemotely)]
+        );
+        assert_eq!(fresh.files(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dual_case_sync_checks_each_remote_spelling_before_local_metadata() {
+        let dir = tempdir("remote-keys");
+        let remote = ["SK.txt", "ſK.txt", "ss"].map(String::from);
+        let names = ["ſK.txt", "ß", "SK.txt", "Sk.txt"].map(String::from);
+        fs::create_dir(dir.join("ß")).unwrap();
+        let result = plan(&names, &dir, &remote, Limits::default());
+        assert_eq!(result.steps, [Step::Folder { name: "ß".into() }]);
+        assert_eq!(
+            result.refused,
+            ["Sk.txt", "SK.txt", "ſK.txt"].map(|n| (n.into(), Refusal::AppearedRemotely))
+        );
+        let upper = plan(
+            &["ı.txt".into()],
+            &dir,
+            &["I.txt".into()],
+            Limits::default(),
+        );
+        assert_eq!(upper.refused, [("ı.txt".into(), Refusal::AppearedRemotely)]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

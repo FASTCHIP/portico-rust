@@ -18,6 +18,9 @@ fn nullable<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Profile {
+    // Local to this identity, not part of portable SessionFields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Box<portico_model::GatewayRef>>,
 
@@ -38,9 +41,15 @@ pub(crate) struct Account {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Database {
     pub version: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_groups: Vec<portico_model::DynamicGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<(String, u64)>,
     pub profiles: Vec<Profile>,
     pub accounts: Vec<Account>,
     pub folders: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub folder_tags: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(deserialize_with = "read_settings")]
     pub settings: Settings,
 }
@@ -62,9 +71,12 @@ impl Default for Database {
     fn default() -> Self {
         Self {
             version: 1,
+            dynamic_groups: Vec::new(),
+            recent: Vec::new(),
             profiles: Vec::new(),
             accounts: Vec::new(),
             folders: BTreeSet::new(),
+            folder_tags: Default::default(),
             settings: Settings::default(),
         }
     }
@@ -317,6 +329,11 @@ pub(crate) fn validate_database(db: &Database) -> Result<()> {
     if db.profiles.len() > MAX_ROWS || db.accounts.len() > MAX_ROWS || db.folders.len() > MAX_ROWS {
         return Err(Error::Limit);
     }
+    for (i, group) in db.dynamic_groups.iter().enumerate() {
+        if !group.can_add_to(&db.dynamic_groups[..i]) {
+            return Err(Error::InvalidStore);
+        }
+    }
     let mut ids = HashSet::new();
     for row in &db.profiles {
         check_id(&row.id)?;
@@ -328,6 +345,15 @@ pub(crate) fn validate_database(db: &Database) -> Result<()> {
             check_username(&row.fields.username, true)?;
         }
     }
+    let mut recorded = HashSet::new();
+    if db.recent.len() > portico_model::RECENT_LIMIT
+        || db
+            .recent
+            .iter()
+            .any(|(id, _)| !ids.contains(id) || !recorded.insert(id))
+    {
+        return Err(Error::InvalidStore);
+    }
     let by_id: std::collections::HashMap<_, _> =
         db.profiles.iter().map(|p| (p.id.as_str(), p)).collect();
     for row in &db.profiles {
@@ -337,11 +363,17 @@ pub(crate) fn validate_database(db: &Database) -> Result<()> {
                 .ok_or(Error::InvalidInput("SSH gateway in use or missing"))?;
             if row.fields.protocol != ProtocolKey::Ssh
                 || row.id == g.id
-                || peer.gateway.is_some()
+                || peer.gateway != g.via
+                || g.via.as_ref().is_some_and(|first| {
+                    first.via.is_some()
+                        || first.id == row.id
+                        || (row.fields.host.eq_ignore_ascii_case(&first.host)
+                            && row.fields.port == first.port)
+                })
                 || !peer
                     .fields
                     .matches(Protocol::Ssh, &g.host, g.port, &g.username)
-                || (row.fields.host == g.host && row.fields.port == g.port)
+                || (row.fields.host.eq_ignore_ascii_case(&g.host) && row.fields.port == g.port)
             {
                 return Err(Error::InvalidInput("SSH gateway identity or chain"));
             }
@@ -361,6 +393,12 @@ pub(crate) fn validate_database(db: &Database) -> Result<()> {
         if folder.is_empty() || folder_path(folder)? != *folder {
             return Err(Error::InvalidInput("folder"));
         }
+    }
+    for (path, tags) in &db.folder_tags {
+        if !db.folders.contains(path) || tags.is_empty() || normalize_tags(tags) != *tags {
+            return Err(Error::InvalidStore);
+        }
+        check_tags(tags)?;
     }
     if folder_set(db).len() > MAX_ROWS {
         return Err(Error::Limit);

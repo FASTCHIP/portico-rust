@@ -265,6 +265,7 @@ pub(crate) struct Lane {
     pub stop: watch::Receiver<bool>,
     pub gate: Gate,
     pub ready: Arc<AtomicBool>,
+    pub connected_at: Arc<std::sync::OnceLock<std::time::Instant>>,
 }
 impl Lane {
     pub fn text(&self, ru: &str, en: &str) -> String {
@@ -282,8 +283,12 @@ impl Lane {
     }
     pub async fn connected(&self) -> Result<()> {
         self.ready.store(true, Ordering::Release);
+        let now = std::time::Instant::now();
         self.publish(self.state(Stage::Connected, String::new()))
-            .await
+            .await?;
+        // Reconnecting the same pane must not restart its clock.
+        self.connected_at.get_or_init(|| now);
+        Ok(())
     }
     pub async fn ask(&self, expected: Expected, event: Event) -> Result<Reply> {
         self.ask_checked(expected, event, || Ok(())).await

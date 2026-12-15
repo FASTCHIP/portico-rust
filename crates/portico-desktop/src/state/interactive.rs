@@ -35,13 +35,21 @@ impl Tab {
 
 impl Workspace {
     pub fn connect_interactive(&mut self) {
+        self.open_ssh(SshLogin::Interactive);
+    }
+
+    pub fn connect_agent(&mut self) {
+        self.open_ssh(SshLogin::Agent);
+    }
+
+    fn open_ssh(&mut self, login: SshLogin) {
         if !self.offline
             && let Some(profile) = self
                 .profile()
                 .filter(|p| p.protocol == Protocol::Ssh)
                 .cloned()
         {
-            self.open_with_mode(Some(profile), true);
+            self.open_with_mode(Some(profile), login);
         }
     }
 

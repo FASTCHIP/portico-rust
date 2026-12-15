@@ -177,6 +177,8 @@ pub(crate) enum GroupEditError {
     InvalidTag,
     /// The port field is not a number in 1..=65535.
     InvalidPort,
+    InvalidFolder,
+    ConsentRequired,
 }
 
 /// Validates added tags before anything is applied: each entry must normalize
@@ -469,6 +471,7 @@ mod tests {
 
     fn gateway(host: &str) -> Box<GatewayRef> {
         Box::new(GatewayRef {
+            via: None,
             id: format!("gw-{host}"),
             host: host.to_string(),
             port: 22,
@@ -600,6 +603,7 @@ mod prefill_tests {
 
     fn gateway() -> Box<GatewayRef> {
         Box::new(GatewayRef {
+            via: None,
             id: "jump-profile".to_string(),
             host: "jump.invalid".to_string(),
             port: 2222,

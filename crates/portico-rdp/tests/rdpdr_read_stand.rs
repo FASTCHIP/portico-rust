@@ -87,6 +87,9 @@ fn server_capability_body() -> Vec<u8> {
     // extendedPDU 20.
     body[12..16].copy_from_slice(&0x0000_001Du32.to_le_bytes()); // create/close/read/write
     out.extend_from_slice(&body);
+    out.extend_from_slice(&4u16.to_le_bytes()); // drive
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
     out
 }
 

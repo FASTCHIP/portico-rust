@@ -155,7 +155,7 @@ impl Workspace {
                 focus,
                 split: split_from(group.split).unwrap_or(Split::One),
                 target,
-                interactive: false,
+                login: SshLogin::Standard,
             });
             // Keep the last earlier fallback until the saved group or its
             // first surviving successor is reached in the original order.
@@ -168,20 +168,28 @@ impl Workspace {
         self.sync_layout();
     }
 
-    /// Explicit Connect on a restored pane: the first command that touches the network.
-    pub fn connect_pane(&mut self, pane: PaneId) {
+    /// Return the endpoint to display for plaintext consent instead of dialing it.
+    pub fn connect_pane(&mut self, pane: PaneId) -> Option<ProfileMeta> {
+        self.connect_restored(pane, None)
+    }
+
+    pub fn confirm_restored_telnet(&mut self, pane: PaneId, approved: &ProfileMeta) {
+        self.connect_restored(pane, Some(approved));
+    }
+
+    fn connect_restored(
+        &mut self,
+        pane: PaneId,
+        approved: Option<&ProfileMeta>,
+    ) -> Option<ProfileMeta> {
         if self.offline || self.active != Some(pane) {
-            return;
+            return None;
         }
-        let usable = self
-            .tab(pane)
-            .is_some_and(|tab| matches!(tab.content, Content::Empty) && tab.stage == Stage::Closed);
-        if !usable {
-            return;
+        let tab = self.tab(pane)?;
+        if !matches!(tab.content, Content::Empty) || tab.stage != Stage::Closed {
+            return None;
         }
-        let Some(index) = self.groups.iter().position(|g| g.panes.contains(&pane)) else {
-            return;
-        };
+        let index = self.groups.iter().position(|g| g.panes.contains(&pane))?;
         let group = &self.groups[index];
         let target = if let Some(previous) = &group.target {
             let Some(current) = self
@@ -199,31 +207,24 @@ impl Workspace {
                         "Profile removed or destination changed. Select the profile again.",
                     )
                     .into();
-                return;
+                return None;
             };
             Some(current.clone())
         } else {
             None
         };
-        let interactive = group.interactive;
+        match (target.as_ref(), approved) {
+            (Some(p), None) if p.protocol == Protocol::Telnet => return target,
+            (Some(p), Some(shown))
+                if p.protocol == Protocol::Telnet && p.same_destination(shown) => {}
+            (_, Some(_)) => return None,
+            (_, None) => {}
+        }
+        let login = group.login;
         let (cols, rows) = self.geometry;
-        let command = match &target {
-            Some(p) if interactive => Command::ConnectInteractive {
-                pane,
-                target: p.clone(),
-                cols,
-                rows,
-            },
-            Some(p) => Command::ConnectChecked {
-                pane,
-                target: p.clone(),
-                cols,
-                rows,
-            },
-            None => Command::OpenLocal { pane, cols, rows },
-        };
+        let command = login.command(target.as_ref(), pane, cols, rows);
         if !self.send(command) {
-            return;
+            return None;
         }
         let content = match target.as_ref().map(|p| p.protocol) {
             Some(Protocol::Rdp) => Content::Desktop(Default::default()),
@@ -241,12 +242,13 @@ impl Workspace {
             tab.stage = Stage::Connecting;
             tab.message.clear();
             tab.metrics = None;
-            tab.interactive = interactive.then(interactive::Login::default);
+            tab.interactive = (login == SshLogin::Interactive).then(interactive::Login::default);
         }
         if let Some(profile) = &target {
             self.track_session(pane, profile);
         }
         self.groups[index].target = target;
+        None
     }
 }
 

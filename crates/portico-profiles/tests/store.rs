@@ -102,6 +102,155 @@ fn edit(profile: &ProfileMeta) -> ProfileDraft {
 }
 
 #[test]
+fn recent_durations_are_bounded_local_and_follow_profile_identity() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let profiles = store
+        .save_profiles(
+            (0..10)
+                .map(|i| ProfileDraft {
+                    name: format!("Profile {i}"),
+                    ..draft()
+                })
+                .collect(),
+        )
+        .unwrap();
+    let export = store.export_metadata().unwrap();
+    for (i, p) in profiles.iter().enumerate() {
+        store.record_session(&p.id, i as u64).unwrap();
+    }
+    let id = &profiles[3].id;
+    store.record_session(id, 4200).unwrap();
+    assert_eq!(store.export_metadata().unwrap(), export);
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut expected = vec![(id.clone(), 4200)];
+    for i in [9, 8, 7, 6, 5, 4, 2] {
+        expected.push((profiles[i].id.clone(), i as u64));
+    }
+    assert_eq!(store.snapshot().recent, expected);
+    let mut renamed = edit(&profiles[3]);
+    renamed.name = "Renamed".into();
+    store.save_profiles(vec![renamed]).unwrap();
+    assert_eq!(store.snapshot().recent, expected);
+    store.delete_profile(id).unwrap();
+    store.record_session(id, 8888).unwrap();
+    assert_eq!(store.snapshot().recent, expected[1..]);
+    store.delete_folder("Сеансы").unwrap();
+    drop(store);
+    assert!(
+        Store::open(dir.path())
+            .unwrap()
+            .snapshot()
+            .recent
+            .is_empty()
+    );
+}
+
+#[test]
+fn folder_tags_follow_subtrees_and_outlive_the_last_profile_not_the_folder() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut row = draft();
+    row.folder = "A/Sub".into();
+    row.tags = vec!["own".into()];
+    let p = store.save_profile(row, PasswordChange::Clear).unwrap();
+    store.add_folder("AA").unwrap();
+    let file = dir.path().join(DB);
+    assert!(!fs::read_to_string(&file).unwrap().contains("folder_tags"));
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    assert!(store.set_folder_tags("missing", &["tag".into()]).is_err());
+    store.set_folder_tags("AA", &["other".into()]).unwrap();
+    store.set_folder_tags("A", &["parent".into()]).unwrap();
+    store
+        .set_folder_tags("A/Sub", &["#Тест".into(), "тест".into()])
+        .unwrap();
+    store.move_profile(&p.id, "").unwrap();
+    store.rename_folder("A", "B").unwrap();
+    store.move_folder("B", "AA").unwrap();
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    let s = store.snapshot();
+    assert_eq!(s.profiles[0].tags, ["own"]);
+    assert_eq!(s.folder_tags["AA/B/Sub"], ["тест"]);
+    assert_eq!(s.folder_tags["AA/B"], ["parent"]);
+    store.delete_folder("AA/B").unwrap();
+    store.add_folder("AA/B/Sub").unwrap();
+    let tags = store.snapshot().folder_tags;
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags["AA"], ["other"]);
+    store.set_folder_tags("AA", &[]).unwrap();
+    assert!(!fs::read_to_string(&file).unwrap().contains("folder_tags"));
+}
+
+#[test]
+fn dynamic_groups_are_local_and_removed_only_by_exact_rule() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let profile = store.save_profile(draft(), PasswordChange::Clear).unwrap();
+    store.set_favorite(&profile.id, true).unwrap();
+    let before = store.snapshot();
+    let file = dir.path().join(DB);
+    let old = fs::read(&file).unwrap();
+    assert!(!String::from_utf8_lossy(&old).contains("dynamic_groups"));
+    let export = store.export_metadata().unwrap();
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    let group = portico_model::DynamicGroup {
+        name: "Отдел".into(),
+        tag: "смена".into(),
+        protocol: Protocol::Ssh,
+    };
+    store.add_dynamic_group(group.clone()).unwrap();
+    assert_eq!(store.export_metadata().unwrap(), export);
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    let saved = fs::read(&file).unwrap();
+    assert_eq!(
+        store.snapshot().dynamic_groups,
+        std::slice::from_ref(&group)
+    );
+    let mut other = group.clone();
+    other.name = "ОТДЕЛ".into();
+    assert!(store.add_dynamic_group(other).is_err());
+    let mut changed = group.clone();
+    changed.protocol = Protocol::Rdp;
+    assert!(store.remove_dynamic_group(&changed).is_err());
+    assert_eq!(fs::read(&file).unwrap(), saved);
+    store.remove_dynamic_group(&group).unwrap();
+    assert_eq!(store.snapshot(), before);
+    assert_eq!(fs::read(file).unwrap(), old);
+}
+
+#[test]
+fn favorites_follow_identity_but_not_copies_or_portable_exports() {
+    let dir = fixture();
+    let mut store = Store::open(dir.path()).unwrap();
+    let original = store.save_profile(draft(), PasswordChange::Clear).unwrap();
+    let file = dir.path().join(DB);
+    assert!(!fs::read_to_string(&file).unwrap().contains("\"favorite\""));
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    assert!(store.snapshot().favorites.is_empty());
+    let export = store.export_metadata().unwrap();
+    store.set_favorite(&original.id, true).unwrap();
+    assert_eq!(store.export_metadata().unwrap(), export);
+    let mut renamed = edit(&original);
+    renamed.name = "Новое имя".into();
+    store.save_profiles(vec![renamed]).unwrap();
+    store.duplicate_profile(&original.id).unwrap();
+    drop(store);
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.snapshot().favorites, [original.id.clone()].into());
+    store.delete_folder(&original.folder).unwrap();
+    assert!(store.snapshot().favorites.is_empty());
+    let deleted = fs::read(&file).unwrap();
+    assert!(store.set_favorite(&original.id, true).is_err());
+    assert_eq!(fs::read(file).unwrap(), deleted);
+}
+
+#[test]
 fn icon_roundtrip_copy_import_reset_and_old_profiles() {
     use portico_model::SessionIcon::*;
     let dir = fixture();
@@ -137,6 +286,44 @@ fn fixture() -> tempfile::TempDir {
         .prefix("portico-profiles-test-")
         .tempdir()
         .unwrap()
+}
+
+#[test]
+fn jump_route_pins_both_gateways_across_restart() {
+    use portico_model::GatewayRef;
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let mut first = draft();
+    first.host = "first.invalid".into();
+    let a = store.save_profile(first, PasswordChange::Clear).unwrap();
+    let mut second = draft();
+    second.host = "second.invalid".into();
+    second.gateway = Some(GatewayRef::from_profile(&a));
+    let b = store.save_profile(second, PasswordChange::Clear).unwrap();
+    let mut target = draft();
+    target.gateway = Some(GatewayRef::from_profile(&b));
+    let t = store.save_profile(target, PasswordChange::Clear).unwrap();
+    drop(store);
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert!(store.snapshot().profiles.contains(&t));
+    let mut changed = edit(&b);
+    changed.gateway = None;
+    assert!(store.save_profile(changed, PasswordChange::Clear).is_err());
+    let mut stale = edit(&t);
+    stale.gateway.as_mut().unwrap().via = None;
+    assert!(store.save_profile(stale, PasswordChange::Clear).is_err());
+    let mut third = draft();
+    third.host = "fourth.invalid".into();
+    third.gateway = Some(GatewayRef::from_profile(&t));
+    assert!(store.save_profile(third, PasswordChange::Clear).is_err());
+    let mut cycle = edit(&a);
+    cycle.gateway = Some(GatewayRef::from_profile(&b));
+    assert!(store.save_profile(cycle, PasswordChange::Clear).is_err());
+    let mut alias = edit(&t);
+    alias.host = a.host.clone();
+    alias.port = a.port;
+    assert!(store.save_profile(alias, PasswordChange::Clear).is_err());
+    assert!(store.snapshot().profiles.contains(&t));
 }
 
 #[test]

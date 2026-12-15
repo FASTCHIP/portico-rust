@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cases/agent.rs"]
+mod agent;
 #[path = "cases/editor.rs"]
 mod editor;
 #[path = "cases/interactive.rs"]
@@ -1183,6 +1185,127 @@ async fn tree_pause_changed_length_is_refused_before_publication() {
 }
 
 #[cfg(any(unix, windows))]
+fn substitute_parent(folder: &LocalTree) {
+    let selected = folder.0.join("selected");
+    std::fs::rename(&selected, folder.0.join("original")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("other", &selected).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(&folder.0)
+            .args(["/d", "/c", "mklink", "/j", "selected", "other"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        selected.canonicalize().unwrap(),
+        folder.0.join("other").canonicalize().unwrap()
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn upload_parent_substitution_is_refused_before_staging() {
+    let (mut server, session) = tree_fixture(&["--text-editor"]).await;
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    sftp.mkdir("/uploaded").await.unwrap();
+    let folder = LocalTree::new("upload-link");
+    folder.write("selected/report.txt", b"first");
+    folder.write("other/report.txt", b"other");
+    let path = folder.0.join("selected/report.txt");
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    let upload = sftp.upload(&path, "/uploaded", "report.txt");
+    substitute_parent(&folder);
+    assert_eq!(std::fs::read(&path).unwrap(), b"other");
+    let result = upload.await;
+    server.command(b"save-stats\ntree-dump\n");
+    let stats = server.line();
+    let files = server.line();
+    assert_eq!(stats, "0 0 0 0 0 0", "{result:?} {files}");
+    assert_eq!(files, "[]");
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::InvalidInput));
+    let source = folder.0.join("original/report.txt");
+    #[cfg(unix)]
+    {
+        let link = folder.0.join("link.txt");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        assert!(matches!(
+            sftp.upload(&link, "/uploaded", "report.txt").await,
+            Err(Error::NotAFile)
+        ));
+    }
+    assert_eq!(
+        sftp.upload(&source, "/uploaded", "report.txt")
+            .await
+            .unwrap(),
+        5
+    );
+    assert!(matches!(
+        sftp.upload(&source, "/uploaded", "report.txt").await,
+        Err(Error::DestinationExists)
+    ));
+    server.command(b"save-stats\ntree-dump\n");
+    assert_eq!(server.line(), "0 1 1 0 0 0");
+    assert_eq!(
+        server.line(),
+        format!(
+            r#"[{{"path":"/uploaded/report.txt","hex":"{}"}}]"#,
+            hex(b"first")
+        )
+    );
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn download_parent_substitution_is_refused_before_remote_stat() {
+    let (mut server, session) = tree_fixture(&["--delete-fixture"]).await;
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    // Arm the peer's stat counter without reaching its mutation threshold.
+    server.command(b"delete-mutate 100\ndelete-stats\n");
+    assert_eq!(server.line(), "0 0 0");
+    let folder = LocalTree::new("download-link");
+    let selected = folder.0.join("selected");
+    let original = folder.0.join("original");
+    let other = folder.0.join("other");
+    std::fs::create_dir(&selected).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    substitute_parent(&folder);
+    let remote = "/trash/file.txt";
+    for suffix in ["", "/", "/."] {
+        let mut path = selected.clone();
+        path.as_mut_os_string().push(suffix);
+        let result = sftp.download(remote, &path, "copy.txt").await;
+        server.command(b"delete-stats\n");
+        assert_eq!(server.line(), "0 0 0", "{result:?}");
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::InvalidInput));
+        for dir in [&original, &other] {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        }
+    }
+    assert_eq!(
+        sftp.download(remote, &original, "copy.txt").await.unwrap(),
+        9
+    );
+    assert!(matches!(
+        sftp.download(remote, &original, "copy.txt").await,
+        Err(Error::DestinationExists)
+    ));
+    assert_eq!(
+        std::fs::read(original.join("copy.txt")).unwrap(),
+        b"remove me"
+    );
+    server.command(b"delete-stats\n");
+    assert_eq!(server.line(), "0 0 2");
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn tree_pause_rechecks_the_selected_directory_before_the_first_step() {
     let (mut server, session) = tree_fixture(&["--text-editor"]).await;
@@ -1324,6 +1447,136 @@ async fn tree_upload_stops_when_published_bytes_differ_from_the_source() {
         server.line().matches("\"path\":").count(),
         1,
         "nothing after the mismatch was published"
+    );
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tree_upload_preflights_remote_paths_before_mkdir() {
+    let (mut server, session) = tree_fixture(&["--text-editor"]).await;
+    let mut sftp = session.open_sftp(TransferLimits::default()).await.unwrap();
+    let folder = LocalTree::new("tree-remote-paths");
+    let limits = TreeLimits::default();
+    // The peer stores paths in memory. Only the short relative names go to disk.
+    folder.write("root/x", b"x");
+    let parent = |root_len: usize| format!("/{}", "p".repeat(root_len - "/".len() - "/root".len()));
+    let too_long = parent(4066);
+    sftp.mkdir(&too_long).await.unwrap();
+    let result = sftp
+        .upload_new_folder(&folder.0, &too_long, "root", limits, Default::default())
+        .await;
+    assert!(
+        matches!(result, Err(Error::InvalidRemotePath)),
+        "{result:?}"
+    );
+    server.command(b"tree-stats\n");
+    assert_eq!(server.line(), "1 0", "only the fixture parent may exist");
+    server.command(b"save-stats\n");
+    assert_eq!(server.line(), "0 0 0 0 0 0");
+
+    let fits = parent(4065);
+    sftp.mkdir(&fits).await.unwrap();
+    let report = sftp
+        .upload_new_folder(&folder.0, &fits, "root", limits, Default::default())
+        .await
+        .unwrap();
+    assert_eq!((report.dirs, report.files, report.bytes), (1, 1, 1));
+    // Cancellation is checked after validation and before the first dispatch.
+    // Test a nested stage, then a UTF-8 leaf longer than the stage, then a directory.
+    for (name, boundary, dir) in [
+        ("zz/x".to_owned(), 4062, false),
+        ("界".repeat(12), 4059, false),
+        ("界".repeat(13), 4056, true),
+    ] {
+        if dir {
+            std::fs::create_dir(folder.0.join("root").join(name)).unwrap();
+        } else {
+            folder.write(&format!("root/{name}"), b"z");
+        }
+        for extra in [0, 1] {
+            let gate = portico_ssh::TransferGate::default();
+            assert!(gate.try_cancel());
+            let result = sftp
+                .upload_new_folder(&folder.0, &parent(boundary + extra), "root", limits, gate)
+                .await;
+            assert!(
+                matches!(
+                    (extra, &result),
+                    (0, Err(Error::Cancelled)) | (1, Err(Error::InvalidRemotePath))
+                ),
+                "{boundary}+{extra}: {result:?}"
+            );
+        }
+    }
+    server.command(b"tree-stats\n");
+    assert_eq!(server.line(), "3 0");
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tree_upload_checks_the_channel_file_limit_before_publishing_siblings() {
+    let (mut server, session) = tree_fixture(&["--text-editor"]).await;
+    let folder = LocalTree::new("tree-file-limit");
+    folder.write("uploaded/a", b"a");
+    folder.write("uploaded/sub/b", b"abc");
+    let mut sftp = session
+        .open_sftp(TransferLimits {
+            max_file_bytes: 2,
+            ..TransferLimits::default()
+        })
+        .await
+        .unwrap();
+    let limits = TreeLimits::default();
+    let gate = portico_ssh::TransferGate::default();
+    let result = sftp
+        .upload_new_folder(&folder.0, "/", "uploaded", limits, gate)
+        .await;
+    assert!(
+        matches!(result, Err(Error::Limit("upload bytes"))),
+        "{result:?}"
+    );
+    server.command(b"tree-dump\n");
+    assert_eq!(server.line(), "[]");
+    server.command(b"tree-stats\n");
+    assert_eq!(server.line(), "0 0");
+    server.command(b"save-stats\n");
+    assert_eq!(server.line(), "0 0 0 0 0 0");
+
+    folder.write("uploaded/sub/b", b"ab");
+    let cancelled = portico_ssh::TransferGate::default();
+    assert!(cancelled.try_cancel());
+    assert!(matches!(
+        sftp.upload_new_folder(&folder.0, "/", "uploaded", limits, cancelled)
+            .await,
+        Err(Error::Cancelled)
+    ));
+    server.command(b"tree-stats\n");
+    assert_eq!(server.line(), "0 0");
+    let report = sftp
+        .upload_new_folder(&folder.0, "/", "uploaded", limits, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        TreeReport {
+            dirs: 2,
+            files: 2,
+            bytes: 3
+        }
+    );
+    assert!(matches!(
+        sftp.upload_new_folder(&folder.0, "/", "uploaded", limits, Default::default())
+            .await,
+        Err(Error::DirectoryExists(_))
+    ));
+    server.command(b"tree-stats\n");
+    assert_eq!(server.line(), "2 0");
+    server.command(b"tree-dump\n");
+    assert_eq!(
+        server.line(),
+        r#"[{"path":"/uploaded/a","hex":"61"},{"path":"/uploaded/sub/b","hex":"6162"}]"#
     );
     sftp.close().await.unwrap();
     session.close().await.unwrap();

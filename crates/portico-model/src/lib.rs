@@ -108,6 +108,10 @@ impl Settings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayRef {
+    /// Pin the route as well as the immediate gateway. Omit for legacy
+    /// direct gateways to preserve the serialized credential binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Box<GatewayRef>>,
     pub id: String,
     pub host: String,
     pub port: u16,
@@ -116,6 +120,7 @@ pub struct GatewayRef {
 impl GatewayRef {
     pub fn from_profile(p: &ProfileMeta) -> Box<Self> {
         Box::new(Self {
+            via: p.gateway.clone(),
             id: p.id.clone(),
             host: p.host.clone(),
             port: p.port,
@@ -186,14 +191,64 @@ pub struct AccountMeta {
     pub name: String,
     pub username: String,
 }
+/// A local book rule, not a folder or a frozen list of profile IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicGroup {
+    pub name: String,
+    pub tag: String,
+    pub protocol: Protocol,
+}
+impl DynamicGroup {
+    pub const LIMIT: usize = 32;
+
+    pub fn can_add_to(&self, groups: &[Self]) -> bool {
+        let valid = |s: &str, max| {
+            !s.is_empty()
+                && s == s.trim()
+                && s.chars().count() <= max
+                && !s.chars().any(char::is_control)
+        };
+        groups.len() < Self::LIMIT
+            && valid(&self.name, 48)
+            && valid(&self.tag, 24)
+            && !self.tag.starts_with('#')
+            && self.tag == self.tag.to_lowercase()
+            && !groups
+                .iter()
+                .any(|g| g.name.to_lowercase() == self.name.to_lowercase())
+    }
+
+    pub fn matches(&self, profile: &ProfileMeta) -> bool {
+        self.protocol == profile.protocol
+            && profile
+                .tags
+                .iter()
+                .any(|tag| tag == &self.tag || tag.to_lowercase() == self.tag)
+    }
+}
+
+pub const RECENT_LIMIT: usize = 8;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    /// Local profile IDs and elapsed milliseconds, newest completion first.
+    #[serde(skip)]
+    pub recent: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_groups: Vec<DynamicGroup>,
+    /// Local book membership, independent of display names and portable tags.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub favorites: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub macros: Vec<manual_macro::MacroMeta>,
     pub profiles: Vec<ProfileMeta>,
     pub accounts: Vec<AccountMeta>,
     pub folders: Vec<String>,
+    /// Local labels by full canonical path, never copied into a profile.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub folder_tags: std::collections::BTreeMap<String, Vec<String>>,
     pub settings: Settings,
 }
 /// A one-operation input: neither serializable nor cloneable. Debug never contains its value.
@@ -257,6 +312,8 @@ pub struct Entry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JumpStep {
     GatewayKey,
+    ContinueToGateway,
+    SecondGatewayKey,
     Continue,
     TargetKey,
 }
@@ -269,6 +326,48 @@ pub struct HostInfo {
     pub model: Option<String>,
     pub cpus: Option<u32>,
 }
+/// Ephemeral connection choice. Never inferred from a saved profile or a server prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshLogin {
+    Standard,
+    Interactive,
+    Agent,
+}
+
+impl SshLogin {
+    pub fn command(
+        self,
+        profile: Option<&ProfileMeta>,
+        pane: PaneId,
+        cols: u16,
+        rows: u16,
+    ) -> Command {
+        let Some(target) = profile.cloned() else {
+            return Command::OpenLocal { pane, cols, rows };
+        };
+        match self {
+            Self::Standard => Command::ConnectChecked {
+                pane,
+                target,
+                cols,
+                rows,
+            },
+            Self::Interactive => Command::ConnectInteractive {
+                pane,
+                target,
+                cols,
+                rows,
+            },
+            Self::Agent => Command::ConnectAgent {
+                pane,
+                target,
+                cols,
+                rows,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMemory {
     pub total: u64,
@@ -370,8 +469,18 @@ pub enum Command {
     SaveGroup {
         drafts: Vec<ProfileDraft>,
     },
+    AddDynamicGroup(DynamicGroup),
+    RemoveDynamicGroup(DynamicGroup),
+    SetFavorite {
+        id: String,
+        enabled: bool,
+    },
     DeleteProfile(String),
     AddFolder(String),
+    SetFolderTags {
+        path: String,
+        tags: Vec<String>,
+    },
     /// Rename the last segment of an existing folder; child folders and profiles follow.
     RenameFolder {
         path: String,
@@ -427,6 +536,13 @@ pub enum Command {
     },
     /// Native UI opens only the destination the user saw, even across queued edits.
     ConnectChecked {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+    },
+    /// Use the local SSH agent only for this target. Never enable agent forwarding.
+    ConnectAgent {
         pane: PaneId,
         target: ProfileMeta,
         cols: u16,
@@ -779,6 +895,14 @@ pub enum Event {
     },
     /// Stop displaying live transfer controls from a retired SSH connection.
     TransferChannelClosed(PaneId),
+    /// Associates the queue id with the exact destination, not a possibly
+    /// duplicated remote basename. This is not permission to read the file.
+    #[cfg(windows)]
+    DownloadTarget {
+        pane: PaneId,
+        transfer: u64,
+        local: PathBuf,
+    },
     /// One transfer of this pane changed state: queued, started, or final.
     /// `name` is the remote basename of a download and the local one of an
     /// upload. Only this event may put a transfer row on the pane.
@@ -905,8 +1029,12 @@ impl fmt::Debug for Command {
             Self::SaveKeys(_) => "SaveKeys",
             Self::SaveProfile { .. } => "SaveProfile",
             Self::SaveGroup { .. } => "SaveGroup",
+            Self::AddDynamicGroup(_) => "AddDynamicGroup",
+            Self::RemoveDynamicGroup(_) => "RemoveDynamicGroup",
+            Self::SetFavorite { .. } => "SetFavorite",
             Self::DeleteProfile(_) => "DeleteProfile",
             Self::AddFolder(_) => "AddFolder",
+            Self::SetFolderTags { .. } => "SetFolderTags",
             Self::RenameFolder { .. } => "RenameFolder",
             Self::DeleteFolder { .. } => "DeleteFolder",
             Self::MoveProfile { .. } => "MoveProfile",
@@ -920,6 +1048,7 @@ impl fmt::Debug for Command {
             Self::OpenLocal { .. } => "OpenLocal",
             Self::Connect { .. } => "Connect",
             Self::ConnectChecked { .. } => "ConnectChecked",
+            Self::ConnectAgent { .. } => "ConnectAgent",
             Self::ConnectInteractive { .. } => "ConnectInteractive",
             Self::AnswerInteractive { .. } => "AnswerInteractive",
             Self::AnswerJump { .. } => "AnswerJump",
@@ -986,6 +1115,8 @@ impl fmt::Debug for Event {
             Self::Metrics { .. } => "Metrics",
             Self::Transfer { .. } => "Transfer",
             Self::TransferChannelClosed(_) => "TransferChannelClosed",
+            #[cfg(windows)]
+            Self::DownloadTarget { .. } => "DownloadTarget",
             Self::TransferUpdate { .. } => "TransferUpdate",
             Self::TransferProgress { .. } => "TransferProgress",
             Self::Deleted { .. } => "Deleted",

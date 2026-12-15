@@ -1263,6 +1263,66 @@ fn manual_key_and_password_prompts_are_one_use_and_pane_bound() {
     );
 }
 #[test]
+fn recent_duration_survives_close_and_a_refused_connection() {
+    use std::net::{Ipv4Addr, TcpListener};
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let app = App::new(tmp.path());
+    app.snapshot();
+    app.send(Command::SaveProfile {
+        draft: draft(Protocol::Telnet, listener.local_addr().unwrap().port()),
+        password: PasswordChange::Clear,
+    });
+    let id = app.snapshot().profiles.remove(0).id;
+    open_ssh(&app, 1, &id);
+    no_question_connected(&app, 1);
+    let (peer, addr) = listener.accept().unwrap();
+    assert!(addr.ip().is_loopback());
+    drop(listener);
+    std::thread::sleep(Duration::from_millis(80));
+    app.send(Command::Close(1));
+    app.until(|e| {
+        matches!(
+            e,
+            Event::State {
+                pane: 1,
+                stage: Stage::Closed,
+                ..
+            }
+        )
+    });
+    drop(app);
+    drop(peer);
+    let path = tmp.path().join("profiles-v1.json");
+    let saved = std::fs::read(&path).unwrap();
+    let book: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let ms = book["recent"][0][1].as_u64().expect("missing duration");
+    assert!(ms >= 75);
+    assert_eq!(book["recent"], serde_json::json!([[id, ms]]));
+    let app = App::new(tmp.path());
+    let mut target = app.snapshot().profiles.remove(0);
+    target.port = target.port.wrapping_add(1).max(1);
+    app.send(Command::ConnectChecked {
+        pane: 1,
+        target,
+        cols: 80,
+        rows: 24,
+    });
+    app.until(|e| {
+        matches!(
+            e,
+            Event::State {
+                pane: 1,
+                stage: Stage::Failed,
+                ..
+            }
+        )
+    });
+    drop(app);
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+}
+
+#[test]
 fn telnet_prompts_do_not_open_the_vault_or_send_a_saved_secret() {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
@@ -1678,6 +1738,164 @@ fn comparison_session(root: &Path) -> (peer::Peer, App) {
 
 #[cfg(windows)]
 #[test]
+fn explorer_queue_binds_the_exact_download_and_cancels_before_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut server, app) = comparison_session(tmp.path());
+    let name = "copy.bin";
+    let source = tmp.path().join(name);
+    let bytes = b"\x00\xffSFTP\r\n";
+    std::fs::write(&source, bytes).unwrap();
+    for dir in ["/nested", "/cancel"] {
+        app.send(Command::Upload {
+            pane: 1,
+            dir: dir.into(),
+            local: source.clone(),
+        });
+        if dir == "/nested" {
+            transfer_row(&app, 1, name, TransferState::Done);
+        } else {
+            transfer_row(&app, 1, name, TransferState::Running);
+            peer_holds_a_write(&mut server);
+        }
+    }
+    let queue = |folder: &str| {
+        let target = tmp.path().join(folder);
+        std::fs::create_dir(&target).unwrap();
+        let local = target.join(name);
+        app.send(Command::Download {
+            pane: 1,
+            dir: "/nested".into(),
+            name: name.into(),
+            local: local.clone(),
+        });
+        let id = transfer_row(&app, 1, name, TransferState::Queued);
+        assert!(
+            matches!(app.until(|e| matches!(e, Event::DownloadTarget { .. })),
+            Event::DownloadTarget { pane: 1, transfer, local: p } if transfer == id && p == local)
+        );
+        (id, local)
+    };
+    let (cancel, first) = queue("cancelled");
+    let (keep, second) = queue("получено");
+    assert_ne!(cancel, keep);
+    app.send(Command::CancelTransfer {
+        pane: 1,
+        transfer: cancel,
+    });
+    assert_eq!(
+        transfer_row(&app, 1, name, TransferState::Cancelled),
+        cancel
+    );
+    server.request("release");
+    app.until(|e| matches!(e, Event::TransferUpdate { transfer, state: TransferState::Done, .. } if *transfer == keep));
+    assert_eq!(
+        std::fs::read_dir(first.parent().unwrap()).unwrap().count(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_dir(second.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert_eq!(std::fs::read(second).unwrap(), bytes);
+    assert_eq!(std::fs::read(source).unwrap(), bytes);
+    app.send(Command::Close(1));
+}
+
+#[cfg(windows)]
+#[test]
+fn dual_case_sync_never_opens_a_stage_for_an_occupied_alias() {
+    use portico_model::sync::Refusal;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut server, app) = comparison_session(tmp.path());
+    let local = tmp.path().join("selected");
+    std::fs::create_dir(&local).unwrap();
+    let names = ["lınk", "ſcript.sh"].map(String::from);
+    for name in &names {
+        std::fs::write(local.join(name), b"new").unwrap();
+    }
+    let before = server.status();
+    app.send(Command::SyncLocal {
+        pane: 1,
+        request: 1,
+        path: "/mode".into(),
+        local,
+        names: names.to_vec(),
+    });
+    let Event::Synced {
+        request: 1,
+        report,
+        refused,
+        ..
+    } = app.until(|e| matches!(e, Event::Synced { .. } | Event::SyncFailed { .. }))
+    else {
+        panic!("expected a refusal for each alias")
+    };
+    assert_eq!(server.line("save-stats"), "0 0 0 0 0 0");
+    assert_eq!(server.status()["files"], before["files"]);
+    assert_eq!((report.files, report.bytes, report.refused), (0, 0, 2));
+    assert_eq!(refused, names.map(|n| (n, Refusal::AppearedRemotely)));
+}
+
+#[cfg(windows)]
+#[test]
+fn sftp_sync_invalid_child_leaves_no_remote_root_and_allows_retry() {
+    use portico_model::sync::Report;
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut server, app) = comparison_session(tmp.path());
+    let local = tmp.path().join("selected");
+    let uploaded = local.join("uploaded");
+    fs::create_dir_all(&uploaded).unwrap();
+    fs::write(uploaded.join("leaf.txt"), b"defg").unwrap();
+    // Valid on NTFS, but exceeds the portable UTF-8 component limit.
+    let long = uploaded.join("界".repeat(86));
+    fs::write(&long, b"x").unwrap();
+    let sync = |request| {
+        app.send(Command::SyncLocal {
+            pane: 1,
+            request,
+            path: "/".into(),
+            local: local.clone(),
+            names: vec!["uploaded".into()],
+        });
+        app.until(|e| matches!(e, Event::Synced { .. } | Event::SyncFailed { .. }))
+    };
+    assert!(matches!(sync(1), Event::SyncFailed { request: 1, .. }));
+    assert_eq!(server.line("tree-dump"), "[]");
+    assert_eq!(server.line("save-stats"), "0 0 0 0 0 0");
+    assert_eq!(server.line("tree-stats"), "0 0");
+
+    fs::remove_file(long).unwrap();
+    let Event::Synced {
+        request: 2,
+        report,
+        path,
+        ..
+    } = sync(2)
+    else {
+        panic!("retry on the same connection failed");
+    };
+    assert_eq!(path, "/");
+    assert_eq!(
+        report,
+        Report {
+            files: 1,
+            dirs: 1,
+            bytes: 4,
+            refused: 0
+        }
+    );
+    assert_eq!(server.line("tree-stats"), "1 0");
+    assert_eq!(
+        server.line("tree-dump"),
+        r#"[{"path":"/uploaded/leaf.txt","hex":"64656667"}]"#
+    );
+    assert_eq!(server.line("stage-list"), "0");
+}
+
+#[cfg(windows)]
+#[test]
 fn sftp_sync_remote_root_preserves_the_compared_path_and_both_file_levels() {
     use portico_model::{compare::Verdict, sync::Report};
     use std::fs;
@@ -1902,7 +2120,7 @@ fn sftp_compare_reports_each_verdict_and_never_writes() {
     assert_eq!(keys, sorted, "rows are not in name order: {keys:?}");
 
     // Skipping a remote link must not make its name free for an upload.
-    for (request, name) in [(3, "link"), (4, "LINK")] {
+    for (request, name) in [(3, "link"), (4, "LINK"), (5, "lınk")] {
         let folder = temp.path().join(format!("collision-{request}"));
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join(name), b"new").unwrap();

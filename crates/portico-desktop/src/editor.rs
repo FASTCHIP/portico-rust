@@ -74,6 +74,7 @@ fn save_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if !path.is_absolute()
+        || !crate::forms::has_file_leaf(path)
         || bytes.len() > MAX
         || path.components().any(|c| match c {
             Component::ParentDir => true,
@@ -84,6 +85,9 @@ fn save_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if !crate::state::plain_folder(dir)? {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut f = tempfile::Builder::new()
         .prefix(".portico-draft-")
         .tempfile_in(dir)?;
@@ -506,6 +510,14 @@ impl Editor {
             view.over_limit = true;
             return false;
         }
+        // Keeping our side still requires a save decision, but it doesn't
+        // invalidate a comparison of the very same draft or its undo state.
+        if draft.body == merged {
+            self.merge = None;
+            self.dirty = true;
+            self.discard = false;
+            return true;
+        }
         draft.body = merged;
         self.search.invalidate();
         self.draft_changed();
@@ -556,9 +568,18 @@ impl Editor {
         });
         if native {
             let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            let key = ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::F11)
-                    || (full && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            let key = ctx.input_mut(|input| {
+                let mut toggle = false;
+                input.events.retain(|event| {
+                    let hit = matches!(event,
+                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if *modifiers == egui::Modifiers::NONE
+                                && (*key == egui::Key::F11 || (full && *key == egui::Key::Escape))
+                    );
+                    toggle |= hit;
+                    !hit
+                });
+                toggle
             });
             if ui
                 .button(if full {
@@ -880,6 +901,12 @@ impl Editor {
         } else {
             None
         }
+        // Moving the history cursor is not an edit when the text is identical.
+        .filter(|text| {
+            self.draft
+                .as_ref()
+                .is_some_and(|d| d.body.as_str() != *text)
+        })
         .map(str::to_owned);
         if let Some(text) = moved {
             self.search.invalidate();
@@ -1017,30 +1044,41 @@ impl Editor {
                 action = Action::Check;
             }
             let ready = connected && !self.pending && enabled;
-            if ui
+            let clicked = ui
                 .add_enabled(
                     ready,
                     egui::Button::new(t("Записать на сервер", "Write to server")),
                 )
-                .clicked()
-                || (ready
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)))
-            {
+                .clicked();
+            // Consume the shortcut even when the button was clicked this frame.
+            let shortcut = ready && ui.input_mut(|i| {
+                let before = i.events.len();
+                i.events.retain(|event| !matches!(event,
+                    egui::Event::Key {key: egui::Key::S, pressed: true, repeat: false, modifiers, ..}
+                        if modifiers.matches_exact(egui::Modifiers::COMMAND)
+                ));
+                i.events.len() != before
+            });
+            if clicked || shortcut {
+                // A simultaneous minimize must not hide the outcome of this save.
+                self.hidden = false;
                 self.pending = true;
                 self.notice.clear();
                 self.remote_saving = true;
                 self.discard = false;
                 action = Action::Save;
             }
-            self.picker.ui(ui, l, Some("draft.txt"), enabled);
+            // A shortcut may have started the remote save in this very frame.
+            let local_enabled = enabled && !self.remote_saving;
+            self.picker.ui(ui, l, Some("draft.txt"), local_enabled);
             let save = ui
                 .add_enabled(
-                    enabled && self.picker.path().is_some(),
+                    local_enabled && self.picker.path().is_some(),
                     egui::Button::new(t("Сохранить локальную копию", "Save local copy")),
                 )
                 .clicked();
             if save
-                && enabled
+                && local_enabled
                 && let Some(d) = &self.draft
             {
                 if let Some(path) = self.picker.path() {
@@ -1090,7 +1128,7 @@ impl Editor {
             }
         } else if ui
             .add_enabled(
-                !writing,
+                !writing && !self.remote_saving && self.writing.is_none(),
                 egui::Button::new(t("Закрыть редактор", "Close editor")),
             )
             .clicked()

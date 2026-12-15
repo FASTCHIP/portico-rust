@@ -106,6 +106,9 @@ pub struct PorticoApp {
     observed_ssh: Option<PaneId>,
     watching: Option<PaneId>,
     query: String,
+    favorites_only: bool,
+    active_group: Option<portico_model::DynamicGroup>,
+    group_draft: Option<portico_model::DynamicGroup>,
     book_index: sidebar::TreeIndex,
     folded: HashSet<String>,
     folder: String,
@@ -142,6 +145,9 @@ impl PorticoApp {
             observed_ssh: None,
             watching: None,
             query: String::new(),
+            favorites_only: false,
+            active_group: None,
+            group_draft: None,
             book_index: Default::default(),
             folded: HashSet::new(),
             folder: String::new(),
@@ -168,7 +174,12 @@ impl PorticoApp {
         if self.ws.offline
             && !matches!(
                 self.dialog,
-                Some(Dialog::About | Dialog::Folder(_) | Dialog::RenameFolder { .. })
+                Some(
+                    Dialog::About
+                        | Dialog::Folder(_)
+                        | Dialog::FolderTags { .. }
+                        | Dialog::RenameFolder { .. }
+                )
             )
         {
             self.dialog = None;
@@ -203,21 +214,38 @@ impl PorticoApp {
             .ws
             .active_tab()
             .is_some_and(|tab| tab.protocol == Some(Protocol::Rdp));
-        if !blocked
-            && !graphical
-            && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::T))
-        {
-            self.ws.local();
-        }
-        if !blocked
-            && interactive.is_none()
-            && last_interactive.is_none()
-            && !graphical
-            && ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F)
-            })
-        {
-            self.open_find();
+        if !blocked && interactive.is_none() && last_interactive.is_none() && !graphical {
+            // Use the modifiers at keydown, not those left at the end of the frame.
+            let (mut local, mut find) = (false, false);
+            ui.input_mut(|i| {
+                i.events.retain(|event| {
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    if !modifiers.ctrl || !modifiers.shift || modifiers.alt || modifiers.mac_cmd {
+                        return true;
+                    }
+                    match key {
+                        Key::T => local = true,
+                        Key::F => find = true,
+                        _ => return true,
+                    }
+                    false
+                })
+            });
+            if local {
+                self.ws.local();
+            }
+            if find {
+                self.open_find();
+            }
         }
         // Never intercept readline Ctrl+K, remote RDP input, authentication or editor prompts.
         if !blocked && self.ws.active.is_none() && last_interactive.is_none() && interactive.is_none()
@@ -588,6 +616,21 @@ impl PorticoApp {
                     self.focus_terminal = true;
                 }
                 if ui
+                    .add_enabled(
+                        !self.ws.offline
+                            && self.ws.profile().is_some_and(|p| p.protocol == Protocol::Ssh),
+                        raised(t("SSH: агент", "SSH: agent")),
+                    )
+                    .on_hover_text(t(
+                        "Один ключ в локальном SSH-агенте. Без проброса и перехода на пароль.",
+                        "Requires one key in the local SSH agent. No forwarding or password fallback.",
+                    ))
+                    .clicked()
+                {
+                    self.ws.connect_agent();
+                    self.focus_terminal = true;
+                }
+                if ui
                     .add_enabled(can_edit, raised(t("Настройки", "Settings")))
                     .clicked()
                 {
@@ -786,8 +829,11 @@ impl PorticoApp {
             .clicked()
         {
             self.ws.focus(id);
-            self.ws.connect_pane(id);
-            self.focus_terminal = true;
+            if let Some(profile) = self.ws.connect_pane(id) {
+                self.dialog = Some(Dialog::RestoredTelnet { pane: id, profile });
+            } else {
+                self.focus_terminal = true;
+            }
             ui.ctx().request_repaint();
         }
     }

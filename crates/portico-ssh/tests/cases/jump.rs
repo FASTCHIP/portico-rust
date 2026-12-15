@@ -23,6 +23,68 @@ async fn wait_closed(peer: &mut Fixture, connection: usize) {
     .unwrap();
 }
 #[tokio::test]
+async fn two_gateways_own_both_links_and_refuse_a_third() {
+    let mut target = Fixture::start();
+    let port = target.line();
+    let target_fp = target.line();
+    drop(zeroize::Zeroizing::new(target.line()));
+    let mut b = Fixture::start_args(&["--jump-only", &port]);
+    let middle = b.line();
+    let middle_fp = b.line();
+    drop(zeroize::Zeroizing::new(b.line()));
+    let mut a = Fixture::start_args(&["--jump-only", &middle]);
+    let ingress = Endpoint::new("127.0.0.1", a.line().parse().unwrap()).unwrap();
+    let first_fp = a.line();
+    drop(zeroize::Zeroizing::new(a.line()));
+    let first = probe_host_key(&ingress).await.unwrap();
+    assert_eq!(first.fingerprint(), first_fp);
+    let second = Endpoint::new("target.portico.invalid", middle.parse().unwrap()).unwrap();
+    let dest = Endpoint::new("target.portico.invalid", port.parse().unwrap()).unwrap();
+    let (_keep, mut rx) = oneshot::channel();
+    let route = JumpRoute::new(login(&ingress, &first.approve()).await, second).unwrap();
+    let (route, key) = route.probe(&mut rx).await.unwrap();
+    assert_eq!(key.fingerprint(), middle_fp);
+    let inner = route
+        .connect(&key.approve(), &mut rx)
+        .await
+        .unwrap()
+        .authenticate("jump-user", || async {
+            Ok(Credential::password("local-jump-only"))
+        })
+        .await
+        .unwrap();
+    assert!(target.status().contains(r#""connections":0"#));
+    let route = JumpRoute::new(inner, dest).unwrap();
+    let (route, key) = route.probe(&mut rx).await.unwrap();
+    assert_eq!(key.fingerprint(), target_fp);
+    let session = route
+        .connect(&key.approve(), &mut rx)
+        .await
+        .unwrap()
+        .authenticate("synthetic", || async {
+            Ok(Credential::password("fixture-only"))
+        })
+        .await
+        .unwrap();
+    let mut files = session.open_sftp(TransferLimits::default()).await.unwrap();
+    assert_eq!(
+        files.read_dir("/nested").await.unwrap().entries[0].name,
+        "seed.bin"
+    );
+    files.close().await.unwrap();
+    assert!(matches!(
+        JumpRoute::new(session, ingress),
+        Err(Error::Limit(_))
+    ));
+    for peer in [&mut b, &mut a] {
+        wait_closed(peer, 2).await;
+        let history = peer.status();
+        assert_eq!(history.matches("forward-request").count(), 2);
+        assert!(!history.contains("unexpected-session"));
+    }
+}
+
+#[tokio::test]
 async fn one_gateway_separate_pins_cancellation_and_target_channels() {
     let mut target = Fixture::start();
     let port: u16 = target.line().parse().unwrap();

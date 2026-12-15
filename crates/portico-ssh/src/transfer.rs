@@ -47,6 +47,40 @@ pub use tree::{
     Item as TreeItem, Kind as TreeKind, Limits as TreeLimits, Refuse as TreeRefuse,
     ScanError as TreeScanError, Step as TreeStep, plan as plan_tree, scan as scan_tree,
 };
+// Keep uppercase expansions such as ß → SS out of the filename comparison.
+// This is a conservative portability check, not a filesystem-specific collation.
+fn upper_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut mapped = c.to_uppercase();
+            match (mapped.next(), mapped.next()) {
+                (Some(single), None) => single,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// Occupied spellings in one directory, including non-comparable entries.
+#[derive(Default)]
+pub struct OccupiedNames {
+    lower: std::collections::HashSet<String>,
+    upper: std::collections::HashSet<String>,
+}
+
+impl OccupiedNames {
+    /// Record both keys even if another spelling already occupies one of them.
+    pub fn record(&mut self, name: &str) {
+        self.lower.insert(name.to_lowercase());
+        self.upper.insert(upper_name(name));
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        !self.lower.is_empty()
+            && (self.lower.contains(&name.to_lowercase()) || self.upper.contains(&upper_name(name)))
+    }
+}
+
 /// Conflicts with the lines each side holds, for a three-column save view.
 /// Refused above `merge::MAX_LINES` lines on any side instead of a partial answer.
 pub fn text_blocks(
@@ -155,6 +189,18 @@ fn join(dir: &str, name: &str) -> Result<String> {
     let joined = format!("{}/{name}", dir.trim_end_matches('/'));
     path(&joined)?;
     Ok(joined)
+}
+
+fn upload_stage(dir: &str, nonce: u64) -> Result<String> {
+    join(dir, &format!(".portico-{nonce:016x}.part"))
+}
+
+// Use exactly the same parents during preflight and transfer, including `/`.
+fn tree_file_parts<'a>(root: &str, relative: &'a str) -> (&'a str, String, &'a str) {
+    match relative.rsplit_once('/') {
+        Some((dir, name)) => (dir, format!("{}/{dir}", root.trim_end_matches('/')), name),
+        None => ("", root.to_owned(), relative),
+    }
 }
 
 /// Cancellation, pause and publish share one synchronised transition. An
@@ -335,6 +381,7 @@ enum Job {
 /// prevent remote cleanup.
 pub struct TransferSession {
     jobs: mpsc::Sender<Job>,
+    max_file_bytes: u64,
     editor_scope: std::sync::Arc<()>,
 }
 impl TransferSession {
@@ -453,6 +500,7 @@ impl TransferSession {
         });
         Ok(Self {
             jobs,
+            max_file_bytes: limits.max_file_bytes.min(MAX_FILE_BYTES),
             editor_scope: std::sync::Arc::new(()),
         })
     }
@@ -598,16 +646,74 @@ impl TransferSession {
         limits: tree::Limits,
         gate: TransferGate,
     ) -> Result<TreeReport> {
+        self.copy_tree(local_root, remote_dir, limits, gate, None)
+            .await
+    }
+
+    /// Sync one new child of the selected folder. Include the new root in the
+    /// report, but never create it if the local tree fails validation.
+    pub async fn upload_new_folder(
+        &mut self,
+        selected: &Path,
+        remote_parent: &str,
+        name: &str,
+        limits: tree::Limits,
+        gate: TransferGate,
+    ) -> Result<TreeReport> {
+        let target = join(remote_parent, name)?;
+        tree::check_dirs(selected, "")?;
+        self.copy_tree(&selected.join(name), &target, limits, gate, Some(selected))
+            .await
+    }
+
+    async fn copy_tree(
+        &mut self,
+        local_root: &Path,
+        remote_dir: &str,
+        limits: tree::Limits,
+        gate: TransferGate,
+        create_under: Option<&Path>,
+    ) -> Result<TreeReport> {
         path(remote_dir)?;
         let steps =
             tree::scan(local_root, limits).map_err(|e| Error::TreeRefused(format!("{e:?}")))?;
         let root = remote_dir.trim_end_matches('/');
+        // Check the whole plan before creating even the root. A short leaf
+        // may fit while its fixed-width temporary sibling does not.
+        for step in &steps {
+            match step {
+                tree::Step::Dir(dir) => {
+                    path(&format!("{root}/{dir}"))?;
+                }
+                tree::Step::File { path: file, size } => {
+                    if *size > self.max_file_bytes {
+                        return Err(Error::Limit("upload bytes"));
+                    }
+                    let (_, parent, name) = tree_file_parts(remote_dir, file);
+                    join(&parent, name)?;
+                    upload_stage(&parent, 0)?;
+                }
+            }
+        }
         let mut report = TreeReport::default();
+        let check_source = |dir: &str| {
+            if let Some(selected) = create_under {
+                tree::check_dirs(selected, "")?;
+            }
+            tree::check_dirs(local_root, dir)
+        };
+        if create_under.is_some() {
+            gate.checkpoint().await?;
+            check_source("")?;
+            self.mkdir(remote_dir).await?;
+            report.dirs += 1;
+            check_source("")?;
+        }
         for step in steps {
             gate.checkpoint().await?;
             match step {
                 tree::Step::Dir(relative) => {
-                    tree::check_dirs(local_root, &relative)?;
+                    check_source(&relative)?;
                     self.mkdir(&format!("{root}/{relative}")).await?;
                     report.dirs += 1;
                 }
@@ -615,14 +721,8 @@ impl TransferSession {
                     path: relative,
                     size,
                 } => {
-                    let (dir, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
-                    let parent = if dir.is_empty() {
-                        // Keep `/` nonempty; join trims separators at the leaf.
-                        remote_dir.to_owned()
-                    } else {
-                        format!("{root}/{dir}")
-                    };
-                    tree::check_dirs(local_root, dir)?;
+                    let (dir, parent, name) = tree_file_parts(remote_dir, &relative);
+                    check_source(dir)?;
                     let local = local_root.join(&relative);
                     let written = self
                         .upload_with_size(&local, &parent, name, Some(size), gate.clone())
@@ -630,7 +730,7 @@ impl TransferSession {
                     if written != size {
                         return Err(Error::LengthChanged);
                     }
-                    tree::check_dirs(local_root, dir)?;
+                    check_source(dir)?;
                     if !self
                         .verify_file(&local, &join(&parent, name)?, size)
                         .await?
@@ -843,7 +943,7 @@ impl Sftp {
         loop {
             active(reply)?;
             let names = match control("read remote directory page", self.raw.readdir(h)).await {
-                Err(e) if status(&e, StatusCode::Eof) => return Ok(entries),
+                Err(e) if status(&e, StatusCode::Eof) => break,
                 other => other?.files,
             };
             if names.is_empty()
@@ -865,6 +965,16 @@ impl Sftp {
                 }
             }
         }
+        // A directory and a file with the same name sort into different groups,
+        // but both would address the same path. Reject before combining CLOSE.
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        if entries
+            .iter()
+            .any(|entry| !seen.insert(entry.name.as_str()))
+        {
+            return Err(Error::SftpProtocol);
+        }
+        Ok(entries)
     }
     async fn upload(
         &self,
@@ -876,15 +986,18 @@ impl Sftp {
         reply: &Reply<u64>,
     ) -> Result<u64> {
         let dst = join(remote_dir, basename)?;
-        let meta = if expected.is_some() {
-            control(
-                "tree source metadata",
-                tokio::fs::symlink_metadata(local_file),
-            )
-            .await?
-        } else {
-            control("local upload metadata", tokio::fs::metadata(local_file)).await?
-        };
+        // The source may have waited in the queue since the user selected it.
+        // Check the immediate parent first, then the leaf without following links.
+        let parent = local_file
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        check_transfer_parent(parent).await?;
+        let meta = control(
+            "local upload metadata",
+            tokio::fs::symlink_metadata(local_file),
+        )
+        .await?;
         if !meta.is_file() {
             return Err(Error::NotAFile);
         }
@@ -901,24 +1014,24 @@ impl Sftp {
         if length > self.limits.max_file_bytes.min(MAX_FILE_BYTES) {
             return Err(Error::Limit("upload bytes"));
         }
-        // The pane learns the size before the first chunk, so it can show
-        // "0 of N" instead of a bare name.
-        gate.announce(length, 0);
         let dst = dst.as_str();
+        let stage = upload_stage(remote_dir, RandomState::new().hash_one(dst))?;
+        let stage = stage.as_str();
+        if stage == dst {
+            return Err(Error::InvalidBasename);
+        }
+        gate.checkpoint().await?;
+        active(reply)?;
+        // Announce only a transfer that passed local and remote path checks.
+        gate.announce(length, 0);
         match control("check remote destination", self.raw.lstat(dst)).await {
             Ok(_) => return Err(Error::DestinationExists),
             Err(ref e) if status(e, StatusCode::NoSuchFile) => {}
             Err(e) => return Err(e),
         }
+        // Cancellation during LSTAT need not close the reply channel.
+        gate.checkpoint().await?;
         active(reply)?;
-        let stage = join(
-            remote_dir,
-            &format!(".portico-{:016x}.part", RandomState::new().hash_one(dst)),
-        )?;
-        let stage = stage.as_str();
-        if stage == dst {
-            return Err(Error::InvalidBasename);
-        }
         let attrs = Attrs {
             permissions: Some(0o600),
             ..Attrs::default()
@@ -997,10 +1110,15 @@ impl Sftp {
             offset += n as u64;
             gate.report(offset);
         }
-        if control("check upload length", source.read(&mut chunk[..1])).await? != 0
-            || regular_size(&self.fstat(h).await?)? != length
-        {
+        if control("check upload length", source.read(&mut chunk[..1])).await? != 0 {
             return Err(Error::LengthChanged);
+        }
+        let finished = self.fstat(h).await?;
+        if regular_size(&finished)? != length {
+            return Err(Error::LengthChanged);
+        }
+        if finished.permissions.is_none_or(|m| m & 0o7077 != 0) {
+            return Err(Error::SftpProtocol);
         }
         Ok(offset)
     }
@@ -1012,6 +1130,9 @@ impl Sftp {
         gate: &TransferGate,
         reply: &Reply<u64>,
     ) -> Result<u64> {
+        // Inspect the selected name, not only the resolved destination. These
+        // checks do not pin the directory or any of its ancestors.
+        check_transfer_parent(local_dir).await?;
         let dir = control(
             "resolve download directory",
             tokio::fs::canonicalize(local_dir),
@@ -1023,6 +1144,7 @@ impl Sftp {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        check_transfer_parent(local_dir).await?;
         let announced = control("stat remote path", self.raw.lstat(remote))
             .await?
             .attrs;
@@ -1033,7 +1155,6 @@ impl Sftp {
         }
         active(reply)?;
         let version = stage::stage_name(remote, basename, announced.mtime.unwrap_or(0), length);
-        let mut cached = self.pending.take(remote, &dst, &version);
         // One remote handle carries both the prefix check and the suffix fetch.
         let handle = control(
             "open download source",
@@ -1041,6 +1162,8 @@ impl Sftp {
         )
         .await?
         .handle;
+        // A failed OPEN must leave the session's resumable stage intact.
+        let mut cached = self.pending.take(remote, &dst, &version);
         // Resolve the private stage and the resume offset. A local stage whose
         // bytes are not the announced document's prefix is proven foreign (a
         // name, a size and a time are only a hint, never an identity), so it is
@@ -1048,14 +1171,20 @@ impl Sftp {
         // would leave the download impossible while the hidden stage stayed.
         let mut restarted = false;
         let (part, start, mut out) = loop {
-            let part = match cached.take() {
-                Some(p) => p,
+            let stage = match cached.take() {
+                Some(p) => Ok(p),
                 None => {
                     let (r, d, v) = (remote.to_owned(), dst.clone(), version.clone());
-                    local_fs(move || stage::Part::create(r, d, v)).await?
+                    local_fs(move || stage::Part::create(r, d, v)).await
                 }
             };
-            let (writer, local_len) = part.writer()?;
+            let (part, (writer, local_len)) = match stage.and_then(|part| {
+                let writer = part.writer()?;
+                Ok((part, writer))
+            }) {
+                Ok(ready) => ready,
+                Err(e) => return combine(Err(e), self.close(&handle).await),
+            };
             let mut out = File::from_std(writer);
             let start = match resume::plan(Some(local_len), length, limit) {
                 resume::Resume::Refuse(resume::RefuseReason::TooLarge) => {
@@ -1317,56 +1446,52 @@ impl Sftp {
         )
         .await?
         .handle;
-        let mut remote_buf = vec![0u8; CHUNK];
-        let mut local_buf = vec![0u8; CHUNK];
-        let mut offset = 0u64;
-        let mut same = true;
-        let mut result = Ok(());
-        while offset < length {
-            if reply.is_closed() {
-                result = Err(Error::Cancelled);
-                break;
-            }
-            let want = (length - offset).min(CHUNK as u64) as usize;
-            match control(
-                "read verify target",
-                self.raw.read(&handle, offset, want as u32),
-            )
-            .await
-            {
-                Ok(packet) => {
-                    if packet.data.len() != want {
-                        same = false;
-                        break;
-                    }
-                    remote_buf[..want].copy_from_slice(&packet.data);
+        let result: Result<bool> = async {
+            let mut local_buf = vec![0u8; CHUNK];
+            let mut offset = 0u64;
+            while offset < length {
+                active(reply)?;
+                let want = (length - offset).min(CHUNK as u64) as usize;
+                let data = match control(
+                    "read verify target",
+                    self.raw.read(&handle, offset, want as u32),
+                )
+                .await
+                {
+                    Err(e) if status(&e, StatusCode::Eof) => return Ok(false),
+                    response => response?.data,
+                };
+                // A short DATA packet advances both files by its actual length.
+                let got = data.len();
+                if got == 0 || got > want {
+                    return Ok(false);
                 }
-                Err(Error::Sftp(WireError::Status(ref s))) if s.status_code == StatusCode::Eof => {
-                    same = false;
-                    break;
+                control(
+                    "read verify source",
+                    source.read_exact(&mut local_buf[..got]),
+                )
+                .await?;
+                if data != local_buf[..got] {
+                    return Ok(false);
                 }
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
+                offset += got as u64;
             }
-            if let Err(e) = control(
-                "read verify source",
-                source.read_exact(&mut local_buf[..want]),
-            )
-            .await
-            {
-                result = Err(e);
-                break;
+            // Matching prefixes do not rule out growth after the initial stats,
+            // including when both files were reported empty.
+            active(reply)?;
+            if control("read verify source", source.read(&mut local_buf[..1])).await? != 0 {
+                return Err(Error::LengthChanged);
             }
-            if remote_buf[..want] != local_buf[..want] {
-                same = false;
-                break;
+            active(reply)?;
+            match control("read verify target", self.raw.read(&handle, offset, 1)).await {
+                Err(e) if status(&e, StatusCode::Eof) => Ok(true),
+                Ok(_) => Ok(false),
+                Err(e) => Err(e),
             }
-            offset += want as u64;
         }
+        .await;
         let closed = self.close(&handle).await;
-        result?;
+        let same = result?;
         closed?;
         Ok(same)
     }
@@ -1491,6 +1616,15 @@ fn active<T>(reply: &Reply<T>) -> Result<()> {
     }
     Ok(())
 }
+async fn check_transfer_parent(dir: &Path) -> Result<()> {
+    let meta = control(
+        "check local transfer directory",
+        tokio::fs::symlink_metadata(dir.components().as_path()),
+    )
+    .await?;
+    crate::check_directory_metadata(&meta).map_err(Error::Io)
+}
+
 async fn local_fs<T: Send + 'static>(
     task: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -1512,6 +1646,664 @@ fn combine<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct SetupPeer {
+        remove_dir: Option<PathBuf>,
+        trace: std::sync::mpsc::Sender<&'static str>,
+        fail_close: bool,
+    }
+
+    impl russh_sftp::server::Handler for SetupPeer {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::Failure
+        }
+        async fn lstat(
+            &mut self,
+            id: u32,
+            _: String,
+        ) -> std::result::Result<russh_sftp::protocol::Attrs, StatusCode> {
+            Ok(russh_sftp::protocol::Attrs {
+                id,
+                attrs: Attrs {
+                    size: Some(5),
+                    permissions: Some(0o100600),
+                    ..Default::default()
+                },
+            })
+        }
+        async fn open(
+            &mut self,
+            id: u32,
+            _: String,
+            flags: OpenFlags,
+            _: Attrs,
+        ) -> std::result::Result<russh_sftp::protocol::Handle, StatusCode> {
+            assert_eq!(flags.bits(), OpenFlags::READ.bits());
+            self.trace.send("open").unwrap();
+            // Make local stage creation fail only after destination preflight.
+            let dir = self.remove_dir.take().ok_or(StatusCode::Failure)?;
+            std::fs::remove_dir(dir).unwrap();
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: "source".into(),
+            })
+        }
+        async fn close(
+            &mut self,
+            id: u32,
+            h: SftpHandle,
+        ) -> std::result::Result<russh_sftp::protocol::Status, StatusCode> {
+            assert_eq!(h.as_bytes(), b"source");
+            self.trace.send("close").unwrap();
+            if self.fail_close {
+                return Err(StatusCode::Failure);
+            }
+            Ok(russh_sftp::protocol::Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        }
+    }
+
+    pub(super) async fn session(peer: impl russh_sftp::server::Handler + Send + 'static) -> Sftp {
+        let (client, server) = tokio::io::duplex(1024);
+        russh_sftp::server::run(server, peer).await;
+        let raw = RawSftpSession::new_with_config(client, Config::default());
+        raw.init().await.unwrap();
+        Sftp {
+            raw,
+            limits: TransferLimits::default(),
+            pending: stage::Pending::default(),
+            posix_rename: false,
+            statvfs: false,
+            previous_ticks: None,
+            info: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_rejects_duplicate_rows_and_closes_once() {
+        use russh_sftp::protocol::{File, Handle, Name, Status};
+        use std::result::Result as StdResult;
+        struct Pages {
+            pages: std::vec::IntoIter<Vec<File>>,
+            closes: std::sync::mpsc::Sender<()>,
+            fail_close: bool,
+        }
+        impl russh_sftp::server::Handler for Pages {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::Failure
+            }
+            async fn realpath(&mut self, id: u32, path: String) -> StdResult<Name, StatusCode> {
+                Ok(Name {
+                    id,
+                    files: vec![File::dummy(path)],
+                })
+            }
+            async fn opendir(&mut self, id: u32, _: String) -> StdResult<Handle, StatusCode> {
+                Ok(Handle {
+                    id,
+                    handle: "dir".into(),
+                })
+            }
+            async fn readdir(&mut self, id: u32, h: SftpHandle) -> StdResult<Name, StatusCode> {
+                assert_eq!(h.as_bytes(), b"dir");
+                Ok(Name {
+                    id,
+                    files: self.pages.next().ok_or(StatusCode::Eof)?,
+                })
+            }
+            async fn close(&mut self, _: u32, h: SftpHandle) -> StdResult<Status, StatusCode> {
+                assert_eq!(h.as_bytes(), b"dir");
+                self.closes.send(()).unwrap();
+                Err(if self.fail_close {
+                    StatusCode::Failure
+                } else {
+                    StatusCode::Ok
+                })
+            }
+        }
+        async fn list(pages: Vec<Vec<File>>, limit: usize, fail_close: bool) -> Result<Directory> {
+            let (closes, rx) = std::sync::mpsc::channel();
+            let mut sftp = session(Pages {
+                pages: pages.into_iter(),
+                closes,
+                fail_close,
+            })
+            .await;
+            sftp.limits.max_entries = limit;
+            let (reply, _keep) = oneshot::channel();
+            let result = sftp.read_dir("/", &reply).await;
+            assert_eq!(rx.try_iter().count(), 1);
+            result
+        }
+        let file = || File::dummy("a");
+        let dir = |name| {
+            File::new(
+                name,
+                Attrs {
+                    permissions: Some(0o40755),
+                    ..Default::default()
+                },
+            )
+        };
+        let valid = list(
+            vec![
+                vec![File::dummy("."), file()],
+                vec![File::dummy("."), dir("A")],
+            ],
+            4,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            valid
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "a"]
+        );
+        assert!(matches!(
+            list(vec![vec![File::dummy(".")], vec![file()]], 1, false).await,
+            Err(Error::Limit("SFTP directory entries"))
+        ));
+        let split = || vec![vec![dir("a"), dir("z")], vec![file()]];
+        for pages in [split(), vec![vec![file(), file()]]] {
+            assert!(matches!(
+                list(pages, 3, false).await,
+                Err(Error::SftpProtocol)
+            ));
+        }
+        assert!(
+            matches!(list(split(), 3, true).await, Err(Error::Cleanup {operation, ..}) if matches!(*operation, Error::SftpProtocol))
+        );
+    }
+
+    async fn setup_peer(
+        remove_dir: Option<PathBuf>,
+        fail_close: bool,
+    ) -> (Sftp, std::sync::mpsc::Receiver<&'static str>) {
+        let (trace, events) = std::sync::mpsc::channel();
+        let sftp = session(SetupPeer {
+            remove_dir,
+            trace,
+            fail_close,
+        })
+        .await;
+        (sftp, events)
+    }
+
+    struct UploadProbe {
+        cancel_on_stat: Option<TransferGate>,
+        events: std::sync::mpsc::Sender<(&'static str, usize)>,
+    }
+    impl russh_sftp::server::Handler for UploadProbe {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::Failure
+        }
+        async fn lstat(
+            &mut self,
+            id: u32,
+            name: String,
+        ) -> std::result::Result<russh_sftp::protocol::Attrs, StatusCode> {
+            self.events.send(("stat", name.len())).unwrap();
+            if let Some(gate) = &self.cancel_on_stat {
+                assert!(gate.try_cancel());
+            }
+            if name == "/exists" {
+                return Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: Attrs::default(),
+                });
+            }
+            Err(StatusCode::NoSuchFile)
+        }
+        async fn open(
+            &mut self,
+            _: u32,
+            name: String,
+            _: OpenFlags,
+            _: Attrs,
+        ) -> std::result::Result<russh_sftp::protocol::Handle, StatusCode> {
+            self.events.send(("open", name.len())).unwrap();
+            Err(StatusCode::PermissionDenied)
+        }
+    }
+
+    async fn probe_upload(
+        dir: &str,
+        name: &str,
+        gate: TransferGate,
+        cancel_on_stat: bool,
+    ) -> (Result<u64>, Vec<(&'static str, usize)>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("file");
+        std::fs::write(&src, b"abc").unwrap();
+        let (events, trace) = std::sync::mpsc::channel();
+        let sftp = session(UploadProbe {
+            cancel_on_stat: cancel_on_stat.then(|| gate.clone()),
+            events,
+        })
+        .await;
+        let (reply, _rx) = oneshot::channel();
+        let result = sftp.upload(&src, dir, name, None, &gate, &reply).await;
+        (result, trace.try_iter().collect())
+    }
+
+    #[tokio::test]
+    async fn upload_stage_limit_precedes_progress_and_remote_stat() {
+        let dir = format!("/{}", "я".repeat(2032));
+        assert_eq!(dir.len(), 4065);
+        let gate = TransferGate::default();
+        let (result, trace) = probe_upload(&dir, "x", gate.clone(), false).await;
+        assert_eq!(trace, [("stat", 4067), ("open", 4096)]);
+        assert!(status(&result.unwrap_err(), StatusCode::PermissionDenied));
+        assert_eq!(
+            gate.progress().borrow().map(|p| (p.done, p.total)),
+            Some((0, 3))
+        );
+        let (result, trace) = probe_upload("/", "exists", TransferGate::default(), false).await;
+        assert!(matches!(result, Err(Error::DestinationExists)));
+        assert_eq!(trace, [("stat", 7)]);
+        let gate = TransferGate::default();
+        let (result, trace) = probe_upload(&(dir + "x"), "x", gate.clone(), false).await;
+        assert!(matches!(result, Err(Error::InvalidRemotePath)));
+        assert!(trace.is_empty(), "{trace:?}");
+        assert!(gate.progress().borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_cancel_before_stat_sends_no_request() {
+        let gate = TransferGate::default();
+        assert!(gate.try_cancel());
+        let (result, trace) = probe_upload("/", "x", gate.clone(), false).await;
+        assert!(trace.is_empty(), "{trace:?}");
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(gate.progress().borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_cancel_during_stat_skips_exclusive_open() {
+        let (result, trace) = probe_upload("/", "x", TransferGate::default(), true).await;
+        assert_eq!(trace, [("stat", 2)]);
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn upload_stage_checks_final_permissions_before_publishing() {
+        use russh_sftp::protocol::{self, Handle, Status};
+        use std::result::Result as StdResult;
+        struct Peer {
+            stage: Option<String>,
+            written: bool,
+            mode: u32,
+            size: u64,
+            trace: std::sync::mpsc::Sender<&'static str>,
+        }
+        impl russh_sftp::server::Handler for Peer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::Failure
+            }
+            async fn lstat(
+                &mut self,
+                _: u32,
+                name: String,
+            ) -> StdResult<protocol::Attrs, StatusCode> {
+                assert_eq!(name, "/out");
+                Err(StatusCode::NoSuchFile)
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                name: String,
+                flags: OpenFlags,
+                _: Attrs,
+            ) -> StdResult<Handle, StatusCode> {
+                assert_eq!(
+                    flags.bits(),
+                    (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE).bits()
+                );
+                assert_ne!(name, "/out");
+                self.stage = Some(name);
+                self.trace.send("open").unwrap();
+                Ok(Handle {
+                    id,
+                    handle: "stage".into(),
+                })
+            }
+            async fn fstat(
+                &mut self,
+                id: u32,
+                h: SftpHandle,
+            ) -> StdResult<protocol::Attrs, StatusCode> {
+                assert_eq!(h.as_bytes(), b"stage");
+                self.trace.send("stat").unwrap();
+                let (size, mode) = if self.written {
+                    (self.size, self.mode)
+                } else {
+                    (0, 0o100600)
+                };
+                Ok(protocol::Attrs {
+                    id,
+                    attrs: Attrs {
+                        size: Some(size),
+                        permissions: Some(mode),
+                        ..Default::default()
+                    },
+                })
+            }
+            async fn write(
+                &mut self,
+                _: u32,
+                h: SftpHandle,
+                offset: u64,
+                bytes: Vec<u8>,
+            ) -> StdResult<Status, StatusCode> {
+                assert_eq!(h.as_bytes(), b"stage");
+                assert_eq!(offset, 0);
+                assert_eq!(bytes, b"abc");
+                self.written = true;
+                self.trace.send("write").unwrap();
+                Err(StatusCode::Ok)
+            }
+            async fn close(&mut self, _: u32, h: SftpHandle) -> StdResult<Status, StatusCode> {
+                assert_eq!(h.as_bytes(), b"stage");
+                self.trace.send("close").unwrap();
+                Err(StatusCode::Ok)
+            }
+            async fn remove(&mut self, _: u32, name: String) -> StdResult<Status, StatusCode> {
+                assert_eq!(self.stage.take(), Some(name));
+                self.trace.send("remove").unwrap();
+                Err(StatusCode::Ok)
+            }
+            async fn rename(
+                &mut self,
+                _: u32,
+                from: String,
+                to: String,
+            ) -> StdResult<Status, StatusCode> {
+                assert_eq!(self.stage.take(), Some(from));
+                assert_eq!(to, "/out");
+                self.trace.send("rename").unwrap();
+                Err(StatusCode::Ok)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        std::fs::write(&src, b"abc").unwrap();
+        for (size, mode) in [(3, 0o100600), (4, 0o100644), (3, 0o100644), (3, 0o104600)] {
+            let (trace, events) = std::sync::mpsc::channel();
+            let sftp = session(Peer {
+                stage: None,
+                written: false,
+                mode,
+                size,
+                trace,
+            })
+            .await;
+            let (reply, _rx) = oneshot::channel();
+            let outcome = sftp
+                .upload(&src, "/", "out", None, &TransferGate::default(), &reply)
+                .await;
+            let last = if mode == 0o100600 { "rename" } else { "remove" };
+            assert_eq!(
+                events.try_iter().collect::<Vec<_>>(),
+                ["open", "stat", "write", "stat", "close", last]
+            );
+            match (size, mode) {
+                (4, _) => assert!(matches!(outcome, Err(Error::LengthChanged))),
+                (_, 0o100600) => assert_eq!(outcome.unwrap(), 3),
+                _ => assert!(matches!(outcome, Err(Error::SftpProtocol))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn download_setup_preserves_the_prefix_if_remote_open_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().canonicalize().unwrap().join("out");
+        let version = stage::stage_name("/src", "out", 0, 5);
+        let part = stage::Part::create("/src".into(), dst.clone(), version.clone()).unwrap();
+        std::io::Write::write_all(&mut part.writer().unwrap().0, b"abc").unwrap();
+        let (mut sftp, events) = setup_peer(None, false).await;
+        sftp.pending.remember(part);
+        let (reply, _rx) = oneshot::channel();
+        let err = sftp
+            .download("/src", tmp.path(), "out", &TransferGate::default(), &reply)
+            .await
+            .unwrap_err();
+        assert!(status(&err, StatusCode::Failure));
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["open"]);
+        assert!(!dst.exists());
+        let part = sftp
+            .pending
+            .take("/src", &dst, &version)
+            .expect("retained partial");
+        let (mut file, len) = part.writer().unwrap();
+        assert_eq!(len, 3);
+        let mut bytes = [0; 3];
+        std::io::Read::read_exact(&mut file, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"abc");
+    }
+
+    #[tokio::test]
+    async fn download_setup_closes_once_on_local_error_and_reports_both_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("target");
+        for fail_close in [false, true] {
+            std::fs::create_dir(&folder).unwrap();
+            let (mut sftp, events) = setup_peer(Some(folder.clone()), fail_close).await;
+            let (reply, _rx) = oneshot::channel();
+            let err = sftp
+                .download("/src", &folder, "out", &TransferGate::default(), &reply)
+                .await
+                .unwrap_err();
+            assert!(!folder.exists());
+            assert_eq!(events.try_iter().collect::<Vec<_>>(), ["open", "close"]);
+            let operation = if fail_close {
+                let Error::Cleanup { operation, cleanup } = err else {
+                    panic!("lost cleanup error")
+                };
+                assert!(status(&cleanup, StatusCode::Failure));
+                *operation
+            } else {
+                err
+            };
+            assert!(matches!(operation, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_fragments_checks_the_tail_and_closes_on_every_outcome() {
+        use russh_sftp::{
+            protocol::{self, Data, Handle, Status},
+            server,
+        };
+        use std::sync::mpsc::channel;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Eof,
+            ExtraByte,
+            EmptyData,
+            Failure,
+            LocalAppend,
+        }
+        struct Peer {
+            size: u64,
+            end: End,
+            source: PathBuf,
+            tail: Option<&'static [u8]>,
+            cancel: Option<oneshot::Receiver<Result<bool>>>,
+            trace: std::sync::mpsc::Sender<Option<(u64, u32)>>,
+        }
+        impl server::Handler for Peer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::Failure
+            }
+            async fn lstat(
+                &mut self,
+                id: u32,
+                _: String,
+            ) -> std::result::Result<protocol::Attrs, StatusCode> {
+                Ok(protocol::Attrs {
+                    id,
+                    attrs: Attrs {
+                        size: Some(self.size),
+                        permissions: Some(0o100600),
+                        ..Default::default()
+                    },
+                })
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                _: String,
+                flags: OpenFlags,
+                _: Attrs,
+            ) -> std::result::Result<Handle, StatusCode> {
+                assert_eq!(flags.bits(), OpenFlags::READ.bits());
+                if self.end == End::LocalAppend {
+                    let mut file = tokio::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&self.source)
+                        .await
+                        .unwrap();
+                    file.write_all(b"!").await.unwrap();
+                    file.flush().await.unwrap();
+                }
+                Ok(Handle {
+                    id,
+                    handle: "file".into(),
+                })
+            }
+            async fn read(
+                &mut self,
+                id: u32,
+                h: SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> std::result::Result<Data, StatusCode> {
+                assert_eq!(h.as_bytes(), b"file");
+                self.trace.send(Some((offset, len))).unwrap();
+                let bytes: &[u8] = match offset {
+                    n if n == self.size => match self.end {
+                        End::ExtraByte => b"!",
+                        End::EmptyData => b"",
+                        End::Failure => return Err(StatusCode::Failure),
+                        _ => return Err(StatusCode::Eof),
+                    },
+                    0 => {
+                        self.cancel.take();
+                        b"abc"
+                    }
+                    3 => b"defg",
+                    7 => self.tail.take().ok_or(StatusCode::Eof)?,
+                    _ => return Err(StatusCode::Failure),
+                };
+                Ok(Data {
+                    id,
+                    data: bytes.to_vec(),
+                })
+            }
+            async fn close(
+                &mut self,
+                id: u32,
+                h: SftpHandle,
+            ) -> std::result::Result<Status, StatusCode> {
+                assert_eq!(h.as_bytes(), b"file");
+                self.trace.send(None).unwrap();
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+        }
+        async fn verify(
+            size: u64,
+            tail: Option<&'static [u8]>,
+            cancel: bool,
+            end: End,
+        ) -> (Result<bool>, Vec<Option<(u64, u32)>>) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("source");
+            std::fs::write(&path, &b"abcdefghij"[..size as usize]).unwrap();
+            let (client, server) = tokio::io::duplex(1024);
+            let (trace, events) = channel();
+            let (reply, rx) = oneshot::channel();
+            let mut peer = Peer {
+                size,
+                end,
+                source: path.clone(),
+                tail,
+                cancel: None,
+                trace,
+            };
+            if cancel {
+                peer.cancel = Some(rx);
+            }
+            server::run(server, peer).await;
+            let raw = RawSftpSession::new_with_config(client, Config::default());
+            raw.init().await.unwrap();
+            let sftp = Sftp {
+                raw,
+                limits: TransferLimits::default(),
+                pending: stage::Pending::default(),
+                posix_rename: false,
+                statvfs: false,
+                previous_ticks: None,
+                info: None,
+            };
+            let result = sftp.verify(&path, "/target", size, &reply).await;
+            (result, events.try_iter().collect())
+        }
+        let (cancelled, seen) = verify(10, None, true, End::Eof).await;
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert_eq!(seen, [Some((0, 10)), None]);
+        let reads = [Some((0, 10)), Some((3, 7)), Some((7, 3))];
+        for tail in [Some(&b"hiX"[..]), Some(b""), Some(b"hijk"), None] {
+            let (result, seen) = verify(10, tail, false, End::Eof).await;
+            assert!(!result.unwrap());
+            assert_eq!(seen, [reads.as_slice(), &[None]].concat());
+        }
+        for size in [10, 0] {
+            for end in [
+                End::LocalAppend,
+                End::ExtraByte,
+                End::EmptyData,
+                End::Failure,
+                End::Eof,
+            ] {
+                let (result, seen) = verify(size, Some(b"hij"), false, end).await;
+                let mut expected = if size == 0 {
+                    Vec::new()
+                } else {
+                    reads.to_vec()
+                };
+                if end != End::LocalAppend {
+                    expected.push(Some((size, 1)));
+                }
+                expected.push(None);
+                match end {
+                    End::LocalAppend => assert!(matches!(result, Err(Error::LengthChanged))),
+                    End::Failure => assert!(status(&result.unwrap_err(), StatusCode::Failure)),
+                    _ => assert_eq!(result.unwrap(), end == End::Eof, "{size} {end:?}: {seen:?}"),
+                }
+                assert_eq!(seen, expected, "{size} {end:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn paused_publish_wakes_on_resume_or_dropped_consumer() {
         for resume in [true, false] {
