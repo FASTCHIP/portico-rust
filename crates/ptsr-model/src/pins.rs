@@ -52,6 +52,21 @@ pub fn mask(fingerprint: &str) -> String {
     format!("SHA256:{}…{}", group(&hex[..8]), group(&hex[60..]))
 }
 
+/// SSH uses unpadded base64 rather than the hex used by RDP certificates.
+/// Keep the same eight and four characters in the trust list and diagnostics.
+pub fn mask_ssh(fingerprint: &str) -> String {
+    match fingerprint.strip_prefix("SHA256:") {
+        Some(s)
+            if s.len() == 43
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) =>
+        {
+            format!("SHA256:{}…{}", &s[..8], &s[39..])
+        }
+        _ => INVALID.to_owned(),
+    }
+}
+
 /// Whether a fingerprint has the exact shape the store writes: the `SHA256:`
 /// prefix and 64 hex digits. Only the shape is checked here; the store remains
 /// the authority that a pin actually exists.

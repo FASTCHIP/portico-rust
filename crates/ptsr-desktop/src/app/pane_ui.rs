@@ -178,9 +178,65 @@ impl PtsrApp {
         };
         let connected = tab.stage == Stage::Connected;
         let mut reconnect = false;
+        let mut stop_text = false;
+        let mut stop_drive = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("RDP · {}", stage_name(lang, tab.stage)));
+            if desktop.print_controls(ui, lang, blocked) {
+                self.dialog = Some(Dialog::SavePrint {
+                    pane,
+                    selection: Default::default(),
+                    failed: false,
+                });
+            }
             if connected {
+                if let Some(meter) = desktop.sound.as_ref().and_then(std::sync::Weak::upgrade)
+                    && let Some((frames, left, right)) = meter.reading()
+                {
+                    if frames == 0 {
+                        ui.small(t("Звук: ожидание PCM", "Sound: waiting for PCM"));
+                    } else {
+                        let state = if left == 0 && right == 0 {
+                            t("Звук: тишина", "Sound: silence")
+                        } else {
+                            t("Звук: есть сигнал", "Sound: signal received")
+                        };
+                        let format = t("48000 Гц · стерео · кадров", "48000 Hz · stereo · frames");
+                        let peak = t("пики", "peaks");
+                        ui.small(format!(
+                            "{state} · {format}: {frames} · {peak} L/R: {left}/{right}"
+                        ));
+                    }
+                }
+                if let Some(label) = desktop.text_access_label(lang) {
+                    ui.strong(label);
+                    if desktop.text_access().is_some_and(|(policy, _)| policy.advertised()) {
+                        stop_text = ui.add_enabled(!blocked, Button::new(t("Остановить обмен текстом", "Stop text sharing")))
+                            .on_hover_text(t("Только в этой панели, включая автовосстановление. Профиль не изменится.", "Only in this pane, including automatic retries. The profile will not change."))
+                            .clicked();
+                    }
+                }
+                if let Some(access) = desktop.drive_access() {
+                    use ptsr_model::rdp::{DriveAccess, RDP_SHARE_DOS_NAME};
+                    let mode = match access {
+                        DriveAccess::WritableFolder => {
+                            t("папка, чтение и запись", "folder, read and write")
+                        }
+                        DriveAccess::ReadOnlyFolder => {
+                            t("папка, только чтение", "folder, read only")
+                        }
+                        DriveAccess::SingleFile => {
+                            t("один файл, только чтение", "one file, read only")
+                        }
+                    };
+                    ui.strong(format!(
+                        "{} {RDP_SHARE_DOS_NAME} {mode}",
+                        t("Сейчас", "Now")
+                    ));
+                    stop_drive = ui.add_enabled(!blocked, Button::new(t("Отключить P:", "Disconnect P:")))
+                        .on_hover_text(t("Прекратить доступ к файлам только в этой панели, включая автовосстановление. Профиль не изменится.", "Stop file access only in this pane, including automatic retries. The profile will not change."))
+                        .clicked();
+                }
                 ui.checkbox(
                     &mut desktop.shrink_only,
                     t("Без увеличения", "Don't upscale"),
@@ -208,6 +264,12 @@ impl PtsrApp {
         let mut lost_resize = false;
         if connected {
             let shown = desktop.show(ui, pane, lang, !blocked);
+            if stop_text {
+                self.ws.send(Command::StopRdpText { pane });
+            }
+            if stop_drive {
+                self.ws.send(Command::StopRdpDrive { pane });
+            }
             self.ws.send_rdp(pane, shown.inputs);
             if let Some((width, height)) = shown.resize {
                 // The size still has to be handed to the worker; do that after

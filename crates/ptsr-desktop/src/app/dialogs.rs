@@ -4,6 +4,74 @@ use crate::{
     state::Challenge,
 };
 
+pub(super) enum LoginKey {
+    Manual(crate::picker::Selection),
+    Saved(ptsr_model::keys::KeyEntry),
+}
+
+impl LoginKey {
+    fn manual() -> Self {
+        Self::Manual(crate::picker::Selection::default())
+    }
+
+    fn path(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Manual(picker) => picker.path().filter(|p| p.is_file()),
+            Self::Saved(entry) => crate::forms::valid_local(&entry.path),
+        }
+    }
+
+    /// Return true on a change of identity so a passphrase cannot follow it.
+    fn ui(&mut self, ui: &mut Ui, lang: Language, list: &ptsr_model::keys::KeyList) -> bool {
+        let t = |a, b| lang.text(a, b);
+        let mut changed = false;
+        if let Self::Saved(entry) = self
+            && list.get(entry.id) != Some(entry)
+        {
+            *self = Self::manual();
+            changed = true;
+        }
+        if !list.is_empty() {
+            ui.label(t("Из менеджера ключей", "From key manager"));
+            ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                for entry in list.entries() {
+                    let selected = matches!(self, Self::Saved(row) if row.id == entry.id);
+                    ui.push_id(entry.id, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(selected, &entry.label).clicked() && !selected {
+                                *self = Self::Saved(entry.clone());
+                                changed = true;
+                            }
+                            ui.monospace(crate::state::short_fingerprint(&entry.fingerprint, 16));
+                        });
+                    });
+                }
+            });
+        }
+        match self {
+            Self::Manual(picker) => picker.ui(ui, lang, None, true),
+            Self::Saved(entry) => {
+                ui.strong(format!("{} · {}", entry.label, entry.algorithm.as_str()));
+                ui.add(egui::Label::new(&entry.path).wrap());
+                if crate::forms::valid_local(&entry.path).is_none() {
+                    warning(
+                        ui,
+                        t(
+                            "Нужен локальный путь к файлу.",
+                            "A local file path is required.",
+                        ),
+                    );
+                }
+                if ui.button(t("Выбрать вручную", "Choose manually")).clicked() {
+                    *self = Self::manual();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
 impl PtsrApp {
     pub(super) fn modal(&mut self, ctx: &egui::Context, lang: Language) {
         let Some(mut dialog) = self.dialog.take() else {
@@ -55,6 +123,14 @@ impl PtsrApp {
                             form.share_write_dispatched(self.ws.share_set(profile, root));
                             DialogAction::Stay
                         }
+                        Command::SetRdpReadOnlyFolder { profile, root, .. } => {
+                            form.share_write_dispatched(self.ws.share_read_only_folder(profile, root));
+                            DialogAction::Stay
+                        }
+                        Command::SetRdpFile { profile, path, .. } => {
+                            form.share_write_dispatched(self.ws.share_file(profile, path));
+                            DialogAction::Stay
+                        }
                         Command::ClearRdpShare { profile, .. } => {
                             form.share_write_dispatched(self.ws.share_clear(profile));
                             DialogAction::Stay
@@ -93,20 +169,24 @@ impl PtsrApp {
                     ui.heading(t("Настройки", "Settings"));
                     settings_ui(ui, form, lang)
                 }
-                Dialog::DeleteProfile { id, name } => confirm(
-                    ui,
-                    lang,
-                    t("Удалить сессию?", "Delete this session?"),
-                    name,
-                    Command::DeleteProfile(id.clone()),
-                ),
-                Dialog::DeleteAccount { id, name } => confirm(
-                    ui,
-                    lang,
-                    t("Удалить учётную запись?", "Delete this account?"),
-                    name,
-                    Command::DeleteAccount(id.clone()),
-                ),
+                Dialog::DeleteProfile(p) => {
+                    ui.heading(t("Удалить сессию?", "Delete this session?"));
+                    ui.label(&p.name);
+                    let folder = if p.folder.is_empty() { "/" } else { &p.folder };
+                    ui.label(format!("{}: {folder}", t("Папка", "Folder")));
+                    let host = if p.host.contains(':') && !p.host.starts_with('[') {
+                        format!("[{}]", p.host)
+                    } else {
+                        p.host.clone()
+                    };
+                    ui.label(format!("{} · {host}:{}", crate::forms::protocol_name(p.protocol), p.port));
+                    confirm(ui, lang, &p.username, self.ws.snapshot.profiles.contains(p), || Command::DeleteProfile(p.clone()))
+                }
+                Dialog::DeleteAccount(a) => {
+                    ui.heading(t("Удалить учётную запись?", "Delete this account?"));
+                    ui.label(&a.name);
+                    confirm(ui, lang, &a.username, self.ws.snapshot.accounts.contains(a), || Command::DeleteAccount(a.clone()))
+                }
                 Dialog::Promote { id, name } => {
                     ui.heading(t(
                         "Скопировать пароль в книгу?",
@@ -211,14 +291,12 @@ impl PtsrApp {
                         DialogAction::Stay
                     }
                 }
-                Dialog::DeleteFolder { path } => {
+                Dialog::DeleteFolder { expected, stale } => {
                     ui.heading(t("Удалить папку?", "Delete this folder?"));
-                    ui.label(RichText::new(path.as_str()).monospace());
-                    let (profiles, folders) = super::sidebar::folder_usage(
-                        &self.ws.snapshot.folders,
-                        &self.ws.snapshot.profiles,
-                        path,
-                    );
+                    ui.add(egui::Label::new(RichText::new(&expected.path).monospace()).wrap());
+                    let profiles = expected.profiles.len();
+                    let folders = expected.folders.len();
+                    *stale |= !expected.matches(&self.ws.snapshot);
                     ui.label(format!(
                         "{}: {profiles} · {}: {folders} ({})",
                         t("Сессии", "Sessions"),
@@ -229,22 +307,58 @@ impl PtsrApp {
                         "Удаляются записи PTSR внутри папки. Файлы и сеансы на серверах не затрагиваются.",
                         "PTSR entries inside the folder are deleted. Files and sessions on servers are untouched.",
                     ));
-                    warning(
-                        ui,
-                        t(
+                    deletion_preview(ui, expected);
+                    let editable = folder_editable(ui);
+                    let button = if *stale {
+                        warning(ui, lang.deletion_refused());
+                        t("Удаление недоступно", "Deletion unavailable")
+                    } else {
+                        warning(ui, t(
                             "Восстановить удалённые подключения в PTSR нельзя.",
                             "PTSR cannot restore deleted connections.",
-                        ),
-                    );
-                    let editable = folder_editable(ui);
-                    if ui
-                        .add_enabled(editable, Button::new(t("Удалить папку", "Delete folder")))
-                        .clicked()
-                    {
-                        DialogAction::Send(Command::DeleteFolder { path: path.clone() })
+                        ));
+                        t("Удалить папку", "Delete folder")
+                    };
+                    if ui.add_enabled(editable && !*stale, Button::new(button)).clicked() {
+                        DialogAction::Send(Command::DeleteFolder { expected: expected.clone() })
                     } else {
                         DialogAction::Stay
                     }
+                }
+                Dialog::SoundOnce(profile) => {
+                    ui.heading(t("Проверка звука RDP", "RDP sound check"));
+                    ui.label(format!("{} — {}@{}:{}", profile.name, profile.username, profile.host, profile.port));
+                    ui.label(t(
+                        "Только этот вход: измерять звук с сервера и показывать пики за сеанс. Без воспроизведения и записи.",
+                        "Only this login: measure incoming audio and show session peaks. No playback or recording.",
+                    ));
+                    if ui.button(t("Разрешить на один вход", "Allow for this login")).clicked() {
+                        DialogAction::ConnectOnce
+                    } else { DialogAction::Stay }
+                }
+                Dialog::PrintOnce(profile) => {
+                    ui.heading(t("Приём задания печати по RDP", "Receive an RDP print job"));
+                    ui.label(format!("{} — {}@{}:{}", profile.name, profile.username, profile.host, profile.port));
+                    ui.label(t(
+                        "Только этот вход: одно задание до 1 МиБ в память. Без печати и автоматического сохранения.",
+                        "Only this login: one job up to 1 MiB in memory. No printing or automatic saving.",
+                    ));
+                    if ui.button(t("Разрешить на один вход", "Allow for this login")).clicked() {
+                        DialogAction::ConnectOnce
+                    } else { DialogAction::Stay }
+                }
+                Dialog::SavePrint { selection, failed, .. } => {
+                    ui.heading(t("Новый файл .prn", "New .prn file"));
+                    ui.label(t("Данные сервера не проверены. Перезапись запрещена.", "Untrusted server data. Existing files cannot be replaced."));
+                    selection.ui(ui, lang, Some("job.prn"), true);
+                    if *failed {
+                        warning(ui, t("Не записано. Выберите новое имя .prn в локальной папке.", "Not saved. Choose a new .prn name in a local folder."));
+                    }
+                    let path = selection.path().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("prn")));
+                    if ui.add_enabled(path.is_some(), Button::new(t("Сохранить новый файл", "Save new file"))).clicked()
+                        && let Some(path) = path {
+                        DialogAction::WritePrint(path)
+                    } else { DialogAction::Stay }
                 }
                 Dialog::Telnet(profile) | Dialog::RestoredTelnet { profile, .. } => {
                     ui.heading(t("Подключиться по Telnet?", "Connect using Telnet?"));
@@ -257,9 +371,42 @@ impl PtsrApp {
                         DialogAction::ConnectTelnet(profile.clone())
                     } else { DialogAction::Stay }
                 }
-                Dialog::Journal { pane, consent } => self.journal(ui, lang, *pane, *consent),
+                Dialog::Journal { pane, generation, consent } => self.journal(ui, lang, *pane, *generation, *consent),
                 Dialog::Keys(form) => self.keys(ui, lang, form),
                 Dialog::Trust(form) => self.trust(ui, lang, form),
+                Dialog::Security(stop) if ctx.content_rect().height() < 700.0 => ScrollArea::vertical()
+                    .auto_shrink([true, false])
+                    .max_height((ctx.content_rect().height() - 90.0).max(100.0))
+                    .show(ui, |ui| self.security_overview(ui, lang, stop))
+                    .inner,
+                Dialog::Security(stop) => self.security_overview(ui, lang, stop),
+                Dialog::Drafts => self.draft_list(ui, lang),
+                Dialog::DraftDestination { name, picker } => {
+                    ui.heading(t("Восстановить черновик", "Recover draft"));
+                    ui.monospace(name.as_str());
+                    ui.label(t("Выберите новый локальный файл вне профиля.", "Choose a new local file outside the profile."));
+                    picker.ui(ui, lang, Some("draft.txt"), true);
+                    let path = picker.path().filter(|p| ptsr_model::draft_destination(p));
+                    if ui.add_enabled(path.is_some(), Button::new(t("Проверить путь", "Review destination"))).clicked()
+                        && let Some(destination) = path
+                    {
+                        DialogAction::Open(Dialog::ConfirmDraft { name: name.clone(), destination })
+                    } else {
+                        DialogAction::Stay
+                    }
+                }
+                Dialog::ConfirmDraft { name, destination } => {
+                    ui.set_max_width(460.0);
+                    ui.heading(t("Восстановить черновик?", "Recover draft?"));
+                    ui.monospace(name.as_str());
+                    warning(ui, t("Новый файл будет содержать открытый текст. Защищённая копия останется в профиле.", "The new file will contain plaintext. The protected copy will remain in the profile."));
+                    ui.add(egui::Label::new(destination.display().to_string()).wrap());
+                    if ui.button(t("Сохранить открытый текст", "Save plaintext")).clicked() {
+                        DialogAction::Send(Command::RecoverDraft { name: name.clone(), destination: destination.clone() })
+                    } else {
+                        DialogAction::Stay
+                    }
+                }
                 Dialog::DeleteRemote {
                     pane,
                     dir,
@@ -536,7 +683,7 @@ impl PtsrApp {
                     }
                 }
             };
-            let dismiss = if matches!(dialog, Dialog::About) { t("Закрыть", "Close") } else { t("Отмена", "Cancel") };
+            let dismiss = if matches!(dialog, Dialog::About | Dialog::Security(_)) { t("Закрыть", "Close") } else { t("Отмена", "Cancel") };
             if ui.button(dismiss).clicked() {
                 DialogAction::Close
             } else {
@@ -554,10 +701,22 @@ impl PtsrApp {
                 self.focus_terminal = true;
             }
             DialogAction::Open(next) => self.dialog = Some(next),
-            DialogAction::Send(Command::ListRdpPins) => {
-                if self.ws.pins_load()
-                    && let Dialog::Trust(form) = &mut dialog
-                {
+            DialogAction::Send(command @ Command::RecoverDraft { .. }) => {
+                if self.ws.send(command) {
+                    self.ws.notice = lang
+                        .text("Восстановление черновика…", "Recovering draft…")
+                        .into();
+                } else {
+                    self.dialog = Some(dialog);
+                }
+            }
+            DialogAction::Send(cmd @ (Command::ListRdpPins | Command::ListSshPins)) => {
+                let requested = if matches!(cmd, Command::ListSshPins) {
+                    self.ws.ssh_pins_load()
+                } else {
+                    self.ws.pins_load()
+                };
+                if requested && let Dialog::Trust(form) = &mut dialog {
                     form.confirm = None;
                 }
                 self.dialog = Some(dialog);
@@ -585,9 +744,9 @@ impl PtsrApp {
                     Command::RenameFolder { path, name } => Some(
                         super::sidebar::folder_after_rename(&self.folder, path, name.trim()),
                     ),
-                    Command::DeleteFolder { path } => {
-                        Some(super::sidebar::folder_after_delete(&self.folder, path))
-                    }
+                    Command::DeleteFolder { expected } => Some(
+                        super::sidebar::folder_after_delete(&self.folder, &expected.path),
+                    ),
                     _ => None,
                 };
                 if self.ws.send(command) {
@@ -650,6 +809,35 @@ impl PtsrApp {
                     .into();
                 self.focus_terminal = true;
             }
+            DialogAction::ConnectOnce => match dialog {
+                Dialog::PrintOnce(target) => self
+                    .ws
+                    .confirm_rdp_once(target, crate::state::RdpOnce::Print),
+                Dialog::SoundOnce(target) => self
+                    .ws
+                    .confirm_rdp_once(target, crate::state::RdpOnce::Sound),
+                _ => {}
+            },
+            DialogAction::WritePrint(path) => {
+                if let Dialog::SavePrint { pane, failed, .. } = &mut dialog
+                    && self.ws.active == Some(*pane)
+                    && let Some(tab) = self.ws.tab_mut(*pane)
+                    && let crate::state::Content::Desktop(desktop) = &mut tab.content
+                    && let Some(crate::rdp_view::PrintJob::Ready(bytes)) = &desktop.print
+                {
+                    if crate::editor::save_new_bounded(&path, bytes, 1024 * 1024).is_ok() {
+                        desktop.print = None;
+                        self.ws.notice = t(
+                            "Задание сохранено в новый файл.",
+                            "Job saved to a new file.",
+                        )
+                        .into();
+                    } else {
+                        *failed = true;
+                        self.dialog = Some(dialog);
+                    }
+                }
+            }
             DialogAction::ConnectTelnet(profile) => {
                 match dialog {
                     Dialog::RestoredTelnet { pane, .. } => {
@@ -689,12 +877,27 @@ impl PtsrApp {
             } => {
                 // The store refuses a stale row and answers with what it holds
                 // now; the window stays open so the person sees the result.
-                self.ws.pins_forget(host, port, fingerprint);
+                if matches!(&dialog, Dialog::Trust(form) if form.ssh) {
+                    self.ws.ssh_pins_request(Some(ptsr_model::pins::Pin {
+                        host,
+                        port,
+                        fingerprint,
+                    }));
+                } else {
+                    self.ws.pins_forget(host, port, fingerprint);
+                }
                 self.dialog = Some(dialog);
             }
         }
     }
-    fn journal(&mut self, ui: &mut Ui, lang: Language, pane: u64, consent: bool) -> DialogAction {
+    fn journal(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        pane: u64,
+        generation: u64,
+        consent: bool,
+    ) -> DialogAction {
         let t = |a, b| lang.text(a, b);
         ui.heading(t("Журнал сеанса", "Session journal"));
         ui.label(t(
@@ -705,7 +908,12 @@ impl PtsrApp {
             "Содержимое терминала, текст экрана, адрес сервера и имя пользователя в журнал не попадают. Без отметки согласия файл не создаётся.",
             "Terminal content, screen text, server address and user name never reach the journal. Without the consent mark no file is created.",
         ));
-        if self.ws.offline || !self.ws.tab(pane).is_some_and(|tab| tab.connected_ssh()) {
+        if self.ws.offline
+            || !self
+                .ws
+                .tab(pane)
+                .is_some_and(|tab| tab.connected_ssh() && tab.ssh_generation == generation)
+        {
             ui.label(t(
                 "Сеанс SSH недоступен. Запись невозможна.",
                 "SSH session unavailable. Recording is not possible.",
@@ -737,6 +945,7 @@ impl PtsrApp {
         {
             action = DialogAction::Open(Dialog::Journal {
                 pane,
+                generation,
                 consent: checked,
             });
         }
@@ -991,10 +1200,7 @@ impl PtsrApp {
                                 )));
                             }
                             if ui.button(t("Удалить", "Delete")).clicked() {
-                                action = DialogAction::Open(Dialog::DeleteAccount {
-                                    id: a.id.clone(),
-                                    name: a.name.clone(),
-                                });
+                                action = DialogAction::Open(Dialog::DeleteAccount(a.clone()));
                             }
                         });
                         ui.end_row();
@@ -1006,6 +1212,437 @@ impl PtsrApp {
         });
         action
     }
+
+    fn live_rdp_counts(
+        &self,
+        ui: &mut Ui,
+        lang: Language,
+    ) -> BTreeMap<PaneId, ptsr_model::rdp::DriveAccess> {
+        use crate::state::Content;
+        use ptsr_model::rdp::DriveAccess;
+
+        // Use the very same observations for the displayed counts and the confirmation.
+        let mut drives = BTreeMap::new();
+        let (mut writable, mut read_only, mut files) = (0, 0, 0);
+        let (mut to_remote, mut to_local, mut waiting) = (0usize, 0usize, 0usize);
+        for tab in &self.ws.tabs {
+            if tab.stage == Stage::Connected
+                && let Content::Desktop(view) = &tab.content
+            {
+                if let Some((policy, ready)) = view.text_access() {
+                    if ready {
+                        to_remote += usize::from(policy.to_remote);
+                        to_local += usize::from(policy.to_local);
+                    } else if policy.advertised() {
+                        waiting += 1;
+                    }
+                }
+                if let Some(access) = view.drive_access() {
+                    drives.insert(tab.id, access);
+                    match access {
+                        DriveAccess::WritableFolder => writable += 1,
+                        DriveAccess::ReadOnlyFolder => read_only += 1,
+                        DriveAccess::SingleFile => files += 1,
+                    }
+                }
+            }
+        }
+        ui.strong(lang.text(
+            "Открытые панели RDP с диском P:",
+            "Open RDP panes with drive P:",
+        ));
+        ui.label(format!(
+            "{} {writable} · {} {read_only} · {} {files}",
+            lang.text("Папка с записью:", "Writable folder:"),
+            lang.text("Только чтение:", "Read-only folder:"),
+            lang.text("Один файл:", "Single file:"),
+        ));
+        ui.strong(lang.text(
+            "Обмен текстом в открытых панелях RDP",
+            "Text sharing in open RDP panes",
+        ));
+        ui.label(format!(
+            "{} {to_remote} · {} {to_local} · {} {waiting}",
+            lang.text("На сервер:", "To server:"),
+            lang.text("С сервера:", "From server:"),
+            lang.text("Ожидают канала:", "Waiting for channel:"),
+        ));
+        drives
+    }
+
+    fn security_overview(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        stop: &mut crate::forms::DriveStop,
+    ) -> DialogAction {
+        use crate::forms::DriveStop;
+        use crate::state::{SecurityChange, SecurityState};
+        let t = |a, b| lang.text(a, b);
+        ui.heading(t("Центр безопасности", "Security center"));
+        let drives = self.live_rdp_counts(ui, lang);
+        if let DriveStop::Confirm { targets, stale } = stop {
+            *stale |= *targets != drives;
+            ui.strong(format!(
+                "{} {}",
+                t("Панелей для отключения:", "Panes to disconnect:"),
+                targets.len()
+            ));
+            ui.label(t(
+                "Отключится только диск P:. Сеансы и профили не изменятся.",
+                "Only drive P: will disconnect. Sessions and profiles will stay unchanged.",
+            ));
+            if *stale {
+                warning(
+                    ui,
+                    t(
+                        "Панели или права изменились. Проверьте список заново.",
+                        "Panes or permissions changed. Review the list again.",
+                    ),
+                );
+            }
+            let confirm = ui
+                .add_enabled(
+                    !*stale,
+                    Button::new(t("Подтвердить отключение P:", "Confirm disconnecting P:")),
+                )
+                .clicked();
+            if ui.button(t("Отмена", "Cancel")).clicked() {
+                *stop = DriveStop::Idle;
+            } else if confirm && !*stale {
+                // A queued request is not an ACK. Only RdpDriveAccess changes the live counts.
+                let mut failed = 0;
+                for &pane in targets.keys() {
+                    if !self.ws.send(Command::StopRdpDrive { pane }) {
+                        failed += 1;
+                    }
+                }
+                *stop = if failed == 0 {
+                    DriveStop::Idle
+                } else {
+                    DriveStop::NotSent(failed)
+                };
+            }
+            return DialogAction::Stay;
+        }
+        if drives.is_empty() {
+            *stop = DriveStop::Idle;
+        } else if !matches!(
+            self.ws.security,
+            SecurityState::Ready {
+                confirming: Some(_),
+                ..
+            }
+        ) {
+            if let DriveStop::NotSent(count) = stop {
+                warning(
+                    ui,
+                    &format!(
+                        "{} {count}. {}",
+                        t("Не отправлено:", "Not sent:"),
+                        t("Проверьте доступ и повторите.", "Check access and retry.")
+                    ),
+                );
+            }
+            if ui
+                .button(t(
+                    "Отключить P: во всех панелях…",
+                    "Disconnect P: in all panes…",
+                ))
+                .clicked()
+            {
+                *stop = DriveStop::Confirm {
+                    targets: drives,
+                    stale: false,
+                };
+                return DialogAction::Stay;
+            }
+        }
+        ui.separator();
+        match &mut self.ws.security {
+            SecurityState::Loading(_) => {
+                ui.label(t("Чтение сводки…", "Reading overview…"));
+                return DialogAction::Stay;
+            }
+            SecurityState::Unavailable => warning(
+                ui,
+                t(
+                    "Сводка недоступна. Повторите запрос.",
+                    "Overview unavailable. Try again.",
+                ),
+            ),
+            SecurityState::Saving(_) => {
+                ui.label(t("Сохранение…", "Saving…"));
+                return DialogAction::Stay;
+            }
+            SecurityState::Revoked(change) => {
+                ui.label(match change {
+                    SecurityChange::Text => t(
+                        "Обмен текстом отключён в профилях RDP.",
+                        "Text sharing disabled in saved RDP profiles.",
+                    ),
+                    SecurityChange::Drives => t(
+                        "Сохранённые разрешения на файлы и папки RDP отозваны.",
+                        "Saved RDP file and folder permissions revoked.",
+                    ),
+                });
+                ui.small(t(
+                    "Права открытых вкладок могут отличаться.",
+                    "Open tabs may have different permissions.",
+                ));
+            }
+            SecurityState::Refused => warning(
+                ui,
+                t(
+                    "Не удалось сохранить. Обновите сводку и проверьте профили.",
+                    "Could not save. Refresh the overview and check the profiles.",
+                ),
+            ),
+            SecurityState::Ready {
+                data,
+                targets,
+                confirming,
+                stale,
+            } => {
+                ui.strong(t("Закрепления", "Pinned identities"));
+                ui.label(format!(
+                    "{} {}",
+                    t("Ключи SSH:", "SSH keys:"),
+                    data.ssh_pins
+                ));
+                ui.label(format!(
+                    "{} {}",
+                    t("Сертификаты RDP:", "RDP certificates:"),
+                    data.rdp_pins
+                ));
+                ui.separator();
+                ui.strong(t(
+                    "Обмен текстом в сохранённых профилях RDP",
+                    "Text sharing in saved RDP profiles",
+                ));
+                ui.label(format!(
+                    "{} {}",
+                    t("На сервер:", "To server:"),
+                    data.to_remote
+                ));
+                ui.label(format!(
+                    "{} {}",
+                    t("С сервера:", "From server:"),
+                    data.to_local
+                ));
+                ui.small(t(
+                    "Права открытых вкладок могут отличаться.",
+                    "Open tabs may have different permissions.",
+                ));
+                if !targets.is_empty() {
+                    ui.label(format!(
+                        "{} {}",
+                        t("Профилей RDP:", "RDP profiles:"),
+                        targets.len()
+                    ));
+                    if *confirming == Some(SecurityChange::Text) {
+                        ui.strong(t(
+                            "Отключить оба направления во всех этих профилях?",
+                            "Disable both directions in all these profiles?",
+                        ));
+                        let confirm = ui
+                            .add_enabled(
+                                !*stale,
+                                Button::new(t("Подтвердить отключение", "Confirm disabling")),
+                            )
+                            .clicked();
+                        if ui.button(t("Отмена", "Cancel")).clicked() {
+                            *confirming = None;
+                        } else if confirm {
+                            self.ws.revoke_rdp_text();
+                            return DialogAction::Stay;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !*stale && confirming.is_none(),
+                            Button::new(t("Отключить обмен текстом…", "Disable text sharing…")),
+                        )
+                        .clicked()
+                    {
+                        *confirming = Some(SecurityChange::Text);
+                    }
+                }
+                if *stale {
+                    warning(
+                        ui,
+                        t(
+                            "Профили изменились. Обновите сводку.",
+                            "Profiles changed. Refresh the overview.",
+                        ),
+                    );
+                }
+                ui.separator();
+                ui.strong(t(
+                    "Файлы и папки в профилях RDP",
+                    "Files and folders in saved RDP profiles",
+                ));
+                let drives = &data.drives;
+                for (label, count) in [
+                    (t("Папки с записью:", "Writable folders:"), drives.writable),
+                    (
+                        t("Папки только для чтения:", "Read-only folders:"),
+                        drives.read_only,
+                    ),
+                    (t("Отдельные файлы:", "Single files:"), drives.files),
+                ] {
+                    ui.label(format!("{label} {count}"));
+                }
+                if *confirming == Some(SecurityChange::Drives) {
+                    ui.strong(t(
+                        "Отозвать доступ во всех профилях RDP?",
+                        "Revoke access in all RDP profiles?",
+                    ));
+                    ui.small(t(
+                        "Открытые сеансы сохранят доступ до переподключения.",
+                        "Open sessions keep access until reconnect.",
+                    ));
+                    let confirm = ui
+                        .button(t("Подтвердить отзыв", "Confirm revocation"))
+                        .clicked();
+                    if ui.button(t("Отмена", "Cancel")).clicked() {
+                        *confirming = None;
+                    } else if confirm {
+                        self.ws.revoke_rdp_drives();
+                        return DialogAction::Stay;
+                    }
+                } else if drives.any()
+                    && ui
+                        .add_enabled(
+                            confirming.is_none(),
+                            Button::new(t(
+                                "Отозвать доступ к файлам и папкам…",
+                                "Revoke file and folder access…",
+                            )),
+                        )
+                        .clicked()
+                {
+                    *confirming = Some(SecurityChange::Drives);
+                }
+                ui.separator();
+                ui.strong(t("Аварийные копии редактора", "Editor recovery copies"));
+                if let Some(used) = data.drafts_used {
+                    let limit = ptsr_model::DraftInventory::LIMIT;
+                    ui.label(format!("{} {used}/{limit}", t("Занято:", "Used:")));
+                    if used >= limit {
+                        warning(
+                            ui,
+                            t(
+                                "Нет места для аварийной копии. Запись на сервер заблокирована.",
+                                "No room for a recovery copy. Server save is blocked.",
+                            ),
+                        );
+                    }
+                } else {
+                    warning(
+                        ui,
+                        t(
+                            "Не удалось прочитать список черновиков.",
+                            "Could not read the draft list.",
+                        ),
+                    );
+                }
+            }
+        }
+        ui.separator();
+        let mut action = DialogAction::Stay;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(t("Ключи серверов SSH", "SSH host keys"))
+                .clicked()
+                && self.ws.ssh_pins_load()
+            {
+                action = DialogAction::Open(Dialog::Trust(TrustForm {
+                    ssh: true,
+                    ..Default::default()
+                }));
+            }
+            if ui
+                .button(t("Сертификаты RDP", "RDP certificates"))
+                .clicked()
+                && self.ws.pins_load()
+            {
+                action = DialogAction::Open(Dialog::Trust(TrustForm::default()));
+            }
+            if ui.button(t("Черновики", "Drafts")).clicked() && self.ws.load_drafts() {
+                action = DialogAction::Open(Dialog::Drafts);
+            }
+        });
+        if ui.button(t("Обновить", "Refresh")).clicked() {
+            self.ws.load_security();
+        }
+        action
+    }
+
+    fn draft_list(&self, ui: &mut Ui, lang: Language) -> DialogAction {
+        use crate::state::DraftList;
+        let t = |a, b| lang.text(a, b);
+        ui.heading(t("Защищённые черновики SFTP", "Protected SFTP drafts"));
+        let mut action = DialogAction::Stay;
+        match &self.ws.drafts {
+            DraftList::Loading => {
+                ui.label(t("Чтение списка черновиков…", "Reading draft list…"));
+            }
+            DraftList::Unavailable => warning(
+                ui,
+                t(
+                    "Не удалось прочитать список черновиков.",
+                    "Could not read the draft list.",
+                ),
+            ),
+            DraftList::Ready(inventory) => {
+                let used = inventory.used();
+                let limit = ptsr_model::DraftInventory::LIMIT;
+                ui.label(format!("{} {used}/{limit}", t("Занято:", "Used:")));
+                ui.label(format!(
+                    "{} {} · {} {}",
+                    t("Старые копии:", "Legacy copies:"),
+                    inventory.legacy,
+                    t("Не учитываются:", "Ignored:"),
+                    inventory.ignored
+                ));
+                if used >= limit {
+                    warning(
+                        ui,
+                        t(
+                            "Нет места для аварийной копии. Запись на сервер заблокирована.",
+                            "No room for a recovery copy. Server save is blocked.",
+                        ),
+                    );
+                } else {
+                    ui.label(t(
+                        "Есть место для аварийной копии.",
+                        "Room for a recovery copy is available.",
+                    ));
+                }
+                let rows = &inventory.protected;
+                if rows.is_empty() {
+                    ui.label(t("Нет защищённых черновиков.", "No protected drafts."));
+                    return action;
+                }
+                ui.label(t(
+                    "Выберите копию для восстановления.",
+                    "Select a copy to recover.",
+                ));
+                ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    for name in rows {
+                        if ui.button(name).clicked() {
+                            action = DialogAction::Open(Dialog::DraftDestination {
+                                name: name.clone(),
+                                picker: crate::picker::Selection::default(),
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        action
+    }
+
     /// The pinned-certificate window (plan items 7.1 and 8.1). It shows what the
     /// store last reported and nothing else: a request that failed is shown as
     /// unreadable, not as an empty list, and a revoke needs a second click on
@@ -1018,26 +1655,56 @@ impl PtsrApp {
     ) -> DialogAction {
         let t = |a, b| lang.text(a, b);
         ui.set_min_width(620.0);
-        ui.heading(t("Закреплённые сертификаты RDP", "Pinned RDP certificates"));
-        ui.label(t(
+        let pins = if form.ssh {
+            &self.ws.ssh_pins
+        } else {
+            &self.ws.pins
+        };
+        let refresh = || {
+            DialogAction::Send(if form.ssh {
+                Command::ListSshPins
+            } else {
+                Command::ListRdpPins
+            })
+        };
+        if form.ssh {
+            ui.heading(t("Отпечатки серверов SSH", "SSH host fingerprints"));
+            ui.label(t("При смене ключа вход блокируется. Перед отзывом сверьте новый отпечаток с администратором.", "A changed key blocks login. Verify the new fingerprint with your administrator before revoking the old one."));
+            match self.ws.ssh_revoked {
+                Some(true) => {
+                    ui.label(t("Доверие к ключу отозвано.", "Host key trust revoked."));
+                }
+                Some(false) => warning(
+                    ui,
+                    t(
+                        "Отзыв не выполнен. Проверьте текущий список.",
+                        "Revocation failed. Check the current list.",
+                    ),
+                ),
+                None => (),
+            }
+        } else {
+            ui.heading(t("Закреплённые сертификаты RDP", "Pinned RDP certificates"));
+            ui.label(t(
             "Доверие закрепляет сертификат за адресом и портом. Пока закрепление есть, сервер с другим сертификатом по этому адресу будет отвергнут.",
             "Trust pins one certificate to an address and port. While the pin exists, a server presenting a different certificate at that address is refused.",
         ));
+        }
         ui.small(t(
             "Отпечаток показан неполностью: восемь первых и четыре последних знака. Полное значение нужно только для сверки с администратором.",
             "The fingerprint is shown in part: eight leading and four trailing digits. The full value is only for checking with an administrator.",
         ));
         let mut action = DialogAction::Stay;
-        if !self.ws.pins.loaded() {
+        if !pins.loaded() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(t("Чтение списка закреплений…", "Reading the pin list…"));
             });
             return action;
         }
-        if self.ws.pins.unreadable() {
+        if pins.unreadable() {
             form.confirm = None;
-            let message = if self.ws.pins.too_large {
+            let message = if pins.too_large {
                 t(
                     "Список закреплений слишком велик для показа. Отзыв в этом окне недоступен.",
                     "The pin list is too large to display. Revoke is unavailable in this window.",
@@ -1050,7 +1717,7 @@ impl PtsrApp {
             };
             warning(ui, message);
             if ui.button(t("Прочитать заново", "Read again")).clicked() {
-                action = DialogAction::Send(Command::ListRdpPins);
+                action = refresh();
             }
             return action;
         }
@@ -1058,7 +1725,7 @@ impl PtsrApp {
         // removed or changed that row, the confirmation is dropped instead of
         // moving onto its neighbour.
         if let Some((host, port, fingerprint)) = &form.confirm
-            && !self.ws.pins.rows().iter().any(|row| {
+            && !pins.rows().iter().any(|row| {
                 row.host == *host && row.port == *port && row.fingerprint == *fingerprint
             })
         {
@@ -1070,24 +1737,33 @@ impl PtsrApp {
                 t("Показать полный отпечаток", "Show the full fingerprint"),
             );
             if ui.button(t("Обновить", "Refresh")).clicked() {
-                action = DialogAction::Send(Command::ListRdpPins);
+                action = refresh();
             }
         });
         ui.separator();
-        let rows = self.ws.pins.rows();
+        let rows = pins.rows();
         if rows.is_empty() {
-            ui.label(t(
-                "Закреплённых сертификатов нет.",
-                "No certificates are pinned.",
-            ));
+            ui.label(if form.ssh {
+                t(
+                    "Нет закреплённых ключей SSH.",
+                    "No SSH host keys are pinned.",
+                )
+            } else {
+                t(
+                    "Закреплённых сертификатов нет.",
+                    "No certificates are pinned.",
+                )
+            });
         }
-        let conflicts = self.ws.pins.conflicts();
+        let conflicts = pins.conflicts();
         ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             for row in rows {
                 ui.horizontal(|ui| {
                     ui.monospace(format!("{}:{}", row.host, row.port));
                     let shown = if form.full {
                         row.fingerprint.clone()
+                    } else if form.ssh {
+                        ptsr_model::pins::mask_ssh(&row.fingerprint)
                     } else {
                         ptsr_model::pins::mask(&row.fingerprint)
                     };
@@ -1128,10 +1804,17 @@ impl PtsrApp {
             }
         });
         if form.confirm.is_some() {
-            ui.small(t(
-                "Отзыв нельзя отменить: при следующем входе сертификат будет запрошен заново.",
-                "A revoke cannot be undone: the next sign-in asks about the certificate again.",
-            ));
+            ui.small(if form.ssh {
+                t(
+                    "При следующем входе потребуется снова подтвердить ключ сервера.",
+                    "The next login will require host key verification again.",
+                )
+            } else {
+                t(
+                    "Отзыв нельзя отменить: при следующем входе сертификат будет запрошен заново.",
+                    "A revoke cannot be undone: the next sign-in asks about the certificate again.",
+                )
+            });
         }
         action
     }
@@ -1159,6 +1842,7 @@ impl PtsrApp {
         let response = egui::Modal::new(egui::Id::new(("connection-challenge",pane))).show(ctx, |ui| {
             ui.set_min_width(350.0);
             ui.small(format!("{title} · #{pane}"));
+            let mut key_changed = false;
             let trust = match challenge {
                 Challenge::Jump{step,gateway,target,fingerprint,..} => {
                     use ptsr_model::JumpStep::*;
@@ -1192,10 +1876,13 @@ impl PtsrApp {
                     let changed=!rdp && ui.checkbox(&mut key, t("Использовать файл ключа SSH", "Use an SSH key file")).changed();
                     if changed {
                         self.challenge_secret = Secret::default();
-                        self.challenge_key = key.then(crate::picker::Selection::default);
+                        self.challenge_key = key.then(LoginKey::manual);
                     }
                     if !rdp && let Some(key) = &mut self.challenge_key {
-                        key.ui(ui, lang, None, true);
+                        if key.ui(ui, lang, self.ws.keys.list()) {
+                            self.challenge_secret = Secret::default();
+                            key_changed = true;
+                        }
                         ui.label(t("Парольная фраза (необязательно)", "Passphrase (optional)"));
                     }
                     ui.push_id(key, |ui| self.challenge_secret.focus_ui(ui, lang, false, !key && (first || changed)));
@@ -1205,7 +1892,7 @@ impl PtsrApp {
             ui.horizontal(|ui| {
                 let cancel = ui.button(t("Отмена", "Cancel"));
                 if first && trust { cancel.request_focus(); }
-                let key = self.challenge_key.as_ref().filter(|_| !rdp).and_then(|key| key.path()).filter(|p| p.is_file());
+                let key = self.challenge_key.as_ref().filter(|_| !rdp && !key_changed).and_then(LoginKey::path);
                 let valid = trust || if !rdp && self.challenge_key.is_some() { key.is_some() } else { !self.challenge_secret.empty() };
                 let accept = ui.add_enabled(valid, Button::new(match challenge {
                     Challenge::Jump { step:ptsr_model::JumpStep::ContinueToGateway, .. } => t("Продолжить ко второму шлюзу", "Connect to second gateway"),
@@ -1261,6 +1948,10 @@ impl PtsrApp {
                         Command::AnswerKeyFile {
                             pane,
                             path,
+                            saved: match self.challenge_key.take() {
+                                Some(LoginKey::Saved(entry)) => Some(Box::new(entry)),
+                                _ => None,
+                            },
                             passphrase: (!self.challenge_secret.empty())
                                 .then(|| self.challenge_secret.take()),
                         }
@@ -1316,9 +2007,59 @@ fn check_download(path: &std::path::Path) -> Result<(), TransferRefusal> {
     }
 }
 
-fn confirm(ui: &mut Ui, lang: Language, title: &str, name: &str, command: Command) -> DialogAction {
-    ui.heading(title);
-    ui.label(name);
+fn deletion_preview(ui: &mut Ui, target: &ptsr_model::FolderDeletion) {
+    let rows = target.folders.len() + target.profiles.len();
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body));
+    ScrollArea::both()
+        .id_salt(("delete-preview", &target.path))
+        .max_height(130.)
+        .show_rows(ui, height, rows, |ui, range| {
+            for i in range {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(height);
+                    if let Some((path, tags)) = target.folders.get(i) {
+                        ui.label(format!("▱ {path}"));
+                        if !tags.is_empty() {
+                            ui.weak(tags.join(", "));
+                        }
+                    } else {
+                        let p = &target.profiles[i - target.folders.len()];
+                        ui.label(format!("{} · {}", p.folder, p.name));
+                        ui.weak(format!(
+                            "{} · {}@{}:{}",
+                            crate::forms::protocol_name(p.protocol),
+                            p.username,
+                            p.host,
+                            p.port
+                        ));
+                    }
+                });
+            }
+        });
+}
+
+fn confirm(
+    ui: &mut Ui,
+    lang: Language,
+    username: &str,
+    current: bool,
+    command: impl FnOnce() -> Command,
+) -> DialogAction {
+    let user = if username.is_empty() { "—" } else { username };
+    ui.label(format!("{}: {user}", lang.text("Пользователь", "Username")));
+    if !current {
+        warning(ui, lang.deletion_refused());
+        // Keep Cancel from inheriting the confirm button's ID and pending click.
+        ui.add_enabled(
+            false,
+            Button::new(lang.text("Удаление недоступно", "Deletion unavailable")),
+        );
+        return DialogAction::Stay;
+    }
     warning(
         ui,
         lang.text("Действие нельзя отменить.", "This action cannot be undone."),
@@ -1327,7 +2068,7 @@ fn confirm(ui: &mut Ui, lang: Language, title: &str, name: &str, command: Comman
         .button(lang.text("Подтвердить удаление", "Confirm deletion"))
         .clicked()
     {
-        DialogAction::Send(command)
+        DialogAction::Send(command())
     } else {
         DialogAction::Stay
     }

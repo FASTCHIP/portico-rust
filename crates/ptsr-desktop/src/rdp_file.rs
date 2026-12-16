@@ -91,6 +91,7 @@ impl Export {
         user: &str,
         (res, opt): (Resolution, Options),
     ) -> io::Result<Vec<u8>> {
+        let opt = opt.effective();
         let err = || io::Error::from(io::ErrorKind::InvalidInput);
         let host = host.trim();
         let user = user.trim();
@@ -264,36 +265,33 @@ impl Import {
         ptsr_model::rdp::file::parse(&bytes).map_err(Refusal::Parse)
     }
 
-    /// What the form says after a successful read: how much was applied, which
-    /// keys were left alone, and a size the tab cannot request.
+    /// Show keys, not values. A parsed but unusable size or empty username
+    /// leaves the corresponding fields in the form unchanged.
     fn report(params: &ptsr_model::rdp::file::Imported, l: Language) -> String {
-        let t = |a, b| l.text(a, b);
-        let applied = params.applied.len();
-        let mut text = match l {
-            Language::Ru => format!("Прочитано, применено параметров: {applied}"),
-            Language::En => format!("Read; parameters applied: {applied}"),
-        };
-        if !params.not_applied.is_empty() {
+        let (used, mut skipped): (Vec<_>, Vec<_>) = params
+            .applied
+            .iter()
+            .map(String::as_str)
+            .partition(|key| match *key {
+                "desktopwidth" | "desktopheight" => params.resolution.is_some(),
+                "username" => params.username.is_some(),
+                _ => true,
+            });
+        let mut text = format!(
+            "{}: {}",
+            l.text("Применено к форме", "Applied to the form"),
+            used.join(", ")
+        );
+        skipped.extend(params.not_applied.iter().map(String::as_str));
+        if !skipped.is_empty() {
             const SHOWN: usize = 8;
-            let mut names = params
-                .not_applied
-                .iter()
-                .take(SHOWN)
-                .cloned()
-                .collect::<Vec<_>>();
-            let rest = params.not_applied.len().saturating_sub(SHOWN);
+            let rest = skipped.len().saturating_sub(SHOWN);
+            skipped.truncate(SHOWN);
+            text.push_str(l.text("; не применено: ", "; not applied: "));
+            text.push_str(&skipped.join(", "));
             if rest > 0 {
-                names.push(format!("+{rest}"));
+                text.push_str(&format!(", +{rest}"));
             }
-            text = full(
-                text,
-                &match l {
-                    Language::Ru => format!("; не применено этой версией: {}", names.join(", ")),
-                    Language::En => {
-                        format!("; not applied by this build: {}", names.join(", "))
-                    }
-                },
-            );
         }
         if let (Some((w, h)), None) = (params.desktop, params.resolution) {
             text = full(
@@ -308,7 +306,6 @@ impl Import {
                 },
             );
         }
-        let _ = t;
         text
     }
 }
@@ -333,6 +330,23 @@ fn full(head: impl AsRef<str>, tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn import_report_names_only_applied_keys_and_never_their_values() {
+        let parsed = ptsr_model::rdp::file::parse(
+            b"full address:s:localhost\nusername:s:\ndesktopwidth:i:1366\ndesktopheight:i:768\n\
+              disable wallpaper:i:1\nredirectprinters:i:1",
+        )
+        .unwrap();
+        for lang in [Language::Ru, Language::En] {
+            let report = Import::report(&parsed, lang);
+            let (used, skipped) = report.split_once(';').unwrap();
+            assert!(used.contains("full address") && used.contains("disable wallpaper"));
+            assert!(!used.contains("desktopwidth") && !used.contains("username"));
+            assert!(skipped.contains("redirectprinters") && skipped.contains("1366"));
+            assert!(!report.contains("localhost"));
+        }
+    }
+
     #[test]
     fn each_resource_and_gateway_roundtrips_to_its_own_rdp_property() {
         let names = [

@@ -7,12 +7,8 @@ mod store;
 mod vault;
 
 pub use data::MetadataExport;
+pub use ptsr_model::rdp::RDP_SHARE_DOS_NAME;
 pub use store::Store;
-
-/// The volume name an explicitly granted folder is offered under. One fixed
-/// letter, chosen here and not in the window or the session, so a grant can never
-/// name a drive that this machine actually has.
-pub const RDP_SHARE_DOS_NAME: &str = "P:";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -32,12 +28,18 @@ pub enum Error {
     Limit,
     #[error("editor draft exceeds the recovery size limit")]
     DraftTooLarge,
+    #[error("record changed; confirm deletion again")]
+    DeleteTargetChanged,
     #[error("record not found")]
     NotFound,
     #[error("name already exists")]
     DuplicateName,
     #[error("a new explicit password decision is required for this identity")]
     ConsentRequired,
+    #[error("revoke the shared RDP folder before changing the destination")]
+    RdpShareActive,
+    #[error("disable RDP text sharing before changing the destination")]
+    RdpTextSharingActive,
     #[error("account username does not match the profile username")]
     AccountMismatch,
     #[error("transport destination does not match the saved profile")]

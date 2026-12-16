@@ -2,6 +2,7 @@
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
 use anyhow::{Result, anyhow, bail};
+use ptsr_model::rdp::DriveAccess;
 use ptsr_model::rdp::reconnect::{Decision, Policy};
 use ptsr_model::{Event, ProfileMeta, Protocol, SecretText, Stage, rdp::Screen};
 use ptsr_profiles::{RDP_SHARE_DOS_NAME, Store};
@@ -32,20 +33,72 @@ impl Drop for StopSocket {
         self.interrupt();
     }
 }
-fn identity(store: &Store, p: &ProfileMeta) -> Result<()> {
-    if p.protocol != Protocol::Rdp
-        || !store
-            .snapshot()
-            .profiles
-            .iter()
-            .any(|row| row.same_destination(p))
-    {
+// Recheck at each admission boundary, including after a prompt. A retry may
+// lose permissions, but only a new explicit connection gets a fresh grant.
+fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
+    let Some(saved) = store
+        .snapshot()
+        .profiles
+        .into_iter()
+        .find(|row| row.protocol == Protocol::Rdp && row.same_destination(p))
+    else {
         bail!("Назначение RDP изменилось / RDP destination changed")
-    }
+    };
+    p.rdp_options.clipboard.to_remote &= saved.rdp_options.clipboard.to_remote;
+    p.rdp_options.clipboard.to_local &= saved.rdp_options.clipboard.to_local;
     Ok(())
 }
-fn trusted(store: &Store, p: &ProfileMeta, fp: &str) -> Result<()> {
-    identity(store, p)?;
+/// Monotonic per-pane requests, independent of the transient input queue.
+#[derive(Default)]
+pub(crate) struct Stops {
+    pub text: std::sync::atomic::AtomicBool,
+    pub drive: std::sync::atomic::AtomicBool,
+}
+
+/// One explicit connection, including all its automatic attempts. A missing
+/// disk is a closed permission, not an instruction to fetch a new grant.
+struct Login {
+    profile: ProfileMeta,
+    disk: Option<(std::path::PathBuf, DriveAccess)>,
+    stops: Arc<Stops>,
+}
+
+impl Login {
+    fn new(store: &Store, profile: ProfileMeta, stops: Arc<Stops>) -> Result<Self> {
+        let disk = store.rdp_grant(&profile.id)?;
+        Ok(Self {
+            profile,
+            disk,
+            stops,
+        })
+    }
+
+    fn refresh(&mut self, store: &Store) -> Result<()> {
+        use DriveAccess::{ReadOnlyFolder, WritableFolder};
+        refresh_login(store, &mut self.profile)?;
+        if self.stops.drive.load(std::sync::atomic::Ordering::Acquire) {
+            self.disk = None;
+            return Ok(());
+        }
+        let saved = store.rdp_grant(&self.profile.id)?;
+        self.disk = match (self.disk.take(), saved) {
+            (Some((path, current)), Some((root, mode))) if path == root => match (current, mode) {
+                (WritableFolder, ReadOnlyFolder) | (ReadOnlyFolder, WritableFolder) => {
+                    Some((path, ReadOnlyFolder))
+                }
+                _ if current == mode => Some((path, current)),
+                // A file and a folder never stand in for one another.
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(())
+    }
+}
+
+fn trusted(store: &Store, login: &mut Login, fp: &str) -> Result<()> {
+    login.refresh(store)?;
+    let p = &login.profile;
     if store.rdp_pin(&p.host, p.port)? != Some(fp) {
         bail!("Доверие к RDP изменилось / RDP trust changed")
     }
@@ -170,6 +223,7 @@ impl Cadence {
 struct DriveReport {
     attached: bool,
     unconfirmed: bool,
+    live: Option<DriveAccess>,
 }
 /// One honest line about the drive, said at most once per session and per case.
 enum DriveNotice {
@@ -179,6 +233,10 @@ enum DriveNotice {
     Unconfirmed(&'static str),
 }
 impl DriveReport {
+    fn update_access(&mut self, state: Option<&str>, access: DriveAccess) -> bool {
+        let current = (state == Some("ready")).then_some(access);
+        std::mem::replace(&mut self.live, current) != current
+    }
     /// `state` is `None` when no folder was chosen: nothing was advertised, so
     /// nothing is claimed. Any state other than `ready` after the first
     /// published frame is reported once, under the state's own name.
@@ -302,16 +360,23 @@ impl Peer for Desktop {
     }
 }
 
-async fn credential(lane: &Lane, s: &SharedStore, p: &ProfileMeta, fp: &str) -> Result<SecretText> {
+async fn credential(
+    lane: &Lane,
+    s: &SharedStore,
+    login: &mut Login,
+    fp: &str,
+) -> Result<SecretText> {
     alive(lane)?;
     let stored = {
         let store = guard(s)?;
-        trusted(&store, p, fp)?;
+        trusted(&store, login, fp)?;
         alive(lane)?;
+        let p = &login.profile;
         store.with_transport_password(&p.id, Protocol::Rdp, &p.host, p.port, &p.username, |v| {
             v.map(|pw| SecretText::new(pw.to_owned()))
         })?
     };
+    let p = &login.profile;
     let secret = match stored {
         Some(secret) => secret,
         None => match lane
@@ -330,7 +395,7 @@ async fn credential(lane: &Lane, s: &SharedStore, p: &ProfileMeta, fp: &str) -> 
     };
     {
         let store = guard(s)?;
-        trusted(&store, p, fp)?;
+        trusted(&store, login, fp)?;
     }
     alive(lane)?;
     if secret.expose().is_empty() || secret.expose().len() > 64 * 1024 {
@@ -367,50 +432,85 @@ fn admit(granted: Option<std::path::PathBuf>, dos_name: &str) -> Admission {
     }
 }
 
+fn prepare_drive(lane: &Lane, login: &Login) -> Result<Option<ptsr_rdp::session::rdpdr::Drive>> {
+    let share = match login.disk.clone() {
+        Some((path, DriveAccess::SingleFile)) => {
+            let drive = ptsr_rdp::session::rdpdr::Drive::single_file(path, RDP_SHARE_DOS_NAME)
+                .map_err(|_| {
+                    anyhow::anyhow!(lane.text(
+                        "Файл для диска RDP недоступен. Выберите файл заново или отзовите доступ.",
+                        "The RDP file is unavailable. Choose it again or revoke access."
+                    ))
+                })?;
+            Some(drive)
+        }
+        Some((root, DriveAccess::ReadOnlyFolder)) => Some(
+            ptsr_rdp::session::rdpdr::Drive::read_only_folder(root, RDP_SHARE_DOS_NAME).map_err(
+                |_| {
+                    anyhow::anyhow!(lane.text(
+                        "Каталог для диска RDP недоступен. Выберите папку заново.",
+                        "The RDP drive folder is unavailable. Choose the folder again."
+                    ))
+                },
+            )?,
+        ),
+        folder @ (None | Some((_, DriveAccess::WritableFolder))) => {
+            match admit(folder.map(|(root, _)| root), RDP_SHARE_DOS_NAME) {
+                Admission::Login { share } => share,
+                Admission::Refuse(message) => bail!(lane.text(
+                    "Каталог для диска RDP недоступен. Выберите папку заново.",
+                    message
+                )),
+            }
+        }
+    };
+    // A writable drive canonicalizes its root on open. Do not follow a
+    // replacement directory link to a different root than the one granted.
+    if let (Some(drive), Some((root, DriveAccess::WritableFolder))) = (&share, &login.disk)
+        && drive.root() != root
+    {
+        bail!(lane.text(
+            "Путь к папке RDP изменился. Выберите папку заново.",
+            "The RDP folder path changed. Choose the folder again."
+        ));
+    }
+    Ok(share)
+}
+
 /// One connection attempt from the first byte to the last frame. Every attempt
 /// is a brand-new TCP connection, a fresh certificate check and a fresh login:
 /// a retry never reuses a socket.
 async fn session(
     lane: &Lane,
     store: SharedStore,
-    p: ProfileMeta,
+    login: &mut Login,
     ops: Arc<Mutex<mpsc::Receiver<Op>>>,
     policy: &mut Policy,
+    pcm: &crate::PcmFactory,
+    grant: Option<crate::LoginGrant>,
 ) -> Result<End> {
-    if p.username.trim().is_empty() {
+    if login.profile.username.trim().is_empty() {
         bail!(lane.text(
             "Укажите пользователя в профиле RDP.",
             "Set a username in the RDP profile."
         ));
     }
-    // Политика буфера читается один раз на сеанс: смена профиля вступает в силу
-    // при следующем входе, как и написано в интерфейсе.
-    let clipboard = p.rdp_options.clipboard;
     let prior = {
         let s = guard(&store)?;
-        identity(&s, &p)?;
+        login.refresh(&s)?;
+        let p = &login.profile;
         s.rdp_pin(&p.host, p.port)?.map(str::to_owned)
     };
-    // The only way a disk reaches the server: a grant explicitly recorded for this
-    // profile. The grant is read and the drive built here, before the first socket
-    // byte leaves, so a profile whose folder disappeared is refused outright and
-    // the person is never asked for a password for a login the store already
-    // forbids. A grant whose folder is gone refuses the login instead of quietly
-    // connecting without the disk.
-    let granted = {
-        let s = guard(&store)?;
-        s.rdp_share(&p.id)?
-    };
-    // Kept for the verdict: the page must only ever compare against the folder
-    // this very session redirected.
-    let drive_folder = granted.clone();
-    let share = match admit(granted, RDP_SHARE_DOS_NAME) {
-        Admission::Login { share } => share,
-        Admission::Refuse(message) => bail!(lane.text(
-            "Каталог для диска RDP недоступен. Выберите папку заново.",
-            message
-        )),
-    };
+    if login.disk.is_some() && matches!(grant, Some(crate::LoginGrant::Reader(_))) {
+        bail!(lane.text(
+            "Для виртуального считывателя нужен профиль без диска RDP.",
+            "The virtual reader requires a profile without a redirected drive."
+        ));
+    }
+    // Refuse a missing resource before opening a socket. Do not retain this
+    // drive across prompts: its authority or the resource itself may change.
+    prepare_drive(lane, login)?;
+    let p = &login.profile;
     let mut stop = lane.stop.clone();
     let opened = tokio::select! {biased;_=cancelled(&mut stop)=>bail!("Closed"),result=timeout(Duration::from_secs(8),tokio::net::TcpStream::connect((p.host.as_str(),p.port)))=>result};
     // A refused or timed-out connect is exactly what a retry is for: the server
@@ -495,20 +595,49 @@ async fn session(
         .map_err(|_| anyhow!("RDP certificate approval mismatch"))?;
     {
         let mut s = guard(&store)?;
-        identity(&s, &p)?;
+        login.refresh(&s)?;
+        let p = &login.profile;
         alive(lane)?;
         s.pin_rdp_leaf(&p.host, p.port, &fp)?;
     }
     lane.publish(lane.state(Stage::Authenticating, String::new()))
         .await?;
-    let secret = credential(lane, &store, &p, &fp).await?;
+    let secret = credential(lane, &store, login, &fp).await?;
+    let share = prepare_drive(lane, login)?;
+    // This is the grant used by prepare_drive after all retry restrictions.
+    // Never re-read the profile to describe an already running session.
+    let mut disk = login.disk.clone();
+    // Freeze the same permissions for channel negotiation and the local bridge.
+    let mut p = login.profile.clone();
+    let stops = login.stops.clone();
+    if stops.text.load(std::sync::atomic::Ordering::Acquire) {
+        p.rdp_options.clipboard = Default::default();
+    }
+    let clipboard = p.rdp_options.clipboard;
+    use ptsr_rdp::session::{Audio, Rdpdr};
+    let (device, audio) = match grant {
+        Some(crate::LoginGrant::Reader(source)) => (Some(Rdpdr::reader(source)), None),
+        Some(crate::LoginGrant::Printer(sink)) => {
+            (Some(Rdpdr::printer_with_drive(sink, share)), None)
+        }
+        Some(crate::LoginGrant::Audio(audio)) => (share.map(Rdpdr::new), Some(audio)),
+        None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
+    };
     let user = p.username;
     let cancel = lane.stop.clone();
     let login = task::spawn_blocking(move || {
         if *cancel.borrow() {
             return Err(Failure::Transport);
         }
-        Desktop::login_with_share(verified, &user, secret, p.resolution, p.rdp_options, share)
+        Desktop::login_with_devices(
+            verified,
+            &user,
+            secret,
+            p.resolution,
+            p.rdp_options,
+            device,
+            audio,
+        )
     });
     let mut desktop = bounded(lane, &socket, login, Duration::from_secs(25))
         .await?
@@ -523,6 +652,14 @@ async fn session(
         screen: screen.clone(),
     })
     .await?;
+    // Report this login's policy even when no clipboard channel was requested.
+    let pane = lane.id;
+    let text_access = move |ready| Event::RdpTextAccess {
+        pane,
+        policy: clipboard,
+        ready,
+    };
+    lane.publish(text_access(false)).await?;
     let own = lane.clone();
     let shared = ops;
     // The grant page is keyed by profile, not by pane: the same row it reads is
@@ -542,7 +679,8 @@ async fn session(
         let mut drive = DriveReport::default();
         // Clipboard text crosses the wire only while the profile allows it; the
         // local buffer is read at a fixed period, never per frame.
-        let mut bridge = Bridge::new(clipboard);
+        let mut text_ready = false;
+        let mut bridge = clipboard.advertised().then(|| Bridge::new(clipboard));
         let mut local = System;
         // Numbers come from events that happened: a published frame and a sent
         // input. Nothing here estimates what the server did not send.
@@ -560,7 +698,11 @@ async fn session(
                         cadence.sent(Instant::now());
                     }
                     Ok(Op::RdpResize { width, height }) => {
-                        resize.replace(width, height, Instant::now());
+                        // Display Control currently sends one monitor. Do not replace
+                        // the fixed pair requested at login when the tab changes size.
+                        if !p.rdp_options.dual_monitor {
+                            resize.replace(width, height, Instant::now());
+                        }
                     }
                     Ok(_) => bail!("Incorrect RDP input type"),
                     Err(mpsc::error::TryRecvError::Disconnected) => return Ok(End::Closed),
@@ -569,6 +711,39 @@ async fn session(
             }
             if *own.stop.borrow() {
                 return Ok(End::Closed);
+            }
+            // The same worker dispatches all IRPs. Drop handles and stop reporting
+            // the granted mode before acknowledging the cut to the pane.
+            if disk.is_some() && stops.drive.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(channel) = desktop.drive_channel() {
+                    channel.stop_drive();
+                }
+                disk = None;
+                own.bus
+                    .emit_blocking(Event::RdpDriveAccess { pane, access: None }, &own.stop)?;
+                tell(
+                    &own,
+                    own.text(
+                        "Доступ к диску P: в этой панели отключён.",
+                        "Drive P: access is off in this pane.",
+                    ),
+                )?;
+            }
+            // Serialize revocation with both protocol replies and local polling.
+            // Never report "off" while an old offer can still be served.
+            if bridge.is_some() && stops.text.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(channel) = desktop.clipboard_channel() {
+                    channel.stop_text();
+                }
+                bridge = None;
+                own.bus.emit_blocking(
+                    Event::RdpTextAccess {
+                        pane,
+                        policy: Default::default(),
+                        ready: false,
+                    },
+                    &own.stop,
+                )?;
             }
             resize.flush(&mut desktop, &own)?;
             let step = match desktop.advance(&screen) {
@@ -580,35 +755,59 @@ async fn session(
                 Step::Idle => {}
                 Step::Updated => cadence.frame(Instant::now()),
             }
-            bridge.pump(&mut desktop, &mut local, Instant::now());
-            if let Some(note) = bridge.take_notice() {
-                tell(&own, note)?;
+            if let Some(bridge) = &mut bridge {
+                // Monitor Ready may arrive without a graphics update.
+                let ready = desktop
+                    .clipboard_channel()
+                    .is_some_and(|c| c.channel().ready());
+                if ready != text_ready {
+                    own.bus.emit_blocking(text_access(ready), &own.stop)?;
+                    text_ready = ready;
+                }
+                bridge.pump(&mut desktop, &mut local, Instant::now());
+                if let Some(note) = bridge.take_notice() {
+                    tell(&own, note)?;
+                }
             }
             // The drive becomes usable only when its channel handshake finished.
             // Say that once; and if a picture is already on screen while the
             // channel is still not ready, say that instead, with the channel's
             // own state name. Nothing is inferred from the configured folder.
-            if let Some(notice) = drive.observe(cadence.seen_frame(), desktop.drive_state()) {
-                // The same measured outcome goes to the pane and to the page that
-                // owns the grant: one source, two readers, no second opinion.
-                let (line, state) = match notice {
-                    DriveNotice::Attached => (
+            let channel = desktop.drive_state();
+            // Live access can disappear and return even within a single login.
+            // Keep the profile's one-off history separate from these transitions.
+            if let Some((folder, access)) = &disk {
+                let changed = drive.update_access(channel, *access);
+                if changed {
+                    own.bus.emit_blocking(
+                        Event::RdpDriveAccess {
+                            pane: own.id,
+                            access: drive.live,
+                        },
+                        &own.stop,
+                    )?;
+                }
+                let notice = drive.observe(cadence.seen_frame(), channel);
+                if changed && drive.live.is_some() {
+                    tell(
+                        &own,
                         own.text(
-                            "Диск PCO подключён к сеансу.",
-                            "Drive PCO is attached to the session.",
+                            &format!("Диск {RDP_SHARE_DOS_NAME} подключён к сеансу."),
+                            &format!("Drive {RDP_SHARE_DOS_NAME} is attached to the session."),
                         ),
-                        None,
-                    ),
-                    DriveNotice::Unconfirmed(state) => {
-                        let text = own.text(
-                            "Сервер не подтвердил канал диска: перенаправленная папка в этом сеансе недоступна.",
-                            "The server did not confirm the drive channel: the shared folder is unavailable in this session.",
-                        );
-                        (format!("{text} [{state}]"), Some(state))
-                    }
-                };
-                tell(&own, line)?;
-                if let Some(folder) = &drive_folder {
+                    )?;
+                } else if changed || notice.is_some() {
+                    let text = own.text(
+                        "Сервер не подтвердил канал диска: ресурс в этом сеансе недоступен.",
+                        "The server did not confirm the drive channel: the share is unavailable in this session.",
+                    );
+                    tell(&own, format!("{text} [{}]", channel.unwrap_or("offline")))?;
+                }
+                if let Some(notice) = notice {
+                    let state = match notice {
+                        DriveNotice::Attached => None,
+                        DriveNotice::Unconfirmed(state) => Some(state),
+                    };
                     drive_outcome(&own, &profile, folder, state)?;
                 }
             }
@@ -647,11 +846,28 @@ pub(crate) async fn run(
     store: SharedStore,
     p: ProfileMeta,
     ops: mpsc::Receiver<Op>,
+    pcm: crate::PcmFactory,
+    mut grant: Option<crate::LoginGrant>,
+    stops: Arc<Stops>,
 ) -> Result<String> {
+    let mut login = {
+        let s = guard(&store)?;
+        Login::new(&s, p, stops)?
+    };
     let mut policy = Policy::new(ATTEMPTS);
     let ops = Arc::new(Mutex::new(ops));
     loop {
-        match session(lane, store.clone(), p.clone(), ops.clone(), &mut policy).await {
+        match session(
+            lane,
+            store.clone(),
+            &mut login,
+            ops.clone(),
+            &mut policy,
+            &pcm,
+            grant.take(),
+        )
+        .await
+        {
             Ok(End::Closed) => {
                 return Ok(lane.text("Соединение RDP закрыто.", "RDP connection closed."));
             }
@@ -954,7 +1170,31 @@ mod cadence_tests {
 }
 #[cfg(test)]
 mod drive_tests {
-    use super::{DriveNotice, DriveReport};
+    use super::{DriveAccess, DriveNotice, DriveReport};
+
+    #[test]
+    fn live_drive_access_follows_handshake_even_after_historical_success() {
+        let mut drive = DriveReport::default();
+        let grant = DriveAccess::ReadOnlyFolder;
+        let mut history = 0;
+        for (state, changed, expected) in [
+            (None, false, None),
+            (Some("wait-announce"), false, None),
+            (Some("ready"), true, Some(grant)),
+            (Some("ready"), false, Some(grant)),
+            (Some("wait-announce"), true, None),
+            (Some("wait-capabilities"), false, None),
+            (Some("ready"), true, Some(grant)),
+            (None, true, None),
+        ] {
+            assert_eq!(drive.update_access(state, grant), changed);
+            assert_eq!(drive.live, expected);
+            if matches!(drive.observe(true, state), Some(DriveNotice::Attached)) {
+                history += 1;
+            }
+        }
+        assert_eq!(history, 1);
+    }
     #[test]
     fn nothing_is_said_when_no_folder_was_configured() {
         let mut drive = DriveReport::default();
@@ -1185,6 +1425,13 @@ mod entry_tests {
         /// never answered inside the bound, which is only expected when it really
         /// did reach the socket and waited for a server that stays silent.
         async fn attempt(&self) -> Option<Result<(), String>> {
+            self.attempt_with(None).await
+        }
+
+        async fn attempt_with(
+            &self,
+            grant: Option<crate::LoginGrant>,
+        ) -> Option<Result<(), String>> {
             let (halt, _stop) = watch::channel(false);
             let (bus, events) = sync_channel::<Event>(64);
             let lane = Lane {
@@ -1197,15 +1444,24 @@ mod entry_tests {
                 ready: Arc::new(AtomicBool::new(false)),
             };
             let (_input, inbox) = mpsc::channel::<Op>(4);
+            let mut login = super::Login::new(
+                &self.store.lock().unwrap(),
+                self.profile.clone(),
+                Arc::default(),
+            )
+            .unwrap();
             let mut policy = Policy::default();
+            let silent: crate::PcmFactory = Arc::new(|_, _| None);
             let answer = tokio::time::timeout(
                 Duration::from_secs(5),
                 session(
                     &lane,
                     Arc::clone(&self.store),
-                    self.profile.clone(),
+                    &mut login,
                     Arc::new(Mutex::new(inbox)),
                     &mut policy,
+                    &silent,
+                    grant,
                 ),
             )
             .await;
@@ -1227,6 +1483,104 @@ mod entry_tests {
     }
 
     #[tokio::test]
+    async fn drive_retry_keeps_every_restriction_until_a_new_explicit_login() {
+        use super::{DriveAccess::*, Login};
+        let stand = Stand::open(true).await;
+        let mut store = stand.store.lock().unwrap();
+        let id = &stand.profile.id;
+        let root = stand._home.path().join("chosen").canonicalize().unwrap();
+        let fresh = |s: &Store| Login::new(s, stand.profile.clone(), Arc::default()).unwrap();
+        let mut pane = fresh(&store);
+        assert_eq!(pane.disk, Some((root.clone(), WritableFolder)));
+        store.set_rdp_read_only_folder(id, &root).unwrap();
+        pane.refresh(&store).unwrap();
+        assert_eq!(pane.disk, Some((root.clone(), ReadOnlyFolder)));
+        store.set_rdp_share(id, &root).unwrap();
+        pane.refresh(&store).unwrap();
+        assert_eq!(pane.disk, Some((root.clone(), ReadOnlyFolder)));
+        let mut replacement = fresh(&store);
+        assert_eq!(replacement.disk, Some((root.clone(), WritableFolder)));
+        let other = stand._home.path().join("other");
+        fs::create_dir(&other).unwrap();
+        store.set_rdp_share(id, &other).unwrap();
+        pane.refresh(&store).unwrap();
+        assert!(pane.disk.is_none());
+        store.clear_rdp_share(id).unwrap();
+        replacement.refresh(&store).unwrap();
+        let mut empty = fresh(&store);
+        store.set_rdp_share(id, &root).unwrap();
+        for login in [&mut pane, &mut replacement, &mut empty] {
+            login.refresh(&store).unwrap();
+            assert!(login.disk.is_none());
+        }
+        let mut directory = fresh(&store);
+        fs::remove_dir(&root).unwrap();
+        fs::write(&root, b"one").unwrap();
+        store.set_rdp_file(id, &root).unwrap();
+        directory.refresh(&store).unwrap();
+        assert!(directory.disk.is_none());
+        let mut file = fresh(&store);
+        file.refresh(&store).unwrap();
+        assert_eq!(file.disk, Some((root.clone(), SingleFile)));
+        fs::remove_file(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+        store.set_rdp_read_only_folder(id, &root).unwrap();
+        file.refresh(&store).unwrap();
+        assert!(file.disk.is_none());
+    }
+
+    #[tokio::test]
+    async fn clipboard_retry_can_only_narrow_the_previous_login() {
+        use ptsr_model::rdp::clipboard::Policy as Clip;
+        let stand = Stand::open(true).await;
+        let mut store = stand.store.lock().unwrap();
+        let mut pane = stand.profile.clone();
+        let mut draft = ProfileDraft {
+            id: Some(pane.id.clone()),
+            protocol: pane.protocol,
+            host: pane.host.clone(),
+            username: pane.username.clone(),
+            port: pane.port,
+            name: pane.name.clone(),
+            folder: pane.folder.clone(),
+            icon: None,
+            tags: Vec::new(),
+            gateway: None,
+            resolution: pane.resolution,
+            rdp_options: pane.rdp_options,
+        };
+        let both = Clip {
+            to_local: true,
+            to_remote: true,
+        };
+        let inbound = Clip {
+            to_local: true,
+            to_remote: false,
+        };
+        let outbound = Clip {
+            to_local: false,
+            to_remote: true,
+        };
+        pane.rdp_options.clipboard = both;
+        for (saved, expected) in [
+            (inbound, inbound),
+            (outbound, Clip::default()),
+            (both, Clip::default()),
+        ] {
+            draft.rdp_options.clipboard = saved;
+            let mut fresh = store
+                .save_profile(draft.clone(), PasswordChange::Keep)
+                .unwrap();
+            super::refresh_login(&store, &mut pane).unwrap();
+            assert_eq!(pane.rdp_options.clipboard, expected);
+            super::refresh_login(&store, &mut fresh).unwrap();
+            assert_eq!(fresh.rdp_options.clipboard, saved);
+        }
+        pane.username.push('x');
+        assert!(super::refresh_login(&store, &mut pane).is_err());
+    }
+
+    #[tokio::test]
     async fn a_vanished_folder_refuses_before_the_first_socket_byte() {
         let stand = Stand::open(false).await;
         let answer = stand
@@ -1245,6 +1599,22 @@ mod entry_tests {
             0,
             "the login opened a socket for a folder it had already refused"
         );
+    }
+
+    #[tokio::test]
+    async fn print_once_respects_the_saved_folder_grant() {
+        for kept in [true, false] {
+            let stand = Stand::open(kept).await;
+            let (tx, rx) = sync_channel(1);
+            let printer = crate::LoginGrant::Printer(Box::new(crate::PrintOnce(Some(tx))));
+            let result = stand.attempt_with(Some(printer)).await;
+            if !kept {
+                let error = result.unwrap().unwrap_err();
+                assert!(error.contains("недоступен"), "{error}");
+            }
+            assert_eq!(stand.arrivals(), usize::from(kept), "kept={kept}");
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

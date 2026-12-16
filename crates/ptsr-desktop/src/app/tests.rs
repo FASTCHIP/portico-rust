@@ -36,6 +36,182 @@ pub(super) fn fixture() -> (PtsrApp, Sender<Event>, Receiver<Command>) {
 }
 
 #[test]
+fn security_overview_waits_for_a_fresh_reply() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    click_text(&mut app, &ctx, 0.3, "Безопасность…");
+    let pending = frame(&mut app, &ctx, 0.5, vec![]);
+    assert!(has_text(&pending, "Чтение сводки…"));
+    assert!(!has_text(&pending, "Занято:"));
+    let request = || match commands.try_recv().unwrap() {
+        Command::ReadSecurityOverview { request } => request,
+        _ => panic!("expected overview only"),
+    };
+    let old = request();
+    click_text(&mut app, &ctx, 0.8, "Закрыть");
+    click_text(&mut app, &ctx, 1.1, "Безопасность…");
+    let current = request();
+    assert_ne!(current, old);
+    let reply = |request, overview| Event::SecurityOverview { request, overview };
+    app.ws.event(reply(old, None));
+    assert!(has_text(
+        &frame(&mut app, &ctx, 1.3, vec![]),
+        "Чтение сводки…"
+    ));
+    app.ws.event(reply(current, None));
+    let error = frame(&mut app, &ctx, 1.5, vec![]);
+    assert!(has_text(&error, "Сводка недоступна"));
+    assert!(!has_text(&error, "Ключи SSH: 0"));
+    click_text(&mut app, &ctx, 1.8, "Обновить");
+    let retry = request();
+    app.ws.event(reply(
+        retry,
+        Some(ptsr_model::SecurityOverview {
+            ssh_pins: 0,
+            rdp_pins: 0,
+            drives: Default::default(),
+            to_remote: 0,
+            to_local: 0,
+            drafts_used: Some(0),
+        }),
+    ));
+    app.ws.event(reply(current, None));
+    let empty = frame(&mut app, &ctx, 2., vec![]);
+    label(&empty, "Ключи SSH: 0");
+    label(&empty, "Папки с записью: 0");
+    label(&empty, "Папки только для чтения: 0");
+    label(&empty, "Отдельные файлы: 0");
+    assert!(!has_text(&empty, "Отозвать доступ к файлам и папкам…"));
+    label(&empty, "Занято: 0/32");
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn security_revoke_requires_the_same_profiles_even_with_equal_counts() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    let mut book = app.ws.snapshot.clone();
+    let mut profile = book.profiles[0].clone();
+    profile.id = "rdp-a".into();
+    profile.protocol = Protocol::Rdp;
+    profile.rdp_options.clipboard.to_remote = true;
+    profile.rdp_options.clipboard.to_local = true;
+    book.profiles.push(profile);
+    events.send(Event::Snapshot(book.clone())).unwrap();
+    click_text(&mut app, &ctx, 0.3, "Безопасность…");
+    let Command::ReadSecurityOverview { request } = commands.try_recv().unwrap() else {
+        panic!("expected overview");
+    };
+    events
+        .send(Event::SecurityOverview {
+            request,
+            overview: Some(ptsr_model::SecurityOverview {
+                ssh_pins: 0,
+                rdp_pins: 0,
+                drives: Default::default(),
+                to_remote: 1,
+                to_local: 1,
+                drafts_used: Some(0),
+            }),
+        })
+        .unwrap();
+    let ready = frame(&mut app, &ctx, 0.5, vec![]);
+    label(&ready, "На сервер: 1");
+    label(&ready, "С сервера: 1");
+    click_text(&mut app, &ctx, 0.9, "Отключить обмен текстом…");
+    let confirm = frame(&mut app, &ctx, 1.1, vec![]);
+    label(&confirm, "Профилей RDP: 1");
+    label(&confirm, "Подтвердить отключение");
+    assert!(commands.try_recv().is_err());
+    book.profiles[1].id = "rdp-b".into();
+    events.send(Event::Snapshot(book)).unwrap();
+    click_text(&mut app, &ctx, 1.5, "Подтвердить отключение");
+    let refused = frame(&mut app, &ctx, 1.7, vec![]);
+    assert!(has_text(&refused, "Профили изменились"));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn protected_drafts_require_a_fresh_list_from_the_toolbar() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    click_text(&mut app, &ctx, 0.3, "Черновики…");
+    let pending = frame(&mut app, &ctx, 0.5, vec![]);
+    assert!(has_text(&pending, "Чтение списка черновиков"));
+    assert!(!has_text(&pending, "Сохранить открытый текст"));
+    assert!(matches!(commands.try_recv(), Ok(Command::ListDrafts)));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn recovery_quota_distinguishes_legacy_from_missing_and_unreadable() {
+    for legacy in [Some(31), Some(32), Some(33), None] {
+        let (mut app, events, commands) = fixture();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, 0.0, vec![]);
+        click_text(&mut app, &ctx, 0.3, "Черновики…");
+        assert!(matches!(commands.try_recv(), Ok(Command::ListDrafts)));
+        events
+            .send(Event::Drafts(legacy.map(|legacy| {
+                ptsr_model::DraftInventory {
+                    legacy,
+                    ignored: 1,
+                    protected: Vec::new(),
+                }
+            })))
+            .unwrap();
+        frame(&mut app, &ctx, 0.5, vec![]);
+        let p = frame(&mut app, &ctx, 0.7, vec![]);
+        assert_eq!(has_text(&p, "Нет защищённых черновиков."), legacy.is_some());
+        assert_eq!(
+            has_text(&p, "Запись на сервер заблокирована"),
+            legacy.is_some_and(|n| n >= 32)
+        );
+        assert_eq!(has_text(&p, "Есть место"), legacy == Some(31));
+        if let Some(n) = legacy {
+            label(&p, &format!("Занято: {n}/32"));
+            label(&p, &format!("Старые копии: {n} · Не учитываются: 1"));
+        } else {
+            assert!(has_text(&p, "Не удалось прочитать список черновиков"));
+            assert!(!has_text(&p, "Занято:"));
+        }
+    }
+}
+
+#[test]
+fn protected_drafts_reject_nonlocal_or_ambiguous_destinations() {
+    use ptsr_model::draft_destination;
+    use std::path::Path;
+    for value in [
+        "relative",
+        "/tmp/a/..",
+        "/tmp/name/",
+        "/tmp/name/.",
+        "/tmp/../name",
+        "/tmp/line\nbreak",
+    ] {
+        assert!(!draft_destination(Path::new(value)));
+    }
+    #[cfg(windows)]
+    for value in [
+        r"\\server\share\name",
+        r"\\.\NUL",
+        r"C:\dir\file:stream",
+        r"C:\dir\NUL.txt",
+        r"C:\trailing.\name",
+        r"C:\dir\..\name",
+        r"C:\dir\name\",
+    ] {
+        assert!(!draft_destination(Path::new(value)));
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(draft_destination(&tmp.path().join("Мой файл.txt")));
+}
+
+#[test]
 fn folder_tags_are_edited_on_the_clicked_branch_only_after_confirmation() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -136,6 +312,55 @@ fn template_save_preserves_tag_boundaries_until_the_field_is_edited() {
             assert_eq!(draft.tags, source.tags);
         }
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn ssh_reconnect_in_one_frame_reopens_files_and_only_requested_metrics() {
+    for enabled in [true, false] {
+        let (mut app, events, commands) = fixture();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, 0., vec![]);
+        app.ws.snapshot.settings.ssh_metrics = enabled;
+        app.pick_profile("ssh-1", true);
+        let pane = app.ws.active.unwrap();
+        let state = |stage| Event::State {
+            pane,
+            stage,
+            message: String::new(),
+        };
+        let requests = || {
+            let mut lists = Vec::new();
+            let mut watches = Vec::new();
+            for command in commands.try_iter() {
+                match command {
+                    Command::ListDir {
+                        pane: id,
+                        request,
+                        path,
+                    } => {
+                        assert_eq!((id, path.as_str()), (pane, "."));
+                        lists.push(request);
+                    }
+                    Command::WatchMetrics { pane: id, enable } => watches.push((id, enable)),
+                    _ => {}
+                }
+            }
+            (lists, watches)
+        };
+        events.send(state(Stage::Connected)).unwrap();
+        frame(&mut app, &ctx, 0.1, vec![]);
+        let (initial, watches) = requests();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(watches, Vec::from_iter(enabled.then_some((pane, true))));
+        events.send(Event::TransferChannelClosed(pane)).unwrap();
+        events.send(state(Stage::Connecting)).unwrap();
+        events.send(state(Stage::Connected)).unwrap();
+        frame(&mut app, &ctx, 0.2, vec![]);
+        frame(&mut app, &ctx, 0.3, vec![]);
+        let (fresh, resumed) = requests();
+        assert_eq!((fresh.len(), resumed), (1, watches));
+        assert_ne!(fresh, initial);
     }
 }
 
@@ -1138,6 +1363,57 @@ fn password_focus_paints_caret_and_full_border_and_does_not_trap_tab() {
 }
 
 #[test]
+fn draft_reveal_expires_without_extending_on_repaint() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    frame(&mut app, &ctx, 0., vec![]);
+    let p = app.ws.snapshot.profiles[0].clone();
+    app.dialog = Some(Dialog::Profile(ProfileForm::new(Some(p), String::new())));
+    frame(&mut app, &ctx, 0.5, vec![]);
+    click_text(&mut app, &ctx, 1., "Не менять");
+    frame(&mut app, &ctx, 1.5, vec![]);
+    click_text(&mut app, &ctx, 2., "Ввести вручную");
+    frame(&mut app, &ctx, 2.5, vec![]);
+    let input = "Яж";
+    let field = frame(&mut app, &ctx, 3., vec![egui::Event::Text(input.into())]);
+    let (caption, _) = inspect(&field)
+        .0
+        .into_iter()
+        .find(|(s, _)| s.starts_with("Показать"))
+        .unwrap();
+    let check = |out: &FullOutput, visible: bool| {
+        let glyphs: String = inspect(out)
+            .0
+            .into_iter()
+            .filter(|(s, _)| matches!(s.as_str(), "Я" | "ж" | "•"))
+            .map(|(s, _)| s)
+            .collect();
+        assert!(glyphs == if visible { input } else { "••" });
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let flag = &nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(&caption))
+            .unwrap()
+            .1;
+        assert_eq!(flag.toggled(), Some(visible.into()));
+    };
+    check(&field, false);
+    let shown = click_text(&mut app, &ctx, 4., &caption);
+    check(&frame(&mut app, &ctx, 13.9, vec![]), true);
+    let expired = frame(&mut app, &ctx, 14., vec![]);
+    assert!(
+        has_text(&expired, "•"),
+        "not masked at the ten-second deadline"
+    );
+    check(&expired, false);
+    check(&shown, true);
+    check(&click_text(&mut app, &ctx, 15., &caption), true);
+    check(&click_text(&mut app, &ctx, 16., &caption), false);
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn session_form_focus_starts_at_name_then_moves_to_manual_password() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -1330,6 +1606,58 @@ fn ssh_automatically_lists_once_and_failed_list_can_be_retried() {
 }
 
 #[test]
+fn saved_key_choice_forgets_removed_entry_even_if_file_still_exists() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.pick_profile("ssh-1", true);
+    let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+        panic!()
+    };
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    assert!(file.is_file());
+    let first = format!(
+        "ptsr-keys;1\nE\t1\ted25519\t{}\tAlpha\t\t/unused\n",
+        "A".repeat(43)
+    );
+    let both = format!(
+        "{first}E\t2\ted25519\t{}\tBravo\t\t{}\nD\t1\n",
+        "B".repeat(43),
+        file.display()
+    );
+    events.send(Event::Keys(Some(both))).unwrap();
+    events
+        .send(Event::Password {
+            pane,
+            label: "QA".into(),
+        })
+        .unwrap();
+    let mut now = 0.1;
+    let mut draw = |app: &mut PtsrApp, name: &str| {
+        now += 0.2;
+        frame(app, &ctx, now, vec![]);
+        let view = frame(app, &ctx, now + 0.01, vec![]);
+        if !name.is_empty() {
+            click_at(app, &ctx, now + 0.02, label(&view, name));
+        }
+        view
+    };
+    draw(&mut app, "Использовать файл ключа SSH");
+    draw(&mut app, "Bravo");
+    let path = file.to_str().unwrap();
+    assert!(has_text(&draw(&mut app, ""), path));
+    draw(&mut app, "Выбрать вручную");
+    assert!(!has_text(&draw(&mut app, ""), path));
+    draw(&mut app, "Bravo");
+    assert!(has_text(&draw(&mut app, ""), path));
+    events.send(Event::Keys(Some(first))).unwrap();
+    let after = draw(&mut app, "Отправить");
+    assert!(!has_text(&after, path) && !has_text(&after, "Bravo"));
+    assert!(has_text(&draw(&mut app, ""), "Абсолютный локальный путь"));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn ssh_key_option_only_during_password_event_and_is_bound_to_its_pane() {
     let (mut app, events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -1384,9 +1712,39 @@ fn ssh_key_option_only_during_password_event_and_is_bound_to_its_pane() {
     let command = commands.try_recv().unwrap();
     assert_eq!(format!("{command:?}"), "AnswerKeyFile");
     assert!(
-        matches!(command, Command::AnswerKeyFile { pane: p, path: f, passphrase: Some(s) } if p == pane && f == path && s.expose() == "optional-fixture-secret")
+        matches!(command, Command::AnswerKeyFile { pane: p, path: f, saved: None, passphrase: Some(s) } if p == pane && f == path && s.expose() == "optional-fixture-secret")
     );
     assert!(app.challenge_key.is_none() && app.challenge_secret.empty());
+}
+
+#[test]
+fn ssh_paste_confirmation_is_an_opt_in_setting() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    let home = frame(&mut app, &ctx, 0.05, vec![]);
+    click_at(&mut app, &ctx, 0.1, label(&home, "Настройки"));
+    let dialog = frame(&mut app, &ctx, 0.2, vec![]);
+    let choice = "Всегда подтверждать вставку в SSH";
+    assert!(has_text(&dialog, choice), "missing SSH paste setting");
+    click_at(&mut app, &ctx, 0.3, label(&dialog, choice));
+    let edited = frame(&mut app, &ctx, 0.4, vec![]);
+    click_at(&mut app, &ctx, 0.5, label(&edited, "Сохранить"));
+    let saved = commands
+        .try_iter()
+        .find_map(|command| match command {
+            Command::SaveSettings(s) => Some(s),
+            _ => None,
+        })
+        .expect("saved SSH paste setting");
+    assert_eq!(
+        saved,
+        Settings {
+            confirm_all_ssh_pastes: true,
+            ssh_metrics: false,
+            ..Default::default()
+        }
+    );
 }
 
 #[test]
@@ -2517,7 +2875,7 @@ fn disconnected_folder_drafts_are_cancellable_but_not_submittable() {
         );
         click_text(&mut app, &ctx, 0.8, "Отмена");
         assert!(app.dialog.is_none());
-        app.dialog = Some(Dialog::DeleteFolder { path: "Ops".into() });
+        app.dialog = Some(Dialog::delete_folder(&app.ws.snapshot, "Ops"));
         frame(&mut app, &ctx, 1., vec![]);
         assert!(app.dialog.is_none());
         assert!(!commands.try_iter().any(|c| matches!(
@@ -2744,6 +3102,36 @@ fn folder_drafts_survive_a_busy_queue_until_explicit_retry() {
     }
 }
 
+#[test]
+fn folder_delete_rejects_replaced_child_even_when_counts_match() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    app.ws.snapshot.folders = vec!["Ops".into(), "Ops/Unix".into(), "Ops/Empty".into()];
+    app.folder = "Ops".into();
+    app.ws.selected = None;
+    click_text(&mut app, &ctx, 0.3, "Удалить");
+    frame(&mut app, &ctx, 0.4, vec![]);
+    let shown = frame(&mut app, &ctx, 0.5, vec![]);
+    assert!(has_text(&shown, "Сессии: 1 · Папки: 3 (включая эту)"));
+    let delete = label(&shown, "Удалить папку");
+    let mut changed = app.ws.snapshot.clone();
+    changed.profiles[0].id = "replacement".into();
+    events.send(Event::Snapshot(changed)).unwrap();
+    let stale = frame(&mut app, &ctx, 0.7, click(delete));
+    let next = frame(&mut app, &ctx, 0.8, vec![]);
+    assert!(
+        !commands
+            .try_iter()
+            .any(|c| matches!(c, Command::DeleteFolder { .. })),
+        "stale confirmation sent"
+    );
+    for out in [&stale, &next] {
+        assert!(has_text(out, Language::Ru.deletion_refused()));
+    }
+    assert!(has_text(&shown, "Ops/Empty") && has_text(&shown, "Ops/Unix · QA target"));
+}
+
 /// The delete confirmation states how much goes away and sends one subtree
 /// deletion only after the explicit press.
 #[test]
@@ -2752,7 +3140,8 @@ fn folder_delete_states_the_scope_and_sends_one_subtree_command() {
     let ctx = egui::Context::default();
     frame(&mut app, &ctx, 0.0, vec![]);
     app.folder = "Ops".into();
-    app.dialog = Some(Dialog::DeleteFolder { path: "Ops".into() });
+    app.ws.snapshot.folders = vec!["Ops".into(), "Ops/Unix".into()];
+    app.dialog = Some(Dialog::delete_folder(&app.ws.snapshot, "Ops"));
     frame(&mut app, &ctx, 0.08, vec![]);
     let shown = frame(&mut app, &ctx, 0.1, vec![]);
     assert!(
@@ -2775,7 +3164,7 @@ fn folder_delete_states_the_scope_and_sends_one_subtree_command() {
         assert!(matches!(command, Command::Resize { .. }), "{command:?}");
     }
     assert_eq!(app.folder, "Ops");
-    app.dialog = Some(Dialog::DeleteFolder { path: "Ops".into() });
+    app.dialog = Some(Dialog::delete_folder(&app.ws.snapshot, "Ops"));
     frame(&mut app, &ctx, 0.28, vec![]);
     let shown = frame(&mut app, &ctx, 0.3, vec![]);
     let delete = label(&shown, "Удалить папку");
@@ -2783,7 +3172,10 @@ fn folder_delete_states_the_scope_and_sends_one_subtree_command() {
     let mut sent = vec![];
     while let Ok(command) = commands.try_recv() {
         match command {
-            Command::DeleteFolder { path } => sent.push(path),
+            Command::DeleteFolder { expected } => {
+                assert!(expected.matches(&app.ws.snapshot));
+                sent.push(expected.path);
+            }
             Command::Resize { .. } => {}
             other => panic!("unexpected command {other:?}"),
         }
@@ -2800,7 +3192,8 @@ fn folder_dialogs_refuse_to_send_without_a_ready_store() {
     let ctx = egui::Context::default();
     frame(&mut app, &ctx, 0.0, vec![]);
     app.ws.ready = false;
-    app.dialog = Some(Dialog::DeleteFolder { path: "Ops".into() });
+    app.ws.snapshot.folders = vec!["Ops".into(), "Ops/Unix".into()];
+    app.dialog = Some(Dialog::delete_folder(&app.ws.snapshot, "Ops"));
     frame(&mut app, &ctx, 0.08, vec![]);
     let shown = frame(&mut app, &ctx, 0.1, vec![]);
     assert!(has_text(&shown, "Список подключений сейчас недоступен."));
@@ -2905,6 +3298,108 @@ fn painted_colours(output: &FullOutput, text: &str) -> Option<Vec<Color32>> {
 }
 
 #[test]
+fn ssh_paste_confirmation_expires_before_the_replacement_pty_can_receive_input() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.pick_profile("ssh-1", true);
+    let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+        panic!("expected SSH connect")
+    };
+    let state = |stage| Event::State {
+        pane,
+        stage,
+        message: String::new(),
+    };
+    events.send(state(Stage::Connected)).unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    click_at(&mut app, &ctx, 0.2, Pos2::new(700., 400.));
+    let paste = || vec![egui::Event::Paste("one\ntwo".into())];
+    frame(&mut app, &ctx, 0.3, paste());
+    frame(&mut app, &ctx, 0.4, vec![]);
+    let shown = frame(&mut app, &ctx, 0.5, vec![]);
+    let target = label(&shown, "Вставить текст");
+    let mut gesture = click(target);
+    let release = gesture.pop().unwrap();
+    frame(&mut app, &ctx, 0.6, gesture);
+    let inputs = || {
+        commands
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                Command::Input { pane, bytes } => Some((pane, bytes)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(inputs().is_empty());
+    // No intervening disconnected frame or tab switch to clear the dialog.
+    events.send(Event::TransferChannelClosed(pane)).unwrap();
+    events.send(state(Stage::Connecting)).unwrap();
+    events.send(state(Stage::Connected)).unwrap();
+    let replaced = frame(&mut app, &ctx, 0.7, vec![release]);
+    assert!(app.ws.tab(pane).unwrap().connected_ssh());
+    assert!(inputs().is_empty(), "old paste reached replacement PTY");
+    assert!(!has_text(&replaced, "Вставить текст"));
+
+    click_at(&mut app, &ctx, 0.9, Pos2::new(700., 400.));
+    events
+        .send(Event::Bytes {
+            pane,
+            bytes: b"\x1b[?2004h".to_vec(),
+        })
+        .unwrap();
+    frame(&mut app, &ctx, 1.0, paste());
+    frame(&mut app, &ctx, 1.1, vec![]);
+    let fresh = frame(&mut app, &ctx, 1.2, vec![]);
+    assert!(inputs().is_empty());
+    click_at(&mut app, &ctx, 1.3, label(&fresh, "Вставить текст"));
+    frame(&mut app, &ctx, 1.4, vec![]);
+    assert_eq!(inputs(), [(pane, b"\x1b[200~one\ntwo\x1b[201~".to_vec())]);
+}
+
+#[test]
+fn journal_checked_dialog_cannot_authorize_a_replacement_ssh_session() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    app.pick_profile("ssh-1", true);
+    let Command::ConnectChecked { pane, .. } = commands.try_recv().unwrap() else {
+        panic!("expected SSH connect")
+    };
+    let state = |stage| Event::State {
+        pane,
+        stage,
+        message: String::new(),
+    };
+    events.send(state(Stage::Connected)).unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let live = frame(&mut app, &ctx, 0.2, vec![]);
+    click_at(&mut app, &ctx, 0.3, label(&live, "Журнал"));
+    frame(&mut app, &ctx, 0.4, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.5, vec![]);
+    let mark = label(&prompt, "Я согласен на запись фактов этого сеанса");
+    click_at(&mut app, &ctx, 0.6, mark);
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::Journal { consent: true, .. })
+    ));
+    events.send(Event::TransferChannelClosed(pane)).unwrap();
+    events.send(state(Stage::Connecting)).unwrap();
+    events.send(state(Stage::Connected)).unwrap();
+    let replaced = frame(&mut app, &ctx, 0.7, vec![]);
+    assert!(app.ws.tab(pane).unwrap().connected_ssh());
+    assert!(!has_text(&replaced, "Начать запись"));
+    assert!(has_text(
+        &replaced,
+        "Сеанс SSH недоступен. Запись невозможна."
+    ));
+    // The modal recenters after losing the checkbox and start button.
+    let settled = frame(&mut app, &ctx, 0.8, vec![]);
+    click_at(&mut app, &ctx, 0.9, label(&settled, "Отмена"));
+    assert!(app.dialog.is_none() && !app.ws.recording(pane));
+}
+
+#[test]
 fn journal_end_disables_stale_consent_but_allows_cancel() {
     let (mut app, events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -2922,6 +3417,7 @@ fn journal_end_disables_stale_consent_but_allows_cancel() {
     frame(&mut app, &ctx, 0.1, vec![]);
     app.dialog = Some(Dialog::Journal {
         pane,
+        generation: app.ws.tab(pane).unwrap().ssh_generation,
         consent: true,
     });
     frame(&mut app, &ctx, 0.2, vec![]);
@@ -3481,6 +3977,42 @@ fn f2_edits_the_focused_connection_without_saving_it() {
 }
 
 #[test]
+fn deletion_confirmation_identifies_the_target_and_rejects_a_changed_snapshot() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    let first = frame(&mut app, &ctx, 0.0, vec![]);
+    click_at(&mut app, &ctx, 0.1, label(&first, "QA target"));
+    frame(&mut app, &ctx, 0.2, plain_key(Key::Delete));
+    frame(&mut app, &ctx, 0.3, vec![]);
+    let shown = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(has_text(&shown, "Подтвердить удаление"));
+    for field in [
+        "Папка: Ops/Unix",
+        "SSH · fixture.invalid:22",
+        "Пользователь: qa",
+    ] {
+        assert!(has_text(&shown, field), "missing deletion detail: {field}");
+    }
+    let mut changed = app.ws.snapshot.clone();
+    changed.profiles[0].port = 2222;
+    events.send(Event::Snapshot(changed)).unwrap();
+    let refused = frame(
+        &mut app,
+        &ctx,
+        0.5,
+        click(label(&shown, "Подтвердить удаление")),
+    );
+    assert!(has_text(&refused, "Запись изменилась"));
+    assert!(!has_text(&refused, "Подтвердить удаление"));
+    let next = frame(&mut app, &ctx, 0.6, vec![]);
+    assert!(
+        has_text(&next, "Запись изменилась"),
+        "refusal dismissed by the stale click"
+    );
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn delete_asks_before_removing_the_focused_connection() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -3492,9 +4024,8 @@ fn delete_asks_before_removing_the_focused_connection() {
     frame(&mut app, &ctx, 0.3, plain_key(Key::ArrowDown));
     frame(&mut app, &ctx, 0.4, plain_key(Key::Delete));
     match &app.dialog {
-        Some(Dialog::DeleteProfile { id, name }) => {
-            assert_eq!(id, "ssh-1");
-            assert_eq!(name, "QA target");
+        Some(Dialog::DeleteProfile(profile)) => {
+            assert_eq!(profile, &app.ws.snapshot.profiles[0]);
         }
         _ => panic!("Delete must ask first"),
     }

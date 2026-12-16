@@ -546,6 +546,15 @@ impl Channel {
         self.policy = policy;
     }
 
+    /// Revoke both directions on an existing channel, including data in flight.
+    pub fn stop_text(&mut self) {
+        self.policy = Policy::default();
+        self.outgoing = None;
+        self.incoming = None;
+        self.formats_ok = false;
+        self.request_pending = false;
+    }
+
     pub fn ready(&self) -> bool {
         self.ready
     }
@@ -634,8 +643,9 @@ impl Channel {
         let Ok(msg) = decode(bytes) else {
             return Vec::new();
         };
-        // Канал не объявлен — отвечать нечем и не на что.
-        if !self.policy.advertised() {
+        // An established channel must still reject requests explicitly after
+        // revocation. A channel never advertised has nothing to answer.
+        if !self.policy.advertised() && !self.ready {
             return Vec::new();
         }
         match msg {

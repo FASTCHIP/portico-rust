@@ -4,6 +4,13 @@ use eframe::egui::{self, Align2, Color32, Event, FontId, Key, Pos2, Rect, Sense,
 use ptsr_model::palette::Palette;
 use ptsr_terminal::style::{Appearance, CursorBlink, CursorShape};
 
+#[derive(Clone, Copy)]
+pub(crate) struct SshInput<'a> {
+    pub language: ptsr_model::Language,
+    pub destination: &'a str,
+    pub confirm_all_pastes: bool,
+}
+
 pub(crate) struct TerminalAction {
     pub geometry: (u16, u16),
     pub input: Vec<u8>,
@@ -16,7 +23,7 @@ impl Terminal {
         ui: &mut egui::Ui,
         palette: Palette,
         appearance: Appearance,
-        ssh: Option<(ptsr_model::Language, bool, &str)>,
+        ssh: Option<SshInput<'_>>,
         interactive: bool,
         focus_on_open: bool,
     ) -> TerminalAction {
@@ -54,6 +61,9 @@ impl Terminal {
                 )
             });
         }
+        // The surrounding panel uses the application theme, not this session's.
+        ui.painter()
+            .rect_filled(rect, 0.0, crate::rgb(palette.panel));
         let rect = rect.shrink(4.0);
         let cols = ((rect.width() / w) as u16).clamp(2, 500);
         let rows = ((rect.height() / h) as u16).clamp(2, 300);
@@ -99,23 +109,21 @@ impl Terminal {
         }
         self.apply_scroll();
         let mut mouse = std::mem::take(&mut self.mouse);
-        let using_dialog =
-            if let Some((language, copy_on_select, destination)) = ssh.filter(|_| interactive) {
-                mouse.handle(
-                    &response,
-                    rect,
-                    (w, h),
-                    self,
-                    language,
-                    destination,
-                    copy_on_select,
-                    appearance.font_size,
-                    &mut input,
-                )
-            } else {
-                mouse.deactivate();
-                false
-            };
+        let using_dialog = if let Some(ssh) = ssh.filter(|_| interactive) {
+            mouse.handle(
+                &response,
+                rect,
+                (w, h),
+                self,
+                ssh,
+                appearance.copy_on_select,
+                appearance.font_size,
+                &mut input,
+            )
+        } else {
+            mouse.deactivate();
+            false
+        };
         self.mouse = mouse;
         if interactive && response.has_focus() && !using_dialog {
             let mode = self.screen().application_cursor();
@@ -123,10 +131,9 @@ impl Terminal {
             ui.input(|i| {
                 for event in &i.events {
                     if let Event::Paste(text) = event
-                        && let Some((language, ..)) = ssh
+                        && let Some(ssh) = ssh
                     {
-                        self.mouse
-                            .paste(text.clone(), bracketed, language, &mut input);
+                        self.mouse.paste(text.clone(), bracketed, ssh, &mut input);
                         if self.mouse.awaiting_confirmation() {
                             break;
                         }
@@ -378,6 +385,44 @@ fn ansi(color: vt100::Color, default: u32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_background_covers_blank_cells_before_ansi_backgrounds() {
+        let mut term = Terminal::new(80, 24, 0);
+        term.process(b"\x1b[41mX\x1b[0mY");
+        let output = egui::Context::default().run_ui(Default::default(), |ui| {
+            ui.set_max_size(Vec2::new(320., 160.));
+            term.show(
+                ui,
+                ptsr_model::palette::BLACK_GREEN,
+                Appearance {
+                    theme: ptsr_terminal::style::Theme::BlackGreen,
+                    ..Default::default()
+                },
+                None,
+                false,
+                false,
+            );
+        });
+        let fills: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some((r.fill, r.rect)),
+                _ => None,
+            })
+            .collect();
+        let red = fills
+            .iter()
+            .position(|f| f.0 == crate::rgb(0xcd3131))
+            .unwrap();
+        assert!(fills[..red].iter().any(|(color, rect)| {
+            *color == Color32::BLACK
+                && rect.contains_rect(fills[red].1)
+                && rect.width() >= 310.
+                && rect.height() >= 150.
+        }));
+    }
 
     #[test]
     fn cursor_shapes_paint_different_areas_and_only_the_block_fills() {

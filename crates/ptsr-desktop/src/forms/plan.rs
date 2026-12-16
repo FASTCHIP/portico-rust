@@ -178,6 +178,7 @@ pub(crate) enum GroupEditError {
     /// The port field is not a number in 1..=65535.
     InvalidPort,
     InvalidFolder,
+    TextSharingActive,
     ConsentRequired,
 }
 
@@ -228,6 +229,12 @@ pub(crate) fn apply_group(
         if let Some(gateway) = patch.gateway.as_deref() {
             next.gateway = Some(Box::new(gateway.clone()));
         }
+        if next.protocol == Protocol::Rdp
+            && next.rdp_options.clipboard.advertised()
+            && (draft.port != next.port || draft.gateway != next.gateway)
+        {
+            return Err(GroupEditError::TextSharingActive);
+        }
         if !added.is_empty() {
             let mut merged = Vec::with_capacity(next.tags.len() + added.len());
             merged.extend(next.tags.iter().cloned());
@@ -253,7 +260,7 @@ pub(crate) fn apply_group(
 ///
 /// Only the fields the form of that protocol actually shows are inherited:
 /// * SSH — `username`, `gateway`;
-/// * RDP — `username`, `gateway`, `resolution`, `rdp_options`;
+/// * RDP — `username`, `gateway`, `resolution`, `rdp_options` except clipboard consent;
 /// * Telnet — nothing extra: the form shows no username, gateway, resolution or
 ///   RDP options, so hidden values must not leak into the new profile.
 ///
@@ -285,6 +292,8 @@ pub(crate) fn prefill_from(template: &ptsr_model::ProfileMeta) -> ProfileDraft {
             draft.gateway = template.gateway.clone();
             draft.resolution = template.resolution;
             draft.rdp_options = template.rdp_options;
+            // Sharing text with a new destination requires its own consent.
+            draft.rdp_options.clipboard = Default::default();
         }
         // Telnet: the defaults set above are kept on purpose.
         Protocol::Telnet => {}
@@ -699,6 +708,25 @@ mod prefill_tests {
         // Non-default values really travelled, so the check above is not vacuous.
         assert_ne!(draft.resolution, Resolution::default());
         assert_ne!(draft.rdp_options, Options::default());
+    }
+
+    #[test]
+    fn rdp_template_requires_fresh_consent_for_text_sharing() {
+        use ptsr_model::rdp::clipboard::Policy;
+
+        let mut meta = template(Protocol::Rdp);
+        for (to_remote, to_local) in [(true, true), (true, false), (false, true)] {
+            let original = Policy {
+                to_remote,
+                to_local,
+            };
+            meta.rdp_options.clipboard = original;
+            let draft = prefill_from(&meta);
+            assert!(!draft.rdp_options.clipboard.to_remote);
+            assert!(!draft.rdp_options.clipboard.to_local);
+            assert_eq!(draft.rdp_options, rdp_options());
+            assert_eq!(meta.rdp_options.clipboard, original);
+        }
     }
 
     #[test]

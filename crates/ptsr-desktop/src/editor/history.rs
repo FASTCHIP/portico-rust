@@ -9,6 +9,7 @@ use std::fmt;
 pub(crate) enum Reason {
     Opened,
     Saved,
+    BeforeMerge,
     MergeApplied,
     Manual,
 }

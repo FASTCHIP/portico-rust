@@ -198,6 +198,7 @@ pub(crate) enum Reply {
     Password(SecretText),
     KeyFile {
         path: PathBuf,
+        saved: Option<Box<ptsr_model::keys::KeyEntry>>,
         passphrase: Option<SecretText>,
     },
     Interactive {

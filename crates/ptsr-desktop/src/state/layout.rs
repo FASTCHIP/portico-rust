@@ -139,6 +139,7 @@ impl Workspace {
                     sftp: Sftp::default(),
                     mux: Default::default(),
                     metrics: None,
+                    ssh_generation: 0,
                     journal: None,
                     style: super::Tab::new_style(&self.snapshot.settings),
                     interactive: None,

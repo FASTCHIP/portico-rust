@@ -159,47 +159,16 @@ fn user_local_folder(path: &Path) -> bool {
     user_local_file(path)
 }
 
-/// What to do with the key the stored list offers for a login.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutoKey {
-    /// The file decodes without a passphrase and holds exactly the recorded key.
-    Use,
-    /// The file no longer holds the key the list recorded.
-    Refuse,
-    /// Nothing can be used automatically; the ordinary prompt comes next.
-    Prompt,
+/// Recheck the exact row the user confirmed, not the current default or index.
+/// The transport separately verifies the fingerprint of the key it actually opens.
+fn current_key(store: &Store, path: &Path, selected: &ptsr_model::keys::KeyEntry) -> bool {
+    path.as_os_str() == std::ffi::OsStr::new(&selected.path)
+        && store
+            .keys()
+            .and_then(|text| ptsr_model::keys::KeyList::parse(&text).ok())
+            .is_some_and(|list| list.get(selected.id) == Some(selected))
 }
 
-/// The key the stored list offers: its explicit default, or the only entry.
-///
-/// A stored record that does not parse offers nothing: a damaged list must not
-/// choose a credential. Nothing here opens a file or reads key material.
-fn offered_key(store: &Store) -> Option<ptsr_model::keys::KeyEntry> {
-    let list = ptsr_model::keys::KeyList::parse(&store.keys()?).ok()?;
-    let id = match list.chosen() {
-        ptsr_model::keys::Offer::Default(id) | ptsr_model::keys::Offer::OnlyOne(id) => id,
-        ptsr_model::keys::Offer::None => return None,
-    };
-    list.get(id).cloned()
-}
-
-/// The rule that keeps a stale key file from being used silently: use it only
-/// when it decodes and matches the recorded fingerprint; refuse when the same
-/// path now holds another key; otherwise let the prompt handle it.
-fn auto_key(entry: &ptsr_model::keys::KeyEntry, probe: &ptsr_ssh::KeyFileProbe) -> AutoKey {
-    match probe {
-        ptsr_ssh::KeyFileProbe::Usable(fingerprint)
-            if ptsr_ssh::normalize_fingerprint(fingerprint)
-                == ptsr_ssh::normalize_fingerprint(&entry.fingerprint) =>
-        {
-            AutoKey::Use
-        }
-        ptsr_ssh::KeyFileProbe::Usable(_) => AutoKey::Refuse,
-        ptsr_ssh::KeyFileProbe::NeedsPassphrase | ptsr_ssh::KeyFileProbe::Unusable => {
-            AutoKey::Prompt
-        }
-    }
-}
 async fn credentials(
     lane: &Lane,
     store: &SharedStore,
@@ -222,40 +191,7 @@ async fn credentials(
     if let Some(c) = saved {
         return Ok(c);
     }
-    // The key the list already offers (an explicit default, or the only entry)
-    // is used without another prompt, but only after its file is proven to
-    // decode without a passphrase and to still hold the recorded key. A file
-    // that needs a passphrase or cannot be read falls through to the ordinary
-    // prompt, which can take both a path and a passphrase.
-    let offered = {
-        let s = guard(store)?;
-        verified_identity(&s, p, fp)?;
-        offered_key(&s)
-    };
-    if let Some(entry) = offered
-        && user_local_file(Path::new(&entry.path))
-    {
-        match auto_key(
-            &entry,
-            &ptsr_ssh::probe_key_file(Path::new(&entry.path)).await,
-        ) {
-            AutoKey::Use => {
-                return Ok(Credential::KeyFile {
-                    path: entry.path.into(),
-                    passphrase: None,
-                    expected_fingerprint: Some(entry.fingerprint),
-                });
-            }
-            AutoKey::Refuse => bail!(lane.text(
-                "Файл выбранного ключа изменился. Вход остановлен.",
-                "The chosen key file changed. Login stopped."
-            )),
-            AutoKey::Prompt => {}
-        }
-    }
-    if *lane.stop.borrow() {
-        bail!("Cancelled");
-    }
+    // A default (or only) catalog row is not permission to read the file.
     let input = lane
         .ask(
             Expected::Credential,
@@ -268,6 +204,18 @@ async fn credentials(
     {
         let s = guard(store)?;
         verified_identity(&s, p, fp)?;
+        if let Reply::KeyFile {
+            path,
+            saved: Some(entry),
+            ..
+        } = &input
+            && !current_key(&s, path, entry)
+        {
+            bail!(lane.text(
+                "Запись ключа изменилась. Вход остановлен.",
+                "The saved key entry changed. Login stopped."
+            ));
+        }
     }
     if *lane.stop.borrow() {
         bail!("Cancelled");
@@ -278,18 +226,19 @@ async fn credentials(
         {
             Ok(Credential::Password(secret.into_zeroizing()))
         }
-        Reply::KeyFile { path, passphrase }
-            if user_local_file(&path)
-                && passphrase
-                    .as_ref()
-                    .is_none_or(|s| s.expose().len() <= 64 * 1024) =>
+        Reply::KeyFile {
+            path,
+            saved,
+            passphrase,
+        } if user_local_file(&path)
+            && passphrase
+                .as_ref()
+                .is_none_or(|s| s.expose().len() <= 64 * 1024) =>
         {
             Ok(Credential::KeyFile {
                 path,
                 passphrase: passphrase.map(|s| s.into_zeroizing()),
-                // A file the human names at the prompt has no list entry to
-                // compare against; only the key list path can supply one.
-                expected_fingerprint: None,
+                expected_fingerprint: saved.map(|entry| entry.fingerprint),
             })
         }
         _ => bail!(lane.text(
@@ -391,6 +340,19 @@ impl Journey<'_> {
         )
     }
 }
+
+// A human decision is final even when the prompt belongs to an automatic retry.
+#[derive(Debug)]
+struct JumpDeclined(String);
+
+impl std::fmt::Display for JumpDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JumpDeclined {}
+
 async fn authenticate(
     lane: &Lane,
     store: &SharedStore,
@@ -436,7 +398,9 @@ async fn authenticate(
         if !matches!(lane.ask_checked(expected, event, check).await?,
             Reply::Jump(answer, None, true) if answer == step
         ) {
-            bail!(lane.text("Подключение отменено.", "Connection cancelled."));
+            bail!(JumpDeclined(
+                lane.text("Подключение отменено.", "Connection cancelled.")
+            ));
         }
         drop(check()?);
         if *lane.stop.borrow() {
@@ -1739,11 +1703,19 @@ async fn socks_command(
     })
     .await
 }
+
+// Both the command stream and the last applied geometry belong to the pane,
+// not to one transport. An unchanged (or hidden) pane sends no new resize.
+struct PaneInput {
+    ops: mpsc::Receiver<Op>,
+    size: TerminalSize,
+}
+
 async fn terminal_loop(
     session: &Arc<Session>,
     lane: &Lane,
     pty: &mut Pty,
-    ops: &mut mpsc::Receiver<Op>,
+    input: &mut PaneInput,
     jobs: &mpsc::Sender<FileOp>,
     signals: &mpsc::UnboundedSender<TransferSignal>,
     metrics: &watch::Sender<bool>,
@@ -1759,13 +1731,18 @@ async fn terminal_loop(
     loop {
         tokio::select! {biased;_=cancelled(&mut stop)=>break,
         finished=&mut background=>{finished?;break;},
-        command=ops.recv()=>match command{
+        command=input.ops.recv()=>match command{
          Some(Op::Mux(generation,op))=>{
              if generation==epoch && mtx.try_send(op).is_err(){
                  lane.publish(Event::Mux{pane:lane.id,epoch,reply:ptsr_model::mux::Reply::Error(lane.text("Фоновый терминал занят","Background terminal busy"))}).await?;
              }
          },
-         None=>break,Some(Op::Rdp(_)|Op::RdpResize{..})=>bail!("Incorrect input type"),Some(Op::Input(bytes))=>for part in bytes.chunks(64*1024){tokio::select!{biased;_=cancelled(&mut stop)=>return Ok(None),out=pty.write(part)=>out.map_err(|e|from_ssh(lane,e))?}},Some(Op::Resize(s))=>{pty.resize(net_size(s)).await.map_err(|e|from_ssh(lane,e))?;},Some(Op::File(FileOp::Watch(enable)))=>{metrics.send_replace(enable);},Some(Op::File(FileOp::Tunnel{remote_port,local_port}))=>tunnel_command(lane,session,&mut tunnel,remote_port,local_port).await?,Some(Op::File(FileOp::Socks(enable)))=>socks_command(lane,session,&mut socks,enable).await?,
+         None=>break,Some(Op::Rdp(_)|Op::RdpResize{..})=>bail!("Incorrect input type"),Some(Op::Input(bytes))=>for part in bytes.chunks(64*1024){tokio::select!{biased;_=cancelled(&mut stop)=>return Ok(None),out=pty.write(part)=>out.map_err(|e|from_ssh(lane,e))?}},
+         Some(Op::Resize(size))=>{
+             pty.resize(net_size(size)).await.map_err(|e|from_ssh(lane,e))?;
+             input.size = size;
+         },
+         Some(Op::File(FileOp::Watch(enable)))=>{metrics.send_replace(enable);},Some(Op::File(FileOp::Tunnel{remote_port,local_port}))=>tunnel_command(lane,session,&mut tunnel,remote_port,local_port).await?,Some(Op::File(FileOp::Socks(enable)))=>socks_command(lane,session,&mut socks,enable).await?,
          Some(Op::File(FileOp::Cancel(id)))=>{let _=signals.send(TransferSignal::Cancel(id));},
          Some(Op::File(FileOp::Pause(id,value)))=>{let _=signals.send(TransferSignal::Pause(id,value));},
          Some(Op::File(op))=>if let Err(err)=jobs.try_send(op){let op=err.into_inner();lane.publish(op.error(lane.id,lane.text("Очередь SFTP занята","SFTP queue is busy"))).await?;}},
@@ -1812,7 +1789,7 @@ async fn session_loop(
     session: &Arc<Session>,
     lane: &Lane,
     pty: &mut Pty,
-    ops: &mut mpsc::Receiver<Op>,
+    input: &mut PaneInput,
     store: &SharedStore,
 ) -> Result<Option<String>> {
     let (tx, rx) = mpsc::channel(8);
@@ -1828,7 +1805,7 @@ async fn session_loop(
         file_quit,
         metrics_watch,
     ));
-    let end = terminal_loop(session, lane, pty, ops, &tx, &signals, &metrics).await;
+    let end = terminal_loop(session, lane, pty, input, &tx, &signals, &metrics).await;
     lane.ready.store(false, Ordering::Release);
     metrics.send_replace(false);
     file_stop.send_replace(true);
@@ -1887,13 +1864,18 @@ async fn reconnect(
     let mut connect = || {
         let (lane, store, p, slot) = (lane.clone(), store.clone(), p.clone(), slot.clone());
         async move {
-            let result = connect_session(&lane, &store, &p, login, size).await;
-            if let Err(error) = &result
-                && let Ok(mut held) = slot.lock()
-            {
-                *held = Some(format!("{error:#}"));
+            match connect_session(&lane, &store, &p, login, size).await {
+                Ok(pair) => Ok(Some(pair)),
+                // Supervisor retries every Err. A declined hop ends this pane,
+                // just like closing it, without scheduling another prompt.
+                Err(error) if error.is::<JumpDeclined>() => Ok(None),
+                Err(error) => {
+                    if let Ok(mut held) = slot.lock() {
+                        *held = Some(format!("{error:#}"));
+                    }
+                    Err(error)
+                }
             }
-            result
         }
     };
     let outcome = tokio::select! {
@@ -1902,7 +1884,7 @@ async fn reconnect(
         outcome = supervisor.run(&mut connect, &mut report) => outcome,
     };
     match outcome {
-        Outcome::Connected(pair) => Ok(Some(pair)),
+        Outcome::Connected(pair) => Ok(pair),
         Outcome::Cancelled => Ok(None),
         Outcome::Exhausted => {
             let why = last
@@ -1927,25 +1909,26 @@ pub(crate) async fn run(
     p: ProfileMeta,
     login: SshLogin,
     size: TerminalSize,
-    mut ops: mpsc::Receiver<Op>,
+    ops: mpsc::Receiver<Op>,
 ) -> Result<String> {
     let mut stop = lane.stop.clone();
+    let mut input = PaneInput { ops, size };
     let mut first = true;
     loop {
         let (session, mut pty) = if first {
             tokio::select! {
                 biased;
                 _ = cancelled(&mut stop) => return Ok(String::new()),
-                pair = connect_session(lane, &store, &p, login, size) => pair?,
+                pair = connect_session(lane, &store, &p, login, input.size) => pair?,
             }
         } else {
-            match reconnect(lane, &store, &p, login, size, &mut stop).await? {
+            match reconnect(lane, &store, &p, login, input.size, &mut stop).await? {
                 Some(pair) => pair,
                 None => return Ok(String::new()),
             }
         };
         first = false;
-        let end = session_loop(&session, lane, &mut pty, &mut ops, &store).await;
+        let end = session_loop(&session, lane, &mut pty, &mut input, &store).await;
         // Same budget as the SFTP worker: closing a channel over a link that is
         // already gone only waits for a transport timeout, and the reconnect
         // notice must not sit behind it.
@@ -2063,97 +2046,28 @@ mod tests {
     }
 
     #[test]
-    fn auto_key_uses_only_a_matching_unencrypted_file() {
-        let entry = ptsr_model::keys::KeyEntry {
-            id: 1,
-            label: "work".into(),
-            algorithm: ptsr_model::keys::Algorithm::Ed25519,
-            fingerprint: "e2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX".into(),
-            comment: String::new(),
-            path: "/home/user/.ssh/id_ed25519".into(),
-        };
-        assert_eq!(
-            auto_key(
-                &entry,
-                &ptsr_ssh::KeyFileProbe::Usable(
-                    "e2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX".into()
-                )
-            ),
-            AutoKey::Use
+    fn saved_key_choice_binds_path_and_full_row_not_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let text = format!(
+            "ptsr-keys;1\nE\t1\ted25519\t{}\tOne\t\t/one\nE\t2\ted25519\t{}\tTwo\t\t/two\nD\t1\n",
+            "A".repeat(43),
+            "B".repeat(43)
         );
-        // The transport reports the OpenSSH spelling; the list stores the bare
-        // one, so both must compare equal.
-        assert_eq!(
-            auto_key(
-                &entry,
-                &ptsr_ssh::KeyFileProbe::Usable(
-                    "SHA256:e2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX=".into()
-                )
-            ),
-            AutoKey::Use
-        );
-        assert_eq!(
-            auto_key(
-                &entry,
-                &ptsr_ssh::KeyFileProbe::Usable(
-                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()
-                )
-            ),
-            AutoKey::Refuse,
-            "a replaced key file must stop the login, not be used silently"
-        );
-        assert_eq!(
-            auto_key(&entry, &ptsr_ssh::KeyFileProbe::NeedsPassphrase),
-            AutoKey::Prompt,
-            "an encrypted key falls back to the prompt that can take a passphrase"
-        );
-        assert_eq!(
-            auto_key(&entry, &ptsr_ssh::KeyFileProbe::Unusable),
-            AutoKey::Prompt
-        );
-    }
-
-    #[test]
-    fn offered_key_reads_the_default_from_a_stored_record() {
-        let dir = std::env::temp_dir().join(format!(
-            "ptsr-keys-offer-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut store = ptsr_profiles::Store::open(&dir).unwrap();
-        assert!(offered_key(&store).is_none(), "no record offers nothing");
-        store
-                    .save_keys(
-                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\thome-relative\n",
-                    )
-                    .unwrap_err();
-        store
-                    .save_keys(
-                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\n",
-                    )
-                    .unwrap();
-        assert_eq!(
-            offered_key(&store).map(|e| e.id),
-            Some(1),
-            "the only entry is offered"
-        );
-        store
-                    .save_keys(
-                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\nE\t2\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tother\t\t/home/user/.ssh/other\n",
-                    )
-                    .unwrap();
-        assert!(
-            offered_key(&store).is_none(),
-            "two keys without a default must ask, never guess"
-        );
-        store
-                    .save_keys(
-                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\nE\t2\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tother\t\t/home/user/.ssh/other\nD\t2\n",
-                    )
-                    .unwrap();
-        assert_eq!(offered_key(&store).map(|e| e.id), Some(2));
-        let _ = std::fs::remove_dir_all(&dir);
+        let list = ptsr_model::keys::KeyList::parse(&text).unwrap();
+        let selected = list.get(2).unwrap();
+        let path = Path::new(&selected.path);
+        assert!(!current_key(&store, path, selected));
+        store.save_keys(&text).unwrap();
+        assert!(current_key(&store, path, selected));
+        assert!(!current_key(&store, Path::new("/one"), selected));
+        for changed in [
+            text.replace("Two", "Other"),
+            text.replace("/two", "/new"),
+            text.replace(&"B".repeat(43), &"C".repeat(43)),
+        ] {
+            store.save_keys(&changed).unwrap();
+            assert!(!current_key(&store, path, selected));
+        }
     }
 }

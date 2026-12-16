@@ -20,6 +20,16 @@ pub(crate) struct PinnedCerts {
 }
 
 impl PinnedCerts {
+    /// SSH fingerprints are validated base64 from Store, not RDP hex records.
+    pub fn ssh(rows: Option<Vec<Pin>>) -> Self {
+        Self {
+            loaded: true,
+            unreadable: rows.is_none(),
+            rows: rows.unwrap_or_default(),
+            too_large: false,
+        }
+    }
+
     pub fn oversized() -> Self {
         Self {
             loaded: true,

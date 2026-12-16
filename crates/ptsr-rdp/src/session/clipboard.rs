@@ -25,6 +25,10 @@ impl Cliprdr {
         }
     }
 
+    pub fn stop_text(&mut self) {
+        self.inner.stop_text();
+    }
+
     pub fn channel(&self) -> &clipboard::Channel {
         &self.inner
     }
@@ -163,6 +167,34 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn stop_rdp_text_rejects_cached_and_in_flight_data() {
+        let mut handler = Cliprdr::new(both());
+        handler.offer("local").unwrap();
+        handler.process(&clipboard::monitor_ready()).unwrap();
+        let list = clipboard::format_list(&[clipboard::FORMAT_TEXT]);
+        let data = clipboard::format_data_response(true, &[65, 0]);
+        handler.process(&list).unwrap();
+        handler.process(&data).unwrap();
+        handler.process(&list).unwrap();
+        assert!(handler.channel().awaiting_reply());
+        handler.stop_text();
+        assert!(!handler.channel().awaiting_reply());
+        assert!(handler.take_incoming().is_none());
+        handler.process(&data).unwrap();
+        assert!(handler.take_incoming().is_none());
+        assert!(handler.announce().is_empty() && handler.offer("new").is_err());
+        let request = clipboard::format_data_request(clipboard::FORMAT_TEXT);
+        for (msg, expected) in [
+            (request, clipboard::format_data_response(false, &[])),
+            (list, clipboard::format_list_response(false)),
+        ] {
+            let out = handler.process(&msg).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(bytes(&out[0]), expected);
+        }
     }
 
     #[test]

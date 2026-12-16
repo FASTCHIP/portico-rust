@@ -1,6 +1,6 @@
 use super::*;
 use eframe::egui::{Modifiers, OutputCommand, RawInput, Vec2};
-use ptsr_model::Theme;
+use ptsr_model::{Language, Theme};
 thread_local! {static SAMPLE:std::cell::RefCell<Option<String>>=const{std::cell::RefCell::new(None)};}
 pub(super) fn read_clipboard() -> Result<String, arboard::Error> {
     if let Some(s) = SAMPLE.with(|s| s.take()) {
@@ -27,8 +27,17 @@ fn right_click_delivers_exact_bytes_only_to_active_pane() {
     assert!(SAMPLE.with(|s| s.borrow().is_none()));
 }
 
+fn ssh_input(confirm_all_pastes: bool) -> SshInput<'static> {
+    SshInput {
+        language: Language::En,
+        destination: "QA target",
+        confirm_all_pastes,
+    }
+}
+
 struct Harness {
     copy_on_select: bool,
+    ssh: Option<SshInput<'static>>,
     ctx: egui::Context,
     t: Terminal,
     time: f64,
@@ -42,6 +51,7 @@ impl Harness {
     fn new() -> Self {
         let mut h = Self {
             copy_on_select: true,
+            ssh: Some(ssh_input(false)),
             ctx: Default::default(),
             t: Terminal::new(30, 8, 500),
             time: 0.,
@@ -81,7 +91,7 @@ impl Harness {
                         copy_on_select: self.copy_on_select,
                         ..Default::default()
                     },
-                    Some((Language::En, self.copy_on_select, "QA target")),
+                    self.ssh,
                     active,
                     false,
                 );
@@ -214,14 +224,14 @@ fn multiline_cancel_then_confirm_does_not_send_keyboard_events() {
 fn paste_boundaries_control_and_confirmation_are_local() {
     let mut m = SshMouse::default();
     let mut out = vec![];
-    m.paste("test".into(), true, Language::En, &mut out);
+    m.paste("test".into(), true, ssh_input(false), &mut out);
     assert_eq!(out, b"\x1b[200~test\x1b[201~");
     out.clear();
-    m.paste("one\r\ntwo".into(), false, Language::En, &mut out);
+    m.paste("one\r\ntwo".into(), false, ssh_input(false), &mut out);
     assert!(out.is_empty() && m.pending.is_some());
     m.deactivate();
     assert!(m.pending.is_none());
-    m.paste("\x1b[201~bad".into(), true, Language::En, &mut out);
+    m.paste("\x1b[201~bad".into(), true, ssh_input(false), &mut out);
     assert!(m.notice.is_some() && out.is_empty());
 }
 #[test]
@@ -258,6 +268,88 @@ fn focused_ssh() -> Harness {
     h.btn(pt, PointerButton::Primary, false, false, true);
     h
 }
+#[test]
+fn ssh_paste_policy_never_relaxes_mandatory_checks() {
+    for strict in [false, true] {
+        let mut mouse = SshMouse::default();
+        let mut bytes = vec![];
+        for text in ["a\rb", "a\nb", "a\tb"] {
+            mouse.paste(text.into(), false, ssh_input(strict), &mut bytes);
+            assert!(mouse.pending.take().unwrap().special && bytes.is_empty());
+        }
+        for text in ["a\x07".into(), "x".repeat(MAX + 1)] {
+            mouse.paste(text, true, ssh_input(strict), &mut bytes);
+            assert!(mouse.notice.take().is_some() && mouse.pending.is_none() && bytes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn ssh_paste_policy_handles_both_sources_and_preserves_typing_order() {
+    let release = |pos, button| Event::PointerButton {
+        pos,
+        button,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    };
+    for secondary in [false, true] {
+        for approve in [false, true] {
+            let mut h = focused_ssh();
+            h.ssh = Some(ssh_input(true));
+            h.t.process(b"\x1b[?2004h");
+            if secondary {
+                let p = h.cell_at(0., 2.);
+                SAMPLE.with(|s| s.replace(Some("plain".into())));
+                h.btn(p, PointerButton::Secondary, true, false, true);
+                h.frame(
+                    vec![
+                        Event::Text("a".into()),
+                        release(p, PointerButton::Secondary),
+                        Event::Paste("other".into()),
+                    ],
+                    true,
+                );
+                assert!(h.bytes.is_empty() && SAMPLE.with(|s| s.borrow().is_none()));
+            } else {
+                h.frame(
+                    vec![
+                        Event::Text("a".into()),
+                        Event::Paste("plain".into()),
+                        Event::Text("b".into()),
+                    ],
+                    true,
+                );
+                assert_eq!(h.bytes, b"a");
+                h.bytes.clear();
+            }
+            let pending = h.t.mouse.pending.as_ref().unwrap();
+            assert!(!pending.special && pending.lines == 1 && pending.text.as_str() == "plain");
+            h.frame(vec![], true);
+            h.frame(vec![], true);
+            let button = if approve { "Paste text" } else { "Cancel" };
+            let p = h.btn_positions.iter().find(|(t, _)| t == button).unwrap().1;
+            h.frame(vec![Event::PointerMoved(p)], true);
+            h.btn(p, PointerButton::Primary, true, false, true);
+            assert!(h.bytes.is_empty());
+            h.frame(
+                vec![release(p, PointerButton::Primary), Event::Text("c".into())],
+                true,
+            );
+            h.frame(vec![], true);
+            assert!(!h.t.mouse.awaiting_confirmation());
+            if approve {
+                assert_eq!(h.bytes, b"\x1b[200~plain\x1b[201~");
+            } else {
+                assert!(h.bytes.is_empty());
+            }
+        }
+    }
+    let mut other = focused_ssh();
+    other.ssh = None;
+    other.frame(vec![Event::Paste("plain".into())], true);
+    assert_eq!(other.bytes, b"plain");
+}
+
 #[test]
 fn audit_keyboard_confirms_once_with_and_without_brackets() {
     for (mode, expected) in [

@@ -105,7 +105,7 @@ impl Workspace {
             }
             let mut opened = Vec::new();
             for _ in panes.len()..count {
-                let Some(id) = self.spawn_pane(target.as_ref(), login) else {
+                let Some(id) = self.spawn_pane(target.as_ref(), login, None) else {
                     for id in opened {
                         self.close(id);
                     }

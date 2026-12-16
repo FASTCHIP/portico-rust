@@ -26,6 +26,9 @@ pub enum SubmitError {
     RdpCancelled(PaneId),
 }
 
+// Only the return value of take/recv: the FIFO stores Commands, not Deliveries.
+// Boxing here would allocate on every input event without shrinking the queue.
+#[cfg_attr(target_pointer_width = "64", expect(clippy::large_enum_variant))]
 #[derive(Debug)]
 pub enum Delivery {
     Command(Command),
@@ -92,6 +95,8 @@ pub fn opening(c: &Command) -> Option<PaneId> {
         Command::OpenLocal { pane, .. }
         | Command::Connect { pane, .. }
         | Command::ConnectChecked { pane, .. }
+        | Command::ConnectPrintOnce { pane, .. }
+        | Command::ConnectSoundOnce { pane, .. }
         | Command::ConnectAgent { pane, .. }
         | Command::ConnectInteractive { pane, .. } => Some(*pane),
         _ => None,
@@ -107,6 +112,8 @@ fn target(c: &Command) -> Option<PaneId> {
         | Command::AnswerInteractive { pane, .. }
         | Command::AnswerKeyFile { pane, .. }
         | Command::RdpInput { pane, .. }
+        | Command::StopRdpText { pane }
+        | Command::StopRdpDrive { pane }
         | Command::RdpResize { pane, .. }
         | Command::Mux { pane, .. }
         | Command::Input { pane, .. }

@@ -39,6 +39,13 @@ impl Draft {
             crlf,
         }
     }
+    // The recovery copy is UTF-8 even when the server uses Windows-1251.
+    fn fits(&self, body: &str, insert: &str) -> bool {
+        let bytes = body.len() + insert.len() + if self.bom { 3 } else { 0 };
+        bytes <= MAX
+            && (!self.crlf
+                || body.matches('\n').count() + insert.matches('\n').count() <= MAX - bytes)
+    }
     fn encode(&self) -> Zeroizing<String> {
         let mut s = Zeroizing::new(String::new());
         if self.bom {
@@ -53,6 +60,43 @@ impl Draft {
         s
     }
 }
+// TextEdit deletes the selection before inserting, and char_limit silently
+// clips the insertion. Stage edits lazily so a refusal restores the entire
+// pre-input draft before egui records its undo state, even for a paste.
+struct DraftInput<'a> {
+    draft: &'a Draft,
+    staged: Option<Zeroizing<String>>,
+    rejected: bool,
+}
+impl egui::TextBuffer for DraftInput<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        self.staged.as_ref().unwrap_or(&self.draft.body)
+    }
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        if self.rejected || !self.draft.fits(self.as_str(), text) {
+            self.staged = None;
+            self.rejected = true;
+            return 0;
+        }
+        self.staged
+            .get_or_insert_with(|| self.draft.body.clone())
+            .insert_text(text, at)
+    }
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        if !self.rejected && !range.is_empty() {
+            self.staged
+                .get_or_insert_with(|| self.draft.body.clone())
+                .delete_char_range(range);
+        }
+    }
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<DraftInput<'static>>()
+    }
+}
+
 /// The draft's own line ending and BOM normalisation, so a comparison and the
 /// draft use the same line structure: CRLF becomes LF and the BOM is dropped.
 fn normalized(text: &str) -> Zeroizing<String> {
@@ -67,6 +111,11 @@ fn encoding_name(encoding: EditorEncoding) -> &'static str {
     }
 }
 fn save_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    save_new_bounded(path, bytes, MAX)
+}
+
+/// Only publish a complete new file; never follow or replace a destination.
+pub(crate) fn save_new_bounded(path: &Path, bytes: &[u8], limit: usize) -> io::Result<()> {
     use std::path::Component;
     #[cfg(windows)]
     if !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
@@ -75,7 +124,7 @@ fn save_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     if !path.is_absolute()
         || !crate::forms::has_file_leaf(path)
-        || bytes.len() > MAX
+        || bytes.len() > limit
         || path.components().any(|c| match c {
             Component::ParentDir => true,
             Component::Normal(s) => s.to_string_lossy().contains(':'),
@@ -507,13 +556,7 @@ impl Editor {
         };
         let merged = Zeroizing::new(view.merged());
         // Each input can fit independently while their combination does not.
-        let bom = if draft.bom { 3 } else { 0 };
-        let extra_cr = if draft.crlf {
-            merged.matches('\n').count()
-        } else {
-            0
-        };
-        if merged.len() + bom + extra_cr > MAX {
+        if !draft.fits(&merged, "") {
             view.over_limit = true;
             return false;
         }
@@ -524,6 +567,11 @@ impl Editor {
             self.dirty = true;
             self.discard = false;
             return true;
+        }
+        // Undo should return to the local draft, even without a manual bookmark.
+        // Record only after validation; an unchanged or refused merge keeps redo.
+        if let Some(kept) = &mut self.history {
+            kept.record(&draft.body, history::Reason::BeforeMerge);
         }
         draft.body = merged;
         self.search.invalidate();
@@ -844,6 +892,9 @@ impl Editor {
                                         let reason = match row.reason {
                                             history::Reason::Opened => t("открыт", "opened"),
                                             history::Reason::Saved => t("сохранён", "saved"),
+                                            history::Reason::BeforeMerge => {
+                                                t("до слияния", "before merge")
+                                            }
                                             history::Reason::MergeApplied => t("слияние", "merged"),
                                             history::Reason::Manual => t("вручную", "manual"),
                                         };
@@ -935,10 +986,14 @@ impl Editor {
         if let Some(d) = &mut self.draft {
             let enabled = !writing;
             let lab = ui.label(t("Текст файла", "File text")).id;
-            let data = &mut *d.body;
-            let reveal = self.search.selection(&ctx, body_id, data);
+            use egui::TextBuffer as _;
+            let reveal = self.search.selection(&ctx, body_id, &d.body);
             let selected = self.search.hit();
-            let mut changed = false;
+            let mut input = DraftInput {
+                draft: d,
+                staged: None,
+                rejected: false,
+            };
             let marks = &self.marks;
             let mark_bg = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
             egui::ScrollArea::vertical()
@@ -958,7 +1013,7 @@ impl Editor {
                     };
                     let resp = {
                         let numbers = self.numbers;
-                        let total = gutter::line_count(data);
+                        let total = gutter::line_count(input.as_str());
                         let font = egui::TextStyle::Monospace.resolve(ui.style());
                         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
                         let lead = if numbers && char_w.is_finite() && char_w > 0.0 {
@@ -968,7 +1023,7 @@ impl Editor {
                         } else {
                             4
                         };
-                        let edit = egui::TextEdit::multiline(data)
+                        let edit = egui::TextEdit::multiline(&mut input)
                             .id(body_id)
                             .lock_focus(true)
                             .desired_rows(if native {
@@ -981,7 +1036,6 @@ impl Editor {
                                 6
                             })
                             .desired_width(f32::INFINITY)
-                            .char_limit(MAX)
                             .margin(egui::Margin {
                                 left: lead,
                                 right: 4,
@@ -1002,13 +1056,13 @@ impl Editor {
                                 ui,
                                 out.galley_pos,
                                 &out.galley,
-                                out.text_clip_rect,
+                                // The gutter lives in the margin, outside the text clip.
+                                out.response.response.rect.intersect(ui.clip_rect()),
                                 total,
                             );
                         }
                         out.response.response.labelled_by(lab)
                     };
-                    changed = resp.changed();
                     if enabled {
                         use egui::accesskit::{Action, ActionData};
                         ui.input_mut(|i| {
@@ -1017,14 +1071,12 @@ impl Editor {
                                     return false;
                                 }
                                 if let Some(ActionData::Value(v)) = &a.data
-                                    && v.len() <= MAX
+                                    && v.as_ref() != input.as_str()
                                     && !v
                                         .chars()
                                         .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-                                    && v.as_ref() != data
                                 {
-                                    *data = v.to_string();
-                                    changed = true;
+                                    input.replace_with(v);
                                 }
                                 true
                             })
@@ -1033,7 +1085,15 @@ impl Editor {
                             .accesskit_node_builder(resp.id, |n| n.add_action(Action::SetValue));
                     }
                 });
-            if changed {
+            let rejected = input.rejected;
+            if rejected {
+                self.store_notice = t(
+                    "Правка отклонена: текст превысит 256 КиБ. Черновик не изменён.",
+                    "Edit rejected: text would exceed 256 KiB. Draft unchanged.",
+                )
+                .into();
+            } else if let Some(body) = input.staged {
+                d.body = body;
                 self.search.invalidate();
                 self.draft_changed();
                 self.store_notice.clear();
@@ -1066,7 +1126,7 @@ impl Editor {
                 ));
                 i.events.len() != before
             });
-            if clicked || shortcut {
+            if !rejected && (clicked || shortcut) {
                 // A simultaneous minimize must not hide the outcome of this save.
                 self.hidden = false;
                 self.pending = true;
@@ -1076,7 +1136,7 @@ impl Editor {
                 action = Action::Save;
             }
             // A shortcut may have started the remote save in this very frame.
-            let local_enabled = enabled && !self.remote_saving;
+            let local_enabled = enabled && !self.remote_saving && !rejected;
             self.picker.ui(ui, l, Some("draft.txt"), local_enabled);
             let save = ui
                 .add_enabled(

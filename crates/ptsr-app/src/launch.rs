@@ -262,28 +262,34 @@ fn pins_report(dir: &Path, full: bool) -> Result<String> {
 }
 /// The security report the CLI prints: what is configured, never what it holds.
 ///
-/// The store is read once, the password columns are never touched — only the
-/// `has_password` flag the profile list already exposes — and every address goes
-/// through [`ptsr_model::diagnostics::mask_host`]. A full fingerprint reaches
-/// the report only through `pins::mask`, which keeps eight and four digits.
+/// Only the presence of stored credentials is reported. The two trust stores
+/// are independent even when an SSH and an RDP profile share an endpoint.
 fn diagnostics_report(dir: &Path) -> Result<String> {
+    use ptsr_model::{Protocol, pins};
+
     if !dir.is_dir() {
-        bail!("Profile directory not found: {}", dir.display());
+        bail!("Profile directory not found");
     }
     let store = ptsr_profiles::Store::open(dir)?;
     let snapshot = store.snapshot();
-    let pins = store.rdp_pins()?;
-    let mut rows: Vec<ptsr_model::diagnostics::Row> = Vec::new();
+    let rdp = store.rdp_pins()?;
+    let ssh = store.ssh_pins()?;
+    let mut rows = Vec::with_capacity(snapshot.profiles.len());
     for profile in &snapshot.profiles {
-        let protocol = match profile.protocol {
-            ptsr_model::Protocol::Ssh => "ssh",
-            ptsr_model::Protocol::Telnet => "telnet",
-            ptsr_model::Protocol::Rdp => "rdp",
+        // Both Store lists are sorted by the exact host and numeric port.
+        let lookup = |entries: &[(String, u16, String)], mask: fn(&str) -> String| {
+            entries
+                .binary_search_by(|(host, port, _)| {
+                    (host, *port).cmp(&(&profile.host, profile.port))
+                })
+                .ok()
+                .map(|i| mask(&entries[i].2))
         };
-        let pin = pins
-            .iter()
-            .find(|(host, port, _)| host == &profile.host && *port == profile.port)
-            .map(|(_, _, fingerprint)| ptsr_model::pins::mask(fingerprint));
+        let (protocol, pin) = match profile.protocol {
+            Protocol::Ssh => ("ssh", lookup(&ssh, pins::mask_ssh)),
+            Protocol::Telnet => ("telnet", None),
+            Protocol::Rdp => ("rdp", lookup(&rdp, pins::mask)),
+        };
         rows.push(ptsr_model::diagnostics::Row {
             kind: "profile",
             protocol,
@@ -297,14 +303,30 @@ fn diagnostics_report(dir: &Path) -> Result<String> {
     let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     let profiles = snapshot.profiles.len().to_string();
     let folders = snapshot.folders.len().to_string();
-    let pinned = pins.len().to_string();
+    // Only the counts are public. Neither names nor filesystem errors belong here.
+    let drafts = match store.draft_inventory() {
+        Ok(inventory) => {
+            let used = inventory.used();
+            let limit = ptsr_model::DraftInventory::LIMIT;
+            let room = if used < limit { "yes" } else { "no" };
+            format!(
+                "used={used} limit={limit} protected={} legacy={} ignored={} room={room}",
+                inventory.protected.len(),
+                inventory.legacy,
+                inventory.ignored
+            )
+        }
+        Err(_) => "unavailable".to_owned(),
+    };
     Ok(ptsr_model::diagnostics::render(
         &[
             ("app", &label),
             ("platform", &platform),
             ("profiles", &profiles),
             ("folders", &folders),
-            ("rdp_pins", &pinned),
+            ("rdp_pins", &rdp.len().to_string()),
+            ("ssh_pins", &ssh.len().to_string()),
+            ("drafts", &drafts),
         ],
         &rows,
         ptsr_model::diagnostics::MAX_LINES,

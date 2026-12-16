@@ -95,7 +95,20 @@ def original_notices(args,rows,locks,members):
         if not has_root:
             info=urlparse(source);assert info.hostname=='github.com',source;repo='/'.join(info.path.strip('/').split('/')[:2]).removesuffix('.git');pinned=pins.get(repo,{}).get(rev);assert pinned,(prefix,repo,rev,'missing audited notice location')
             for file,d in pinned.items():
-                url,b=upstream(repo,rev,file,d['git_blob']);path='notices/'+prefix+'/upstream/'+file;found[path]=b;notes.append({'file':path,'sha256':sha(b),'source':url,'git_blob':d['git_blob']})
+                # A published crate can have a dirty, unreachable VCS parent. For a
+                # separate license revision require the exact tag source blobs.
+                license_rev = d.get('license_revision', rev)
+                if license_rev != rev:
+                    with tarfile.open(fileobj=io.BytesIO(crate), mode='r:gz') as arc:
+                        blobs = {}
+                        for entry in arc:
+                            sub = entry.name.removeprefix(prefix + '/')
+                            if not entry.isfile() or not (sub.endswith('.rs') or sub == 'Cargo.toml.orig'):
+                                continue
+                            raw = arc.extractfile(entry).read()
+                            blobs[sub.removesuffix('.orig')] = hashlib.sha1(f'blob {len(raw)}\0'.encode() + raw).hexdigest()
+                        assert 'Cargo.toml' in blobs and blobs == d['verified_sources'], prefix
+                url,b=upstream(repo,license_rev,file,d['git_blob']);path='notices/'+prefix+'/upstream/'+file;found[path]=b;notes.append({'file':path,'sha256':sha(b),'source':url,'git_blob':d['git_blob']})
         assert notes;metadata={'name':name,'version':ver,'declared_license':lic,'authors':pkg.get('authors',[]),'repository':source,'revision':rev,'cargo_checksum':locks[spec],'notices':sorted(notes,key=lambda r:r['file'])};return metadata,found
     index=[]
     with ThreadPoolExecutor(max_workers=5) as pool:

@@ -158,6 +158,13 @@ impl Store {
         Ok(meta)
     }
 
+    pub fn remove_account_checked(&mut self, expected: &AccountMeta) -> Result<()> {
+        if !self.db.accounts.iter().any(|a| a.meta == *expected) {
+            return Err(Error::DeleteTargetChanged);
+        }
+        self.remove_account(&expected.id)
+    }
+
     pub fn remove_account(&mut self, id: &str) -> Result<()> {
         let index = account_index(&self.db, id)?;
         let mut next = self.db.clone();
@@ -188,7 +195,7 @@ impl Store {
     ) -> Result<ProfileMeta> {
         self.check_unchanged()?;
         let mut next = self.db.clone();
-        let meta = Self::apply_draft(&mut next, draft, password)?;
+        let meta = self.apply_draft(&mut next, draft, password)?;
         self.commit(next)?;
         Ok(meta)
     }
@@ -198,6 +205,7 @@ impl Store {
     /// from `db`, so a batch can chain several drafts against one working copy
     /// without cloning the whole database per draft.
     fn apply_draft(
+        &self,
         db: &mut Database,
         draft: ProfileDraft,
         password: PasswordChange,
@@ -210,26 +218,36 @@ impl Store {
         let id = draft.id.clone().unwrap_or_else(new_id);
         let gateway = draft.gateway.clone();
         let fields = SessionFields::from_draft(draft)?;
+        let previous = index.map(|i| &db.profiles[i]);
+        let destination_changed = previous.is_some_and(|old| {
+            old.gateway != gateway
+                || !fields.matches(
+                    old.fields.protocol.into(),
+                    &old.fields.host,
+                    old.fields.port,
+                    &old.fields.username,
+                )
+        });
+        // A folder grant is independent of the password decision. Do not edit
+        // the separate grants file as part of a (possibly rejected) batch.
+        if destination_changed && self.has_rdp_share(&id) {
+            return Err(Error::RdpShareActive);
+        }
+        // Consent must be given in a separate edit of the new destination.
+        if destination_changed
+            && fields.protocol == ProtocolKey::Rdp
+            && fields.rdp_options.clipboard.advertised()
+        {
+            return Err(Error::RdpTextSharingActive);
+        }
         let credential = match password {
             PasswordChange::Clear => None,
             PasswordChange::Keep => {
-                let mut retained = None;
-                if let Some(old) = index.and_then(|i| db.profiles.get(i))
-                    && let Some(password) = &old.password
-                {
-                    if old.gateway != gateway
-                        || !fields.matches(
-                            old.fields.protocol.into(),
-                            &old.fields.host,
-                            old.fields.port,
-                            &old.fields.username,
-                        )
-                    {
-                        return Err(Error::ConsentRequired);
-                    }
-                    retained = Some(password.clone());
+                let saved = previous.and_then(|old| old.password.as_ref());
+                if destination_changed && saved.is_some() {
+                    return Err(Error::ConsentRequired);
                 }
-                retained
+                saved.cloned()
             }
             PasswordChange::New(secret) => {
                 check_username(&fields.username, true)?;
@@ -281,7 +299,7 @@ impl Store {
         let mut next = self.db.clone();
         let mut metas = Vec::with_capacity(drafts.len());
         for draft in drafts {
-            metas.push(Self::apply_draft(&mut next, draft, PasswordChange::Keep)?);
+            metas.push(self.apply_draft(&mut next, draft, PasswordChange::Keep)?);
         }
         self.commit(next)?;
         Ok(metas)
@@ -329,6 +347,16 @@ impl Store {
         next.recent.insert(0, (id.to_owned(), elapsed_ms));
         next.recent.truncate(ptsr_model::RECENT_LIMIT);
         self.commit(next)
+    }
+
+    /// Check the confirmed row before any side effect, including drive revocation.
+    pub fn delete_profile_checked(&mut self, expected: &ProfileMeta) -> Result<()> {
+        self.check_unchanged()?;
+        let current = self.db.profiles.iter().find(|p| p.id == expected.id);
+        if current.is_none_or(|p| p.meta() != *expected) {
+            return Err(Error::DeleteTargetChanged);
+        }
+        self.delete_profile(&expected.id)
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<()> {
@@ -391,6 +419,77 @@ impl Store {
             port,
             fingerprint: fingerprint.into(),
         });
+        self.commit_ssh_pins(next)
+    }
+
+    /// Count the saved policies, not the rights negotiated by any live pane.
+    /// The recovery directory is independent of the book and both pin files.
+    pub fn security_overview(&self) -> Result<ptsr_model::SecurityOverview> {
+        self.check_unchanged()?;
+        let mut to_remote = 0;
+        let mut to_local = 0;
+        for profile in &self.db.profiles {
+            if matches!(profile.fields.protocol, ProtocolKey::Rdp) {
+                let policy = profile.fields.rdp_options.clipboard;
+                to_remote += usize::from(policy.to_remote);
+                to_local += usize::from(policy.to_local);
+            }
+        }
+        Ok(ptsr_model::SecurityOverview {
+            ssh_pins: self.pins.entries.len(),
+            rdp_pins: self.rdp.pin_count(),
+            drives: self.rdp.drive_overview(),
+            to_remote,
+            to_local,
+            drafts_used: self
+                .draft_inventory()
+                .ok()
+                .map(|inventory| inventory.used()),
+        })
+    }
+
+    /// Only the current book is written. The confirmation is a precondition,
+    /// never a source of replacement data or new permissions.
+    pub fn revoke_rdp_text(&mut self, expected: &[ProfileMeta]) -> Result<()> {
+        if expected.is_empty() || !self.snapshot().sharing_rdp_text().eq(expected) {
+            return Err(Error::ChangedOnDisk);
+        }
+        let mut next = self.db.clone();
+        for row in &mut next.profiles {
+            if row.fields.protocol == ProtocolKey::Rdp
+                && row.fields.rdp_options.clipboard.advertised()
+            {
+                row.fields.rdp_options.clipboard = Default::default();
+            }
+        }
+        self.commit(next)
+    }
+
+    /// All trusted SSH endpoints, including those without a saved profile.
+    pub fn ssh_pins(&self) -> Result<Vec<(String, u16, String)>> {
+        self.check_unchanged()?;
+        let mut rows: Vec<_> = self
+            .pins
+            .entries
+            .iter()
+            .map(|p| (p.host.clone(), p.port, p.fingerprint.clone()))
+            .collect();
+        rows.sort_unstable();
+        Ok(rows)
+    }
+
+    /// Never replace trust implicitly: revoke only the exact key shown to the user.
+    pub fn forget_ssh_pin(&mut self, host: &str, port: u16, expected: &str) -> Result<()> {
+        check_fingerprint(expected)?;
+        if self.ssh_pin(host, port)?.ok_or(Error::NotFound)? != expected {
+            return Err(Error::PinConflict);
+        }
+        let mut next = self.pins.clone();
+        next.entries.retain(|p| p.host != host || p.port != port);
+        self.commit_ssh_pins(next)
+    }
+
+    fn commit_ssh_pins(&mut self, next: Pins) -> Result<()> {
         let raw = storage::replace(&self.root, PINS_FILE, &next, self.raw_pins.is_some())?;
         self.pins = next;
         self.raw_pins = Some(raw);
@@ -545,7 +644,16 @@ impl Store {
         Ok(target)
     }
 
-    /// Remove the folder, all child folders and their profiles in one transaction.
+    /// Compare the confirmed subtree while holding the same writer as the deletion.
+    pub fn delete_folder_checked(&mut self, expected: &ptsr_model::FolderDeletion) -> Result<()> {
+        if folder_path(&expected.path)? != expected.path || !expected.matches(&self.snapshot()) {
+            return Err(Error::DeleteTargetChanged);
+        }
+        self.delete_folder(&expected.path)
+    }
+
+    /// Revoke the subtree's grants before removing its entries from the book.
+    /// If the separate book write fails, the grants stay revoked.
     pub fn delete_folder(&mut self, path: &str) -> Result<()> {
         let path = folder_path(path)?;
         if path.is_empty() || !folder_set(&self.db).contains(path.as_str()) {
@@ -554,9 +662,14 @@ impl Store {
         let mut next = self.db.clone();
         next.folders.retain(|p| !within(p, &path));
         next.folder_tags.retain(|p, _| !within(p, &path));
-        next.profiles.retain(|p| !within(&p.fields.folder, &path));
+        let removed: HashSet<_> = next
+            .profiles
+            .extract_if(.., |p| within(&p.fields.folder, &path))
+            .map(|p| p.id)
+            .collect();
         next.recent
             .retain(|(id, _)| next.profiles.iter().any(|row| row.id == *id));
+        self.clear_rdp_shares_if(|id| removed.contains(id))?;
         self.commit(next)
     }
 
@@ -726,9 +839,13 @@ impl Store {
             .map(|p| p.fields.import_identity())
             .collect();
         let mut count = 0;
-        for fields in data.sessions {
+        for mut fields in data.sessions {
             fields.validate()?;
             if known.insert(fields.import_identity()) {
+                // A portable profile cannot grant access to this machine's clipboard.
+                if fields.protocol == ProtocolKey::Rdp {
+                    fields.rdp_options.clipboard = Default::default();
+                }
                 next.profiles.push(Profile {
                     favorite: false,
                     gateway: None,

@@ -16,7 +16,60 @@ pub(crate) struct Desktop {
     input: Capture,
     resize: super::rdp_resize::Planner,
     reading: Option<Reading>,
+    drive_access: Option<ptsr_model::rdp::DriveAccess>,
+    text_access: Option<(ptsr_model::rdp::clipboard::Policy, bool)>,
     pub shrink_only: bool,
+    pub print: Option<PrintJob>,
+    pub sound: Option<std::sync::Weak<ptsr_model::rdp::SoundMeter>>,
+}
+
+/// One receiver per explicitly approved login, never stored in the group or layout.
+pub(crate) enum PrintJob {
+    Waiting(std::sync::mpsc::Receiver<Vec<u8>>),
+    Ready(Vec<u8>),
+}
+
+impl Desktop {
+    pub fn print_controls(&mut self, ui: &mut Ui, lang: Language, blocked: bool) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let t = |a, b| lang.text(a, b);
+        if let Some(PrintJob::Waiting(rx)) = &self.print {
+            match rx.try_recv() {
+                Ok(bytes) => self.print = Some(PrintJob::Ready(bytes)),
+                Err(TryRecvError::Disconnected) => self.print = None,
+                Err(TryRecvError::Empty) => {
+                    ui.small(t("Ожидание задания печати", "Waiting for print job"));
+                }
+            }
+        }
+        if let Some(PrintJob::Ready(bytes)) = &self.print {
+            ui.label(format!(
+                "{}: {} {}",
+                t("Задание печати", "Print job"),
+                bytes.len(),
+                t("байт", "bytes")
+            ));
+            if ui
+                .add_enabled(
+                    !blocked,
+                    egui::Button::new(t("Сохранить .prn…", "Save .prn…")),
+                )
+                .clicked()
+            {
+                return true;
+            }
+            if ui
+                .add_enabled(
+                    !blocked,
+                    egui::Button::new(t("Сбросить задание", "Discard job")),
+                )
+                .clicked()
+            {
+                self.print = None;
+            }
+        }
+        false
+    }
 }
 
 /// What one drawn frame produced: pointer/keyboard input for the session and,
@@ -40,14 +93,63 @@ impl Desktop {
     /// runs once per session; calling it per frame would drop the planner and
     /// the input capture on every frame.
     pub fn attach(&mut self, screen: Screen) {
+        self.detach();
+        self.screen = Some(screen);
+    }
+
+    /// Retire the dead session before the next Connected can paint it.
+    /// Keep pane preferences, input focus and any pending print job.
+    pub fn detach(&mut self) {
+        self.screen = None;
         self.image = None;
-        // Keys and buttons held against the dead session are not replayed into
-        // its replacement, but the pane keeps the focus it already has: typing
-        // works again on the first frame instead of waiting for another click.
         self.input.forget_held();
         self.resize.lost();
         self.reading = None;
-        self.screen = Some(screen);
+        self.drive_access = None;
+        self.text_access = None;
+    }
+
+    pub fn set_text_access(&mut self, policy: ptsr_model::rdp::clipboard::Policy, ready: bool) {
+        if self.screen.is_some() {
+            self.text_access = Some((policy, ready));
+        }
+    }
+
+    pub fn text_access(&self) -> Option<(ptsr_model::rdp::clipboard::Policy, bool)> {
+        self.text_access
+    }
+
+    pub fn text_access_label(&self, lang: Language) -> Option<&'static str> {
+        let (policy, ready) = self.text_access?;
+        Some(match (policy.to_remote, policy.to_local, ready) {
+            (false, false, _) => lang.text("Буфер сейчас: выключен", "Clipboard now: off"),
+            (_, _, false) => lang.text(
+                "Буфер сейчас: ожидание канала",
+                "Clipboard now: waiting for channel",
+            ),
+            (true, true, true) => lang.text(
+                "Буфер сейчас: оба направления",
+                "Clipboard now: both directions",
+            ),
+            (true, false, true) => lang.text(
+                "Буфер сейчас: только в сеанс",
+                "Clipboard now: to session only",
+            ),
+            (false, true, true) => lang.text(
+                "Буфер сейчас: только из сеанса",
+                "Clipboard now: from session only",
+            ),
+        })
+    }
+
+    pub fn set_drive_access(&mut self, access: Option<ptsr_model::rdp::DriveAccess>) {
+        if self.screen.is_some() {
+            self.drive_access = access;
+        }
+    }
+
+    pub fn drive_access(&self) -> Option<ptsr_model::rdp::DriveAccess> {
+        self.drive_access
     }
 
     /// The pane could not hand the size to a session at all, so nothing was
@@ -83,17 +185,26 @@ impl Desktop {
     }
 
     pub fn show(&mut self, ui: &mut Ui, pane: PaneId, lang: Language, enabled: bool) -> Shown {
-        if let Some(frame) = self.screen.as_ref().and_then(Screen::take) {
-            let size = (frame.width, frame.height);
+        if let Some((size, offset, frame)) = self
+            .screen
+            .as_ref()
+            .and_then(|screen| screen.take_damage(self.image.as_ref().map(|(_, size)| *size)))
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
             // Even a clipped or disabled pane can release a held button below.
             self.input.last.0 = self.input.last.0.min(size.0 - 1);
             self.input.last.1 = self.input.last.1.min(size.1 - 1);
             let image = egui::ColorImage::from_rgba_unmultiplied(
-                [usize::from(size.0), usize::from(size.1)],
+                [usize::from(frame.width), usize::from(frame.height)],
                 &frame.rgba,
             );
             if let Some((texture, prior)) = &mut self.image {
-                texture.set(image, egui::TextureOptions::LINEAR);
+                if *prior == size && (frame.width, frame.height) != size {
+                    texture.set_partial(offset, image, egui::TextureOptions::LINEAR);
+                } else {
+                    texture.set(image, egui::TextureOptions::LINEAR);
+                }
                 *prior = size;
             } else {
                 self.image = Some((
@@ -660,6 +771,82 @@ fn scancode(key: Key) -> Option<(u8, bool)> {
 mod tests {
     use super::*;
     use crate::rdp_resize::Decision;
+
+    #[test]
+    fn texture_damage_preserves_gaps_and_replaces_undrained_resizes() {
+        let ctx = egui::Context::default();
+        let mut view = Desktop::default();
+        let screen = Screen::default();
+        view.attach(screen.clone());
+        let draw = |view: &mut Desktop, pos, size, expected: &[u8]| {
+            let out = ctx.run_ui(Default::default(), |ui| {
+                view.show(ui, 1, Language::En, true);
+            });
+            let id = view.image.as_ref().unwrap().0.id();
+            let mut uploads = out.textures_delta.set.iter().filter(|(k, _)| *k == id);
+            let (_, delta) = uploads.next().unwrap();
+            assert!(uploads.next().is_none());
+            assert_eq!(delta.pos, pos);
+            let egui::ImageData::Color(image) = &delta.image;
+            assert_eq!(image.size, size);
+            let rgba: Vec<_> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+            assert_eq!(rgba, expected);
+        };
+        let mut src = [1, 2, 3, 0].repeat(5);
+        let pixel = [1, 0, 1, 0];
+        screen.paint(5, 1, &src, pixel).unwrap();
+        draw(&mut view, None, [5, 1], &[1, 2, 3, 255].repeat(5));
+        src[4] = 11;
+        screen.paint(5, 1, &src, pixel).unwrap();
+        src[12] = 41;
+        screen.paint(5, 1, &src, [3, 0, 3, 0]).unwrap();
+        draw(
+            &mut view,
+            Some([1, 0]),
+            [3, 1],
+            &[11, 2, 3, 255, 1, 2, 3, 255, 41, 2, 3, 255],
+        );
+        assert!(screen.take().is_none());
+
+        // The UI can miss an entire larger desktop between two draws.
+        screen.paint(8, 2, &[8; 64], pixel).unwrap();
+        screen.paint(5, 1, &[7; 20], pixel).unwrap();
+        draw(&mut view, None, [5, 1], &[7, 7, 7, 255].repeat(5));
+        screen.paint(2, 2, &[6; 16], pixel).unwrap();
+        draw(&mut view, None, [2, 2], &[6, 6, 6, 255].repeat(4));
+        let next = Screen::default();
+        view.attach(next.clone());
+        next.paint(2, 2, &[9; 16], pixel).unwrap();
+        draw(&mut view, None, [2, 2], &[9, 9, 9, 255].repeat(4));
+    }
+
+    #[test]
+    fn small_tile_only_uploads_changed_texture_region() {
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        let mut view = Desktop::default();
+        view.attach(screen.clone());
+        let mut src = vec![0; 128 * 96 * 4];
+        screen.paint(128, 96, &src, [0, 0, 127, 95]).unwrap();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            view.show(ui, 1, Language::En, true);
+        });
+        let id = view.image.as_ref().unwrap().0.id();
+        src[(31 * 128 + 17) * 4] = 123;
+        screen.paint(128, 96, &src, [17, 31, 20, 34]).unwrap();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            view.show(ui, 1, Language::En, true);
+        });
+        let changes: Vec<_> = out
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(k, _)| *k == id)
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].1.pos, Some([17, 31]));
+        assert_eq!(changes[0].1.image.size(), [4, 4]);
+    }
 
     #[test]
     fn physical_identity_unsupported_keys_do_not_repeat_or_release_a_held_key() {

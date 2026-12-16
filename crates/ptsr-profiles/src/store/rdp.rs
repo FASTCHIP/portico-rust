@@ -2,6 +2,7 @@
 //! The same module owns the one explicit drive grant: a folder is redirected only
 //! after the user chose it, and the grant never travels with an exported profile.
 use super::*;
+use ptsr_model::rdp::DriveAccess;
 use serde::{Deserialize, Serialize};
 const FILE: &str = "rdp-leaves-v1.json";
 /// Explicit drive redirection consent, one row per profile. Absent file, absent
@@ -15,6 +16,13 @@ struct Share {
     /// Canonical absolute directory, stored as text so a non-UTF-8 path is refused
     /// at grant time instead of being silently re-encoded later.
     root: String,
+    // Legacy rows are folders. Old readers deny unknown fields, so they cannot
+    // open a file grant as a folder even if its path later becomes a directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    single_file: bool,
+    // Older readers reject this field rather than granting write access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only_directory: bool,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +35,8 @@ pub(super) struct Trust {
     raw: Option<Vec<u8>>,
     shares: Shares,
     raw_shares: Option<Vec<u8>>,
+    // Each successful replacement has its own identity, even with identical counts.
+    share_revision: std::sync::Arc<()>,
 }
 fn check_fp(fp: &str) -> Result<()> {
     let hex = fp
@@ -42,6 +52,10 @@ fn check_fp(fp: &str) -> Result<()> {
     Ok(())
 }
 impl Trust {
+    pub(super) fn pin_count(&self) -> usize {
+        self.pins.entries.len()
+    }
+
     pub(super) fn open(root: &Path) -> Result<Self> {
         let raw = storage::read_raw(&root.join(FILE))?;
         let pins: Pins = storage::decode(&raw)?.unwrap_or(Pins {
@@ -71,6 +85,9 @@ impl Trust {
         }
         let mut granted = HashSet::new();
         for share in &shares.entries {
+            if share.single_file && share.read_only_directory {
+                return Err(Error::InvalidStore);
+            }
             if share.profile.is_empty() || share.profile.len() > 64 {
                 return Err(Error::InvalidStore);
             }
@@ -87,8 +104,27 @@ impl Trust {
             raw,
             shares,
             raw_shares,
+            share_revision: Default::default(),
         })
     }
+
+    pub(super) fn drive_overview(&self) -> ptsr_model::DriveOverview {
+        let mut counts = ptsr_model::DriveOverview {
+            revision: self.share_revision.clone(),
+            ..Default::default()
+        };
+        for row in &self.shares.entries {
+            if row.single_file {
+                counts.files += 1;
+            } else if row.read_only_directory {
+                counts.read_only += 1;
+            } else {
+                counts.writable += 1;
+            }
+        }
+        counts
+    }
+
     pub(super) fn unchanged(&self, root: &Path) -> Result<bool> {
         Ok(storage::read_raw(&root.join(FILE))? == self.raw
             && storage::read_raw(&root.join(SHARE_FILE))? == self.raw_shares)
@@ -167,10 +203,13 @@ impl Store {
         Ok(())
     }
 
-    /// The one directory this profile may redirect, or `None`. An absent row is a
-    /// refusal, not "the whole disk": consent belongs to this profile id only and
-    /// is never inherited by a copy, an import or a reconnect.
-    pub fn rdp_share(&self, id: &str) -> Result<Option<PathBuf>> {
+    // Called on the already freshness-checked store, including during batch edits.
+    pub(super) fn has_rdp_share(&self, id: &str) -> bool {
+        self.rdp.shares.entries.iter().any(|s| s.profile == id)
+    }
+
+    /// Read the path and its authority together, even for a missing resource.
+    pub fn rdp_grant(&self, id: &str) -> Result<Option<(PathBuf, DriveAccess)>> {
         self.check_unchanged()?;
         Ok(self
             .rdp
@@ -178,7 +217,29 @@ impl Store {
             .entries
             .iter()
             .find(|s| s.profile == id)
-            .map(|s| PathBuf::from(&s.root)))
+            .map(|s| {
+                let access = if s.single_file {
+                    DriveAccess::SingleFile
+                } else if s.read_only_directory {
+                    DriveAccess::ReadOnlyFolder
+                } else {
+                    DriveAccess::WritableFolder
+                };
+                (PathBuf::from(&s.root), access)
+            }))
+    }
+
+    /// Legacy callers must never receive a read-only path as writable.
+    pub fn rdp_share(&self, id: &str) -> Result<Option<PathBuf>> {
+        Ok(self
+            .rdp_grant(id)?
+            .and_then(|(path, mode)| (mode == DriveAccess::WritableFolder).then_some(path)))
+    }
+
+    pub fn rdp_file(&self, id: &str) -> Result<Option<PathBuf>> {
+        Ok(self
+            .rdp_grant(id)?
+            .and_then(|(path, mode)| (mode == DriveAccess::SingleFile).then_some(path)))
     }
 
     /// Record an explicit choice of one existing directory for this RDP profile.
@@ -187,6 +248,19 @@ impl Store {
     /// relative path, a missing directory or a plain file is refused instead of
     /// being remembered.
     pub fn set_rdp_share(&mut self, id: &str, root: &Path) -> Result<()> {
+        self.set_grant(id, root, DriveAccess::WritableFolder)
+    }
+
+    pub fn set_rdp_read_only_folder(&mut self, id: &str, root: &Path) -> Result<()> {
+        self.set_grant(id, root, DriveAccess::ReadOnlyFolder)
+    }
+
+    /// A distinct choice, never inferred from the current type of the saved path.
+    pub fn set_rdp_file(&mut self, id: &str, path: &Path) -> Result<()> {
+        self.set_grant(id, path, DriveAccess::SingleFile)
+    }
+
+    fn set_grant(&mut self, id: &str, root: &Path, access: DriveAccess) -> Result<()> {
         self.check_unchanged()?;
         let index = profile_index(&self.db, id)?;
         if self.db.profiles[index].fields.protocol != ProtocolKey::Rdp {
@@ -197,11 +271,16 @@ impl Store {
         }
         let canonical =
             std::fs::canonicalize(root).map_err(|_| Error::InvalidInput("RDP share path"))?;
-        if !canonical.is_dir() {
+        if access == DriveAccess::SingleFile {
+            if !canonical.is_file() || !root.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Err(Error::InvalidInput("RDP file path"));
+            }
+        } else if !canonical.is_dir() {
             return Err(Error::InvalidInput("RDP share path"));
         }
         let text = canonical
             .to_str()
+            .filter(|s| s.len() <= 4096)
             .ok_or(Error::InvalidInput("RDP share path"))?
             .to_owned();
         let mut next = self.rdp.shares.clone();
@@ -212,7 +291,13 @@ impl Store {
         next.entries.push(Share {
             profile: id.to_owned(),
             root: text,
+            single_file: access == DriveAccess::SingleFile,
+            read_only_directory: access == DriveAccess::ReadOnlyFolder,
         });
+        self.commit_shares(next)
+    }
+
+    fn commit_shares(&mut self, next: Shares) -> Result<()> {
         self.rdp.raw_shares = Some(storage::replace(
             &self.root,
             SHARE_FILE,
@@ -220,21 +305,33 @@ impl Store {
             self.rdp.raw_shares.is_some(),
         )?);
         self.rdp.shares = next;
+        self.rdp.share_revision = Default::default();
         Ok(())
+    }
+
+    /// Check the exact in-memory revision, then recheck the disk before replacing it.
+    pub fn revoke_rdp_drives(&mut self, expected: &ptsr_model::DriveOverview) -> Result<()> {
+        if !expected.any() || !std::sync::Arc::ptr_eq(&expected.revision, &self.rdp.share_revision)
+        {
+            return Err(Error::ChangedOnDisk);
+        }
+        self.clear_rdp_shares_if(|_| true)
     }
 
     /// Revoke the consent. Revoking a profile that never had one writes nothing;
     /// revoking the last one keeps the empty file, so the decision is on disk.
     pub fn clear_rdp_share(&mut self, id: &str) -> Result<()> {
+        self.clear_rdp_shares_if(|profile| profile == id)
+    }
+
+    pub(super) fn clear_rdp_shares_if(&mut self, remove: impl Fn(&str) -> bool) -> Result<()> {
         self.check_unchanged()?;
-        if !self.rdp.shares.entries.iter().any(|s| s.profile == id) {
+        if !self.rdp.shares.entries.iter().any(|s| remove(&s.profile)) {
             return Ok(());
         }
         let mut next = self.rdp.shares.clone();
-        next.entries.retain(|s| s.profile != id);
-        self.rdp.raw_shares = Some(storage::replace(&self.root, SHARE_FILE, &next, true)?);
-        self.rdp.shares = next;
-        Ok(())
+        next.entries.retain(|s| !remove(&s.profile));
+        self.commit_shares(next)
     }
 }
 #[cfg(test)]
@@ -361,6 +458,84 @@ mod tests {
             .unwrap()
             .id
     }
+    #[test]
+    fn security_drive_confirmation_is_bound_to_the_grant_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("book");
+        let mut s = Store::open(&root).unwrap();
+        let mut add = |name| profile(&mut s, name, ptsr_model::Protocol::Rdp);
+        let [a, b, c] = [add("A"), add("B"), add("C")];
+        let dir = tmp.path().join("dir");
+        let other = tmp.path().join("other");
+        let single = tmp.path().join("single");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(&single, b"one").unwrap();
+        s.set_rdp_share(&a, &dir).unwrap();
+        s.set_rdp_read_only_folder(&b, &dir).unwrap();
+        s.set_rdp_file(&c, &single).unwrap();
+        std::fs::remove_file(single).unwrap();
+        let before = s.security_overview().unwrap().drives;
+        assert_eq!((before.writable, before.read_only, before.files), (1, 1, 1));
+        s.set_rdp_share(&a, &other).unwrap();
+        let bytes = || std::fs::read(root.join(SHARE_FILE)).unwrap();
+        let changed = bytes();
+        assert!(s.revoke_rdp_drives(&before).is_err());
+        assert_eq!(bytes(), changed);
+        let fresh = s.security_overview().unwrap().drives;
+        s.revoke_rdp_drives(&fresh).unwrap();
+        s.set_rdp_share(&a, &other).unwrap();
+        assert!(s.revoke_rdp_drives(&fresh).is_err());
+        drop(s);
+        let after = Store::open(&root)
+            .unwrap()
+            .security_overview()
+            .unwrap()
+            .drives;
+        assert_eq!((after.writable, after.read_only, after.files), (1, 0, 0));
+    }
+
+    #[test]
+    fn deleting_subtree_revokes_only_its_directory_and_file_grants() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("book");
+        let shared = home.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let file = shared.join("sample.txt");
+        std::fs::write(&file, b"sample").unwrap();
+        let mut s = Store::open(&root).unwrap();
+        s.add_folder("Ops/Sub").unwrap();
+        s.add_folder("Ops2").unwrap();
+        let mut add = |name, folder| {
+            let id = profile(&mut s, name, ptsr_model::Protocol::Rdp);
+            s.move_profile(&id, folder).unwrap();
+            id
+        };
+        let dir = add("parent", "Ops");
+        let child = add("child", "Ops/Sub");
+        let other = add("neighbor", "Ops2");
+        s.set_rdp_share(&dir, &shared).unwrap();
+        s.set_rdp_share(&other, &shared).unwrap();
+        s.set_rdp_file(&child, &file).unwrap();
+        let target = ptsr_model::FolderDeletion::capture(&s.snapshot(), "Ops");
+        s.delete_folder_checked(&target).unwrap();
+        let verify = |s: &Store| {
+            assert_eq!(s.snapshot().profiles.len(), 1);
+            assert_eq!(s.snapshot().profiles[0].id, other);
+            assert!(s.rdp_share(&dir).unwrap().is_none());
+            assert!(s.rdp_file(&child).unwrap().is_none());
+            assert_eq!(
+                s.rdp_share(&other).unwrap(),
+                Some(shared.canonicalize().unwrap())
+            );
+            assert_eq!(s.rdp.shares.entries.len(), 1);
+        };
+        verify(&s);
+        drop(s);
+        verify(&Store::open(&root).unwrap());
+        assert_eq!(std::fs::read(file).unwrap(), b"sample");
+    }
+
     #[test]
     fn a_drive_is_redirected_only_after_an_explicit_folder_choice() {
         let home = tempfile::tempdir().unwrap();

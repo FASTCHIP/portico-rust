@@ -1,6 +1,6 @@
-//! Статический канал `rdpdr`: перенаправленный диск без доступа к чужим путям.
+//! Статический канал `rdpdr`: перенаправленный диск либо виртуальный принтер.
 //!
-//! Канал объявляется серверу только вместе с устройством: пока диск не задан,
+//! Канал объявляется серверу только вместе с устройством: пока оно не задано,
 //! `start` не пишет ни байта, а обработчик не создаётся вовсе. Все расклады —
 //! по первоисточнику FreeRDP 3.30.0: рукопожатие
 //! `channels/rdpdr/client/rdpdr_main.c:1272-1360,1447-1530,1780-1900`,
@@ -12,6 +12,8 @@
 //! обслуживает `DEVICE_CONTROL` и не отменяет IRP. Всё, что не объявлено в
 //! наборе возможностей, сервер присылать не должен — и получает отказ.
 
+use super::printer::{self, Printer};
+use super::reader::{self, Reader};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -30,6 +32,8 @@ pub const CHANNEL_NAME: ChannelName = ChannelName::new(*b"rdpdr\0\0\0");
 const PKT_SERVER_CAPABILITY: u16 = rdpdr::PKT_SERVER_CAPABILITY;
 const PKT_CLIENT_CAPABILITY: u16 = rdpdr::PKT_CLIENT_CAPABILITY;
 const CAP_GENERAL_TYPE: u16 = 0x0001;
+const CAP_PRINTER_TYPE: u16 = 2;
+const CAP_SMARTCARD_TYPE: u16 = 5;
 const CAP_DRIVE_TYPE: u16 = 0x0004;
 const GENERAL_CAPABILITY_VERSION_02: u32 = 0x0002;
 const DRIVE_CAPABILITY_VERSION_02: u32 = 0x0002;
@@ -228,6 +232,9 @@ struct OpenFile {
 /// не делает вовсе.
 enum Handle {
     File(File),
+    SingleDir {
+        pending: bool,
+    },
     /// Курсор перечисления — в куче: `ReadDir` занимает сотни байт, а файловых
     /// дескрипторов у канала тысячи, и раздувать каждый незачем.
     Dir(Box<DirCursor>),
@@ -247,6 +254,10 @@ struct DirCursor {
 /// Перенаправленный диск: один корень, один идентификатор устройства.
 pub struct Drive {
     root: PathBuf,
+    read_only: bool,
+    // В этом режиме root — путь самого файла, не каталог. Все запросы
+    // обслуживаются через открытый дескриптор, без обхода родителя.
+    single: Option<Box<(String, File)>>,
     device_id: u32,
     dos_name: [u8; rdpdr::DOS_NAME_LEN],
     next_file_id: u32,
@@ -282,6 +293,60 @@ impl Drive {
         if !canonical.is_dir() {
             return Err(ConfigError::NotADirectory);
         }
+        Self::configured(canonical, dos_name, None)
+    }
+
+    /// Open only the canonical folder recorded at consent time, with no write handles.
+    pub fn read_only_folder(root: PathBuf, dos_name: &str) -> Result<Self, ConfigError> {
+        let mut drive = Self::new(&root, dos_name)?;
+        if drive.root != root {
+            return Err(ConfigError::MissingRoot(io::ErrorKind::InvalidInput.into()));
+        }
+        drive.read_only = true;
+        Ok(drive)
+    }
+
+    /// Виртуальный корень с одним файлом из сохранённого канонического пути.
+    /// Новый сеанс никогда не переосмысливает этот путь как ссылку или папку.
+    pub fn single_file(path: PathBuf, dos_name: &str) -> Result<Self, ConfigError> {
+        let invalid = || ConfigError::MissingRoot(io::ErrorKind::InvalidInput.into());
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?;
+        if !path.is_absolute()
+            || name.contains([':', '/', '\\', '?', '*'])
+            || name.ends_with([' ', '.'])
+            || is_dos_device(name)
+            || fs::canonicalize(&path).map_err(ConfigError::MissingRoot)? != path
+            || !fs::symlink_metadata(&path)
+                .map_err(ConfigError::MissingRoot)?
+                .is_file()
+        {
+            return Err(invalid());
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = options.open(&path).map_err(ConfigError::MissingRoot)?;
+        if !file.metadata().map_err(ConfigError::MissingRoot)?.is_file()
+            || fs::canonicalize(&path).map_err(ConfigError::MissingRoot)? != path
+        {
+            return Err(invalid());
+        }
+        let single = Box::new((name.to_owned(), file));
+        Self::configured(path, dos_name, Some(single))
+    }
+
+    fn configured(
+        canonical: PathBuf,
+        dos_name: &str,
+        single: Option<Box<(String, File)>>,
+    ) -> Result<Self, ConfigError> {
         let mut dos = [0u8; rdpdr::DOS_NAME_LEN];
         let bytes = dos_name.as_bytes();
         if bytes.len() != 2 || !bytes[0].is_ascii_uppercase() || bytes[1] != b':' {
@@ -290,6 +355,8 @@ impl Drive {
         dos[..2].copy_from_slice(bytes);
         Ok(Self {
             root: canonical,
+            read_only: single.is_some(),
+            single,
             device_id: 1,
             dos_name: dos,
             next_file_id: 1,
@@ -413,8 +480,70 @@ impl Drive {
         Ok(path)
     }
 
+    // Отдельное пространство имён: ни одно имя от сервера не становится
+    // локальным путём. Для ключа совместного доступа достаточно двух значений.
+    fn open_single(&mut self, request: &rdpdr::FileOpenRequest) -> Result<(u32, u8), u32> {
+        let (name, file) = self.single.as_deref().ok_or(STATUS_ACCESS_DENIED)?;
+        let text = decode_utf16_path(&request.path)?;
+        let leaf = text.strip_prefix(['\\', '/']).unwrap_or(&text);
+        if leaf.contains(['\\', '/', ':']) || matches!(leaf, "." | "..") {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        if !leaf.is_empty() && leaf != name {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
+        let key = PathBuf::from(leaf);
+        if self.files.values().any(|open| {
+            open.path == key
+                && sharing_conflict(
+                    request.desired_access,
+                    request.shared_access,
+                    open.desired,
+                    open.shared,
+                )
+        }) {
+            return Err(STATUS_SHARING_VIOLATION);
+        }
+        let handle = if leaf.is_empty() {
+            Handle::SingleDir { pending: true }
+        } else {
+            // Клоны делят смещение. read держит &mut Drive от seek до конца чтения.
+            Handle::File(file.try_clone().map_err(map_io_error)?)
+        };
+        let id = self.next_file_id;
+        self.next_file_id = id.wrapping_add(1).max(1);
+        self.files.insert(
+            id,
+            OpenFile {
+                handle,
+                read: true,
+                write: false,
+                path: key,
+                desired: request.desired_access,
+                shared: request.shared_access,
+                generation: self.generation,
+            },
+        );
+        Ok((id, FILE_OPENED))
+    }
+
     /// IRP_MJ_CREATE: возвращает (FileId в ответе, Information) или статус.
     fn create(&mut self, request: &rdpdr::FileOpenRequest) -> Result<(u32, u8), u32> {
+        // Apply the same allow-list to both read-only namespaces, before
+        // resolving a name or opening a directory, creating or truncating a file.
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const DELETE_ON_CLOSE: u32 = 0x1000;
+        if self.read_only
+            && (request.create_disposition != FILE_OPEN
+                || !access_wants_read(request.desired_access)
+                || request.desired_access & !(GENERIC_READ | FILE_GENERIC_READ) != 0
+                || request.create_options & DELETE_ON_CLOSE != 0)
+        {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        if self.single.is_some() {
+            return self.open_single(request);
+        }
         let path = self.resolve(&request.path)?;
         let read = access_wants_read(request.desired_access);
         let write = access_wants_write(request.desired_access);
@@ -774,6 +903,41 @@ impl Drive {
         let cursor = match self.files.get_mut(&file_id) {
             Some(open) if self.generation != 0 && open.generation == self.generation => {
                 match &mut open.handle {
+                    Handle::SingleDir { pending } => {
+                        let invalid = || (STATUS_INVALID_PARAMETER, empty_enumeration());
+                        let Some((name, file)) = self.single.as_deref() else {
+                            return invalid();
+                        };
+                        let Ok(query) = request else {
+                            *pending = false;
+                            return invalid();
+                        };
+                        if !supported {
+                            *pending = false;
+                            return invalid();
+                        }
+                        if query.initial_query {
+                            *pending = false;
+                            let Ok(text) = decode_utf16_path(&query.path) else {
+                                return invalid();
+                            };
+                            let mask = text.trim_start_matches(['\\', '/']);
+                            if mask.contains(['\\', '/', ':'])
+                                || mask == ".."
+                                || mask.encode_utf16().count() > MAX_MASK_LEN
+                            {
+                                return invalid();
+                            }
+                            *pending = matches!(mask, "" | ".") || matches_mask(mask, name);
+                        }
+                        if !std::mem::take(pending) {
+                            return (STATUS_NO_MORE_FILES, empty_enumeration());
+                        }
+                        return match file.metadata() {
+                            Ok(meta) => (STATUS_SUCCESS, encode_directory_entry(name, &meta)),
+                            Err(e) => (map_io_error(e), empty_enumeration()),
+                        };
+                    }
                     Handle::Dir(cursor) => cursor,
                     Handle::File(_) => return (STATUS_INVALID_PARAMETER, empty_enumeration()),
                 }
@@ -1120,7 +1284,8 @@ fn encode_directory_entry(name: &str, meta: &fs::Metadata) -> Vec<u8> {
 /// Тела версий 1 и 2 совпадают до extendedPDU: osType 0, osVersion 4, major 8,
 /// minor 10, ioCode1 12, ioCode2 16, extendedPDU 20.
 /// Повреждённый список (None) не равнозначен серверу без USER_LOGGEDON.
-fn server_supports_user_logged_on(body: &[u8]) -> Option<bool> {
+fn server_capabilities(body: &[u8], required: Option<u16>) -> Option<bool> {
+    let mut found = false;
     let count = u16::from_le_bytes(body.get(..2)?.try_into().ok()?);
     let mut rest = body.get(4..)?;
     let mut logged_on = None;
@@ -1130,6 +1295,12 @@ fn server_supports_user_logged_on(body: &[u8]) -> Option<bool> {
         let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
         let (set, tail) = rest.split_at_checked(length)?;
         let data = set.get(header.len()..)?;
+        if Some(kind) == required {
+            if found || !data.is_empty() || header[4..] != 1u32.to_le_bytes() {
+                return None;
+            }
+            found = true;
+        }
         if kind == CAP_GENERAL_TYPE {
             let version = u32::from_le_bytes(header[4..].try_into().ok()?);
             // Версия 1 не содержит завершающего поля SpecialTypeDeviceCap.
@@ -1146,7 +1317,7 @@ fn server_supports_user_logged_on(body: &[u8]) -> Option<bool> {
         }
         rest = tail;
     }
-    logged_on.filter(|_| rest.is_empty())
+    logged_on.filter(|_| rest.is_empty() && (required.is_none() || found))
 }
 
 /// Первый набор возможностей определяет, нужно ли ждать USER_LOGGEDON.
@@ -1166,9 +1337,24 @@ enum State {
     Ready,
 }
 
+enum Peripheral {
+    Printer(Printer),
+    Reader(Reader),
+}
+
+impl Peripheral {
+    fn capability(&self) -> u16 {
+        match self {
+            Self::Printer(_) => CAP_PRINTER_TYPE,
+            Self::Reader(_) => CAP_SMARTCARD_TYPE,
+        }
+    }
+}
+
 /// Обработчик клиентской стороны `rdpdr`.
 pub struct Rdpdr {
-    drive: Option<Drive>,
+    drive: Option<Box<Drive>>,
+    peripheral: Option<Peripheral>,
     state: State,
     client_name: String,
     server_caps: ServerCaps,
@@ -1179,8 +1365,22 @@ pub struct Rdpdr {
 
 impl Rdpdr {
     pub fn new(drive: Drive) -> Self {
+        Self::with_devices(Some(drive), None)
+    }
+    pub fn printer(sink: Box<dyn super::PrintSink>) -> Self {
+        Self::printer_with_drive(sink, None)
+    }
+    /// Keep the admitted drive and its existing access policy, not a reopened path.
+    pub fn printer_with_drive(sink: Box<dyn super::PrintSink>, drive: Option<Drive>) -> Self {
+        Self::with_devices(drive, Some(Peripheral::Printer(Printer::new(sink))))
+    }
+    pub fn reader(source: Box<dyn super::ReaderSource>) -> Self {
+        Self::with_devices(None, Some(Peripheral::Reader(Reader::new(source))))
+    }
+    fn with_devices(drive: Option<Drive>, peripheral: Option<Peripheral>) -> Self {
         Self {
-            drive: Some(drive),
+            drive: drive.map(Box::new),
+            peripheral,
             state: State::WaitAnnounce,
             client_name: String::from("ptsr"),
             server_caps: ServerCaps::Missing,
@@ -1210,48 +1410,73 @@ impl Rdpdr {
     }
 
     pub fn drive(&self) -> Option<&Drive> {
-        self.drive.as_ref()
+        self.drive.as_deref()
     }
 
     pub fn drive_mut(&mut self) -> Option<&mut Drive> {
-        self.drive.as_mut()
+        self.drive.as_deref_mut()
     }
 
-    /// Наборы возможностей клиента: общий и, если диск есть, дисковый.
+    /// Close all file and directory handles before returning. Keep the other
+    /// device alive; later disk IRPs still receive a typed failure completion.
+    pub fn stop_drive(&mut self) {
+        self.drive = None;
+    }
+
+    /// Общий набор возможностей и по одному на каждое устройство.
     fn capability_response(&self) -> Vec<u8> {
-        let general = usize::from(CAPSET_HEADER_LEN + GENERAL_CAPSET_BODY);
-        let mut out = Vec::with_capacity(8 + general + 8);
+        let count = 1 + u16::from(self.drive.is_some()) + u16::from(self.peripheral.is_some());
+        let mut out =
+            Vec::with_capacity(8 + usize::from(GENERAL_CAPSET_BODY + count * CAPSET_HEADER_LEN));
         out.extend_from_slice(&rdpdr::COMPONENT_CORE.to_le_bytes());
         out.extend_from_slice(&PKT_CLIENT_CAPABILITY.to_le_bytes());
-        let count: u16 = if self.drive.is_some() { 2 } else { 1 };
         out.extend_from_slice(&count.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&CAP_GENERAL_TYPE.to_le_bytes());
-        out.extend_from_slice(&(general as u16).to_le_bytes());
+        out.extend_from_slice(&(CAPSET_HEADER_LEN + GENERAL_CAPSET_BODY).to_le_bytes());
         out.extend_from_slice(&GENERAL_CAPABILITY_VERSION_02.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // osType, на приёме игнорируется
         out.extend_from_slice(&0u32.to_le_bytes()); // osVersion, обязан быть 0
         out.extend_from_slice(&1u16.to_le_bytes()); // protocolMajorVersion
         out.extend_from_slice(&0x000Cu16.to_le_bytes()); // protocolMinorVersion (RDP6X)
-        out.extend_from_slice(&IO_CODE_1.to_le_bytes());
+        let mut io = if self.drive.is_some() { IO_CODE_1 } else { 0 };
+        io |= match self.peripheral {
+            Some(Peripheral::Printer(_)) => 0x15, // CREATE, CLOSE and WRITE
+            Some(Peripheral::Reader(_)) => 0x80,  // DEVICE_CONTROL
+            None => 0,
+        };
+        out.extend_from_slice(&io.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // ioCode2
         out.extend_from_slice(&EXTENDED_PDU.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // extraFlags1
         out.extend_from_slice(&0u32.to_le_bytes()); // extraFlags2
         out.extend_from_slice(&0u32.to_le_bytes()); // SpecialTypeDeviceCap
-        if self.drive.is_some() {
-            out.extend_from_slice(&CAP_DRIVE_TYPE.to_le_bytes());
+        let mut append = |kind: u16, version: u32| {
+            out.extend_from_slice(&kind.to_le_bytes());
             out.extend_from_slice(&CAPSET_HEADER_LEN.to_le_bytes());
-            out.extend_from_slice(&DRIVE_CAPABILITY_VERSION_02.to_le_bytes());
+            out.extend_from_slice(&version.to_le_bytes());
+        };
+        if self.drive.is_some() {
+            append(CAP_DRIVE_TYPE, DRIVE_CAPABILITY_VERSION_02);
+        }
+        if let Some(device) = &self.peripheral {
+            append(device.capability(), 1);
         }
         out
     }
 
-    fn announce_devices(&self) -> Option<Vec<u8>> {
-        let drive = self.drive.as_ref()?;
-        Some(rdpdr::encode(&Pdu::DeviceListAnnounceRequest {
-            devices: vec![drive.announce()],
-        }))
+    fn announce_devices(&self) -> Vec<u8> {
+        let mut devices = Vec::with_capacity(2);
+        if let Some(drive) = self.drive() {
+            devices.push(drive.announce());
+        }
+        if let Some(device) = &self.peripheral {
+            devices.push(match device {
+                Peripheral::Printer(_) => printer::announce(),
+                Peripheral::Reader(_) => reader::announce(),
+            });
+        }
+        rdpdr::encode(&Pdu::DeviceListAnnounceRequest { devices })
     }
 
     /// Объявление устройства, когда готовы и подтверждение Client ID, и набор
@@ -1265,10 +1490,10 @@ impl Rdpdr {
             return None;
         }
         self.state = State::Ready;
-        self.announce_devices()
+        Some(self.announce_devices())
     }
 
-    /// IRP сервера: ответ идёт только после реальной операции с диском.
+    /// IRP сервера: ответ идёт только после обработки запроса выбранным устройством.
     fn io_request(
         &mut self,
         device_id: u32,
@@ -1278,26 +1503,36 @@ impl Rdpdr {
         minor_function: u32,
         body: &[u8],
     ) -> Vec<u8> {
-        let Some(drive) = self.drive.as_mut() else {
-            return Vec::new();
-        };
-        let (status, payload) = if self.state == State::Ready && device_id == drive.device_id() {
-            drive.service(major_function, minor_function, file_id, body)
-        } else {
-            // Do not touch the drive before announcement. Even a failed IRP
-            // needs the operation-specific response fields.
-            let payload = match major_function {
-                rdpdr::IRP_CREATE | rdpdr::IRP_WRITE => vec![0; 5],
-                rdpdr::IRP_READ => vec![0; 4],
-                rdpdr::IRP_CLOSE => {
-                    let mut data = file_id.to_le_bytes().to_vec();
-                    data.push(0);
-                    data
-                }
-                rdpdr::IRP_DIRECTORY_CONTROL => empty_enumeration(),
-                _ => Vec::new(),
-            };
-            (STATUS_INVALID_HANDLE, payload)
+        // A file and a print job may have the same FileId. Never retry an IRP
+        // on a different device when the selected service denies it.
+        let (status, payload) = match (self.state, &mut self.drive, &mut self.peripheral) {
+            (State::Ready, Some(drive), _) if device_id == drive.device_id() => {
+                drive.service(major_function, minor_function, file_id, body)
+            }
+            (State::Ready, _, Some(Peripheral::Reader(reader)))
+                if device_id == reader::DEVICE && major_function == rdpdr::IRP_DEVICE_CONTROL =>
+            {
+                reader.service(minor_function, file_id, body)
+            }
+            (State::Ready, _, Some(Peripheral::Printer(p))) if device_id == printer::DEVICE => {
+                p.service(major_function, minor_function, file_id, body)
+            }
+            _ => {
+                // Do not touch the drive before announcement. Even a failed IRP
+                // needs the operation-specific response fields.
+                let payload = match major_function {
+                    rdpdr::IRP_CREATE | rdpdr::IRP_WRITE => vec![0; 5],
+                    rdpdr::IRP_READ | rdpdr::IRP_DEVICE_CONTROL => vec![0; 4],
+                    rdpdr::IRP_CLOSE => {
+                        let mut data = file_id.to_le_bytes().to_vec();
+                        data.push(0);
+                        data
+                    }
+                    rdpdr::IRP_DIRECTORY_CONTROL => empty_enumeration(),
+                    _ => Vec::new(),
+                };
+                (STATUS_INVALID_HANDLE, payload)
+            }
         };
         let mut bytes = rdpdr::encode(&Pdu::IoCompletion {
             device_id,
@@ -1313,7 +1548,7 @@ impl fmt::Debug for Rdpdr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rdpdr")
             .field("state", &self.state())
-            .field("drive", &self.drive.is_some())
+            .field("drive", &self.drive().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1339,7 +1574,10 @@ impl SvcProcessor for Rdpdr {
 
     fn process(&mut self, payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
         let Ok(pdu) = rdpdr::decode(payload) else {
-            // Битые байты канала не должны ронять сеанс: пропускаем пакет.
+            // A broken IRP must not turn a partial print job into a successful CLOSE.
+            if let Some(Peripheral::Printer(p)) = &mut self.peripheral {
+                p.confirm(false);
+            }
             return Ok(Vec::new());
         };
         let mut out: Vec<Vec<u8>> = Vec::new();
@@ -1356,8 +1594,13 @@ impl SvcProcessor for Rdpdr {
                 // прежнего сеанса больше не обслуживаются.
                 self.server_caps = ServerCaps::Missing;
                 self.server_client_id = false;
-                if let Some(drive) = self.drive.as_mut() {
+                if let Some(drive) = self.drive_mut() {
                     drive.restart();
+                }
+                match &mut self.peripheral {
+                    Some(Peripheral::Printer(p)) => p.confirm(false),
+                    Some(Peripheral::Reader(reader)) => reader.confirm(false),
+                    None => {}
                 }
                 out.push(rdpdr::encode(&Pdu::ClientIdConfirm {
                     version_major,
@@ -1382,7 +1625,8 @@ impl SvcProcessor for Rdpdr {
             Pdu::Other { packet_id, body }
                 if packet_id == PKT_SERVER_CAPABILITY && self.state != State::WaitAnnounce =>
             {
-                let Some(wait_for_logon) = server_supports_user_logged_on(&body) else {
+                let required = self.peripheral.as_ref().map(Peripheral::capability);
+                let Some(wait_for_logon) = server_capabilities(&body, required) else {
                     return Ok(Vec::new());
                 };
                 out.push(self.capability_response());
@@ -1418,7 +1662,22 @@ impl SvcProcessor for Rdpdr {
                     &body,
                 ));
             }
-            // DeviceReply, второй ClientIdConfirm и всё прочее ответа не требуют.
+            Pdu::DeviceReply {
+                device_id: reader::DEVICE,
+                result_code,
+            } if self.state == State::Ready => {
+                if let Some(Peripheral::Reader(reader)) = &mut self.peripheral {
+                    reader.confirm(result_code == STATUS_SUCCESS);
+                }
+            }
+            Pdu::DeviceReply {
+                device_id: printer::DEVICE,
+                result_code,
+            } if self.state == State::Ready => {
+                if let Some(Peripheral::Printer(p)) = &mut self.peripheral {
+                    p.confirm(result_code == STATUS_SUCCESS);
+                }
+            }
             _ => {}
         }
         Ok(out.into_iter().map(SvcMessage::from).collect())
@@ -1681,6 +1940,68 @@ mod tests {
                 .flat_map(u16::to_le_bytes)
                 .collect::<Vec<u8>>()
         );
+    }
+
+    #[test]
+    fn paired_printer_requires_its_own_capability_and_confirmation() {
+        struct Sink;
+        impl super::super::PrintSink for Sink {
+            fn accept(&mut self, _: &[u8]) -> bool {
+                panic!("no completed print job")
+            }
+        }
+        let scratch = Scratch::new();
+        let path = scratch.0.join("read.txt");
+        fs::write(&path, b"sample").unwrap();
+        let file = Drive::single_file(path.canonicalize().unwrap(), "P:").unwrap();
+        let mut channel = Rdpdr::printer_with_drive(Box::new(Sink), Some(file));
+        let mut caps = server_capability();
+        caps[4] = 2;
+        caps.extend_from_slice(&[2, 0, 8, 0, 1, 0, 0, 0]);
+        let create = create_request("", GENERIC_WRITE, FILE_OPEN);
+        for round in 0..2 {
+            channel.process(&server_announce()).unwrap();
+            channel.process(&confirm_id()).unwrap();
+            assert!(channel.process(&server_capability()).unwrap().is_empty());
+            assert!(!channel.ready());
+            let replies = channel.process(&caps).unwrap();
+            assert_eq!(replies.len(), 2);
+            let response = bytes(&replies[0]);
+            assert_eq!(response[4..6], 3u16.to_le_bytes());
+            assert_eq!(response[28..32], IO_CODE_1.to_le_bytes());
+            assert_eq!(
+                &response[52..],
+                &[4, 0, 8, 0, 2, 0, 0, 0, 2, 0, 8, 0, 1, 0, 0, 0]
+            );
+            let list = rdpdr::decode(&bytes(&replies[1])).unwrap();
+            assert_eq!(
+                list,
+                Pdu::DeviceListAnnounceRequest {
+                    devices: vec![channel.drive().unwrap().announce(), printer::announce()]
+                }
+            );
+            assert_eq!(channel.process(&caps).unwrap().len(), 1);
+            let confirm = |device_id| {
+                rdpdr::encode(&Pdu::DeviceReply {
+                    device_id,
+                    result_code: 0,
+                })
+            };
+            channel.process(&confirm(1)).unwrap();
+            let open = |channel: &mut Rdpdr| {
+                let result =
+                    channel.io_request(printer::DEVICE, 0, 17, rdpdr::IRP_CREATE, 0, &create);
+                let (device, completion_id, status, _) = completion(&result);
+                assert_eq!((device, completion_id), (printer::DEVICE, 17));
+                status
+            };
+            // A drive reply cannot confirm the printer, even after a restart.
+            assert_eq!(open(&mut channel), STATUS_INVALID_HANDLE);
+            channel.process(&confirm(printer::DEVICE)).unwrap();
+            if round == 1 {
+                assert_eq!(open(&mut channel), STATUS_SUCCESS);
+            }
+        }
     }
 
     #[test]
@@ -2450,6 +2771,47 @@ mod tests {
         let (_, _, status, _) = completion(&bytes(&replies[0]));
         assert_eq!(status, STATUS_SUCCESS, "после закрытия запись разрешена");
         assert_eq!(std::fs::read(scratch.0.join("shared.txt")).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn stop_rdp_drive_denies_existing_and_new_reads_for_all_grants() {
+        let scratch = Scratch::new();
+        let root = scratch.0.canonicalize().unwrap();
+        let path = root.join("one.txt");
+        fs::write(&path, b"abc").unwrap();
+        for drive in [
+            Drive::new(root.clone(), "P:").unwrap(),
+            Drive::read_only_folder(root.clone(), "P:").unwrap(),
+            Drive::single_file(path.clone(), "P:").unwrap(),
+        ] {
+            let device = drive.device_id();
+            let mut channel = Rdpdr::new(drive);
+            negotiate(&mut channel);
+            let open = create_request("\\one.txt", GENERIC_READ, FILE_OPEN);
+            let mut request = |op, file, id, body: &[u8]| {
+                let replies = channel.process(&irp(op, file, id, body)).unwrap();
+                completion(&bytes(&replies[0]))
+            };
+            let (_, _, status, data) = request(rdpdr::IRP_CREATE, 0, 1, &open);
+            assert_eq!(status, STATUS_SUCCESS);
+            let file = created_file_id(&data);
+            let read = read_body(3, 0);
+            assert_eq!(&request(rdpdr::IRP_READ, file, 2, &read).3[4..], b"abc");
+            channel.stop_drive();
+            assert!(channel.drive().is_none());
+            for (op, handle, id, body, len) in [
+                (rdpdr::IRP_READ, file, 3, read, 4),
+                (rdpdr::IRP_WRITE, file, 4, write_body(b"XYZ", 0), 5),
+                (rdpdr::IRP_CREATE, 0, 5, open, 5),
+            ] {
+                let replies = channel.process(&irp(op, handle, id, &body)).unwrap();
+                assert_eq!(
+                    completion(&bytes(&replies[0])),
+                    (device, id, STATUS_INVALID_HANDLE, vec![0; len])
+                );
+            }
+            assert_eq!(fs::read(&path).unwrap(), b"abc");
+        }
     }
 
     /// Повторное объявление канала — новый сеанс диска: номера дескрипторов,
@@ -3260,6 +3622,106 @@ mod tests {
             initial_query: initial,
             path: utf16,
         })
+    }
+
+    #[test]
+    fn read_only_folder_grant_denies_mutating_opens_before_disk_io() {
+        let t = Scratch::new();
+        let path = t.0.join("one.txt");
+        fs::write(&path, b"original").unwrap();
+        let mut d = Drive::read_only_folder(t.0.canonicalize().unwrap(), "P:").unwrap();
+        let request =
+            |name, access, how| rdpdr::parse_file_open(&create_request(name, access, how)).unwrap();
+        for how in [
+            FILE_CREATE,
+            FILE_OPEN_IF,
+            FILE_SUPERSEDE,
+            FILE_OVERWRITE,
+            FILE_OVERWRITE_IF,
+        ] {
+            for name in ["one.txt", "new.txt"] {
+                assert_eq!(
+                    d.create(&request(name, GENERIC_READ, how)),
+                    Err(STATUS_ACCESS_DENIED)
+                );
+            }
+        }
+        for flag in [GENERIC_WRITE, FILE_WRITE_DATA, FILE_DELETE, 4] {
+            assert_eq!(
+                d.create(&request("one.txt", GENERIC_READ | flag, FILE_OPEN)),
+                Err(STATUS_ACCESS_DENIED)
+            );
+        }
+        let mut read = request("one.txt", GENERIC_READ, FILE_OPEN);
+        read.create_options = 0x1000;
+        assert_eq!(d.create(&read), Err(STATUS_ACCESS_DENIED));
+        assert_eq!(d.open_files(), 0);
+        read.create_options = 0;
+        let id = d.create(&read).unwrap().0;
+        assert_eq!(
+            d.write(id, &write_body(b"changed", 0)),
+            (STATUS_ACCESS_DENIED, 0)
+        );
+        assert_eq!(d.read(id, &read_body(8, 0)).1, b"original");
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert!(!t.0.join("new.txt").exists());
+    }
+
+    #[test]
+    fn single_file_grant_pins_bytes_and_lists_only_one_leaf() {
+        let t = Scratch::new();
+        let path = t.0.join("one.txt");
+        fs::write(&path, b"original").unwrap();
+        fs::write(t.0.join("other.txt"), b"neighbor").unwrap();
+        let saved = path.canonicalize().unwrap();
+        let mut d = Drive::single_file(saved.clone(), "P:").unwrap();
+        fs::rename(&path, t.0.join("moved")).unwrap();
+        assert!(Drive::single_file(saved.clone(), "P:").is_err());
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("one.txt"), b"wrong").unwrap();
+        assert!(Drive::single_file(saved, "P:").is_err());
+        let request =
+            |name, access, how| rdpdr::parse_file_open(&create_request(name, access, how)).unwrap();
+        let read = |name| request(name, GENERIC_READ, FILE_OPEN);
+        for name in ["other.txt", "../one.txt", "dir/one.txt", "one.txt:data"] {
+            assert!(d.create(&read(name)).is_err());
+        }
+        for how in [
+            FILE_CREATE,
+            FILE_OPEN_IF,
+            FILE_SUPERSEDE,
+            FILE_OVERWRITE,
+            FILE_OVERWRITE_IF,
+        ] {
+            assert_eq!(
+                d.create(&request("one.txt", GENERIC_READ, how)),
+                Err(STATUS_ACCESS_DENIED)
+            );
+        }
+        let mut delete = read("one.txt");
+        delete.create_options = 0x1000;
+        assert_eq!(d.create(&delete), Err(STATUS_ACCESS_DENIED));
+        let a = d.create(&read("one.txt")).unwrap().0;
+        let b = d.create(&read("one.txt")).unwrap().0;
+        assert_eq!(d.read(a, &read_body(3, 5)).1, b"nal");
+        assert_eq!(d.read(b, &read_body(3, 0)).1, b"ori");
+        assert_eq!(
+            d.write(a, &write_body(b"changed", 0)),
+            (STATUS_ACCESS_DENIED, 0)
+        );
+        let root = d.create(&read("\\")).unwrap().0;
+        assert_eq!(
+            d.query_directory(root, &query_body("other*", true)).0,
+            STATUS_NO_MORE_FILES
+        );
+        let (status, entry) = d.query_directory(root, &query_body("*.txt", true));
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(&entry[68..], &utf16_bytes("one.txt"));
+        assert_eq!(
+            d.query_directory(root, &query_body("", false)).0,
+            STATUS_NO_MORE_FILES
+        );
+        assert_eq!(fs::read(t.0.join("moved")).unwrap(), b"original");
     }
 
     fn irp_minor(major: u32, minor: u32, file_id: u32, completion_id: u32, body: &[u8]) -> Vec<u8> {

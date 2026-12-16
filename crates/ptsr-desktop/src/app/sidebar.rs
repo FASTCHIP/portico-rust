@@ -336,10 +336,7 @@ impl PtsrApp {
                     )));
                 }
                 if ui.button(t("Удалить", "Delete")).clicked() {
-                    self.dialog = Some(Dialog::DeleteProfile {
-                        id: p.id,
-                        name: p.name,
-                    });
+                    self.dialog = Some(Dialog::DeleteProfile(p));
                 }
             } else if !self.folder.is_empty() {
                 // The same two actions as the folder context menu, for discoverability.
@@ -367,9 +364,7 @@ impl PtsrApp {
                     )
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::DeleteFolder {
-                        path: self.folder.clone(),
-                    });
+                    self.dialog = Some(Dialog::delete_folder(&self.ws.snapshot, &self.folder));
                 }
             }
         });
@@ -684,7 +679,7 @@ impl PtsrApp {
                         )
                         .clicked()
                     {
-                        self.dialog = Some(Dialog::DeleteFolder { path: path.into() });
+                        self.dialog = Some(Dialog::delete_folder(&self.ws.snapshot, path));
                         ui.close();
                     }
                 });
@@ -702,7 +697,7 @@ impl PtsrApp {
                     });
                 }
                 if editable && row_key(ui, &response, Key::Delete) {
-                    self.dialog = Some(Dialog::DeleteFolder { path: path.into() });
+                    self.dialog = Some(Dialog::delete_folder(&self.ws.snapshot, path));
                 }
                 if response.clicked() || response.secondary_clicked() {
                     if response.clicked() {
@@ -879,10 +874,7 @@ impl PtsrApp {
                         )
                         .clicked()
                     {
-                        self.dialog = Some(Dialog::DeleteProfile {
-                            id: p.id.clone(),
-                            name: p.name.clone(),
-                        });
+                        self.dialog = Some(Dialog::DeleteProfile(p.clone()));
                         ui.close();
                     }
                 });
@@ -896,10 +888,7 @@ impl PtsrApp {
                     )));
                 }
                 if editable && row_key(ui, &response, Key::Delete) {
-                    self.dialog = Some(Dialog::DeleteProfile {
-                        id: p.id.clone(),
-                        name: p.name.clone(),
-                    });
+                    self.dialog = Some(Dialog::DeleteProfile(p.clone()));
                 }
             });
         });

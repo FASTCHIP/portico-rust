@@ -310,6 +310,12 @@ impl Choices {
             t("Пропущено", "Skipped"),
             self.skipped
         ));
+        if self.rows.iter().any(|row| row.protocol == Protocol::Rdp) {
+            ui.label(t(
+                "Разрешения на обмен текстом RDP не переносятся. Включите нужные направления в профиле: Правка → Взаимодействие → Обмен текстом.",
+                "RDP clipboard permissions are not imported. Choose directions in the profile: Edit → Experience → Text sharing.",
+            ));
+        }
         ui.horizontal(|ui| {
             if ui.button(t("Выбрать все", "Select all")).clicked() {
                 self.selected.fill(true);

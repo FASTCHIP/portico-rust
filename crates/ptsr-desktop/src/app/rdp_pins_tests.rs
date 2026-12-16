@@ -15,6 +15,48 @@ fn open(ctx: &egui::Context, app: &mut PtsrApp) {
 }
 
 #[test]
+fn ssh_host_trust_opens_a_separate_masked_list() {
+    let (mut app, _events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    click_text(&mut app, &ctx, 0.3, "Отпечатки SSH…");
+    assert!(has_text(
+        &frame(&mut app, &ctx, 0.5, vec![]),
+        "Чтение списка закреплений"
+    ));
+    assert!(matches!(commands.try_recv(), Ok(Command::ListSshPins)));
+    let row = |digit: &str| ptsr_model::pins::Pin {
+        host: "host.example".into(),
+        port: 22,
+        fingerprint: format!("SHA256:ABCDEFGH{}AAAA", digit.repeat(31)),
+    };
+    let reply = |key| Event::SshPins {
+        rows: Some(vec![row(key)]),
+        revoked: None,
+    };
+    app.ws.event(reply("a"));
+    let picture = frame(&mut app, &ctx, 0.6, vec![]);
+    assert!(has_text(&picture, "SHA256:ABCDEFGH…AAAA"));
+    assert!(!has_text(&picture, &row("a").fingerprint));
+    click_text(&mut app, &ctx, 0.9, "Отозвать");
+    assert!(has_text(
+        &frame(&mut app, &ctx, 1., vec![]),
+        "Подтвердить отзыв"
+    ));
+    // Same host, port and mask; the complete SSH key has changed.
+    app.ws.event(reply("b"));
+    assert!(!has_text(
+        &frame(&mut app, &ctx, 1.1, vec![]),
+        "Подтвердить отзыв"
+    ));
+    assert!(commands.try_recv().is_err());
+    click_text(&mut app, &ctx, 1.4, "Отозвать");
+    click_text(&mut app, &ctx, 1.7, "Подтвердить отзыв");
+    assert!(matches!(commands.try_recv(), Ok(Command::ForgetSshPin(pin)) if pin == row("b")));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn pins_queue_busy_preserves_the_list_and_retry_waits_for_the_store() {
     use ptsr_model::command_queue::{self, Delivery};
     let (initial, _events, _commands) = fixture();

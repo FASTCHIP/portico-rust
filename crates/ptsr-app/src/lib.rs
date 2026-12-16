@@ -47,6 +47,114 @@ impl Backend {
 }
 /// The application and its live sessions share exactly one process-exclusive native store.
 pub fn start(profile_dir: &Path) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_pcm(profile_dir, Arc::new(|_, _| None))
+}
+
+use ptsr_rdp::session::Audio;
+pub use ptsr_rdp::session::{PcmBlock, PcmSink, PcmSource, PrintSink, ReaderSource, SourceState};
+
+enum LoginGrant {
+    Audio(Audio),
+    Printer(Box<dyn PrintSink>),
+    Reader(Box<dyn ReaderSource>),
+}
+struct RdpSetup {
+    playback: PcmFactory,
+    grant: Option<(PaneId, ProfileMeta, LoginGrant)>,
+}
+
+/// Grant a source only to the first connection, for this exact pane and target.
+/// No device lookup, saved preference, or reuse on automatic reconnect.
+pub fn start_with_audin(
+    profile_dir: &Path,
+    pane: PaneId,
+    target: ProfileMeta,
+    source: Box<dyn PcmSource>,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_login_audio(profile_dir, pane, target, Audio::Input(source))
+}
+
+/// Bind both directions to one attempt on the exact pane and profile.
+/// Neither endpoint is retained by the playback factory for reconnects.
+pub fn start_with_duplex(
+    profile_dir: &Path,
+    pane: PaneId,
+    target: ProfileMeta,
+    source: Box<dyn PcmSource>,
+    sink: Box<dyn PcmSink>,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_login_audio(profile_dir, pane, target, Audio::Duplex { source, sink })
+}
+
+fn start_with_login_audio(
+    profile_dir: &Path,
+    pane: PaneId,
+    target: ProfileMeta,
+    audio: Audio,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_setup(
+        profile_dir,
+        RdpSetup {
+            playback: Arc::new(|_, _| None),
+            grant: Some((pane, target, LoginGrant::Audio(audio))),
+        },
+    )
+}
+
+/// Expose one virtual reader name only for the first login on this pane and profile.
+/// No cards, OS access or reuse on reconnect.
+pub fn start_with_reader(
+    profile_dir: &Path,
+    pane: PaneId,
+    target: ProfileMeta,
+    source: Box<dyn ReaderSource>,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_setup(
+        profile_dir,
+        RdpSetup {
+            playback: Arc::new(|_, _| None),
+            grant: Some((pane, target, LoginGrant::Reader(source))),
+        },
+    )
+}
+
+/// Grant one memory print job to the first login on this exact pane and profile.
+/// No automatic reuse and no operating-system printer discovery.
+pub fn start_with_printer(
+    profile_dir: &Path,
+    pane: PaneId,
+    target: ProfileMeta,
+    sink: Box<dyn PrintSink>,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_setup(
+        profile_dir,
+        RdpSetup {
+            playback: Arc::new(|_, _| None),
+            grant: Some((pane, target, LoginGrant::Printer(sink))),
+        },
+    )
+}
+
+/// Return a new sink for this login only, or None to omit audio entirely.
+pub type PcmFactory = Arc<dyn Fn(PaneId, &ProfileMeta) -> Option<Box<dyn PcmSink>> + Send + Sync>;
+
+/// Controller with an explicit, per-login PCM consumer. Never opens an audio device.
+pub fn start_with_pcm(
+    profile_dir: &Path,
+    pcm: PcmFactory,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_setup(
+        profile_dir,
+        RdpSetup {
+            playback: pcm,
+            grant: None,
+        },
+    )
+}
+fn start_with_setup(
+    profile_dir: &Path,
+    rdp_setup: RdpSetup,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
     let store = Store::open(profile_dir)?;
     let (tx, commands) = command_queue::channel(COMMAND_CAPACITY);
     let (events, rx) = mpsc::sync_channel(128);
@@ -89,6 +197,7 @@ pub fn start(profile_dir: &Path) -> Result<(CommandSender, Receiver<Event>, Back
                 Arc::new(Mutex::new(store)),
                 forwards,
                 layout,
+                rdp_setup,
             )
         })?;
     Ok((tx, rx, Backend(thread)))
@@ -107,13 +216,45 @@ fn pin_list(rows: &[(String, u16, String)]) -> Event {
 struct Route {
     ssh: bool,
     graphical: bool,
+    stops: Arc<rdp::Stops>,
     tx: aq::Sender<Op>,
     halt: watch::Sender<bool>,
     ready: Arc<AtomicBool>,
     gate: Gate,
     task: JoinHandle<()>,
 }
+struct PrintOnce(Option<std::sync::mpsc::SyncSender<Vec<u8>>>);
+
+impl PrintSink for PrintOnce {
+    fn accept(&mut self, job: &[u8]) -> bool {
+        self.0
+            .take()
+            .is_some_and(|tx| tx.try_send(job.to_vec()).is_ok())
+    }
+}
+
+struct SoundCheck(ptsr_model::rdp::SoundFeed);
+
+impl PcmSink for SoundCheck {
+    fn consume(&mut self, block: PcmBlock<'_>) -> bool {
+        let (frames, trailing) = block.data.as_chunks::<4>();
+        if (block.sample_rate, block.channels, block.bits_per_sample) != (48_000, 2, 16)
+            || !trailing.is_empty()
+        {
+            return false;
+        }
+        let mut left = 0;
+        let mut right = 0;
+        for &[l0, l1, r0, r1] in frames {
+            left = left.max(i16::from_le_bytes([l0, l1]).unsigned_abs());
+            right = right.max(i16::from_le_bytes([r0, r1]).unsigned_abs());
+        }
+        self.0.add(frames.len() as u64, left, right)
+    }
+}
+
 enum Requested {
+    RdpOnce(ProfileMeta, LoginGrant),
     Local,
     Saved(String),
     Confirmed(ProfileMeta),
@@ -121,21 +262,30 @@ enum Requested {
     Agent(ProfileMeta),
 }
 impl Requested {
-    fn resolve(self, profiles: Vec<ProfileMeta>) -> Result<Option<ProfileMeta>> {
-        match self {
-            Self::Local => Ok(None),
-            Self::Saved(id) => {
-                Ok(Some(profiles.into_iter().find(|p| p.id == id).context(
-                    "Подключение не найдено / Profile no longer exists",
-                )?))
-            }
-            Self::Confirmed(target) | Self::Interactive(target) | Self::Agent(target) => Ok(Some(
+    fn resolve(
+        self,
+        profiles: Vec<ProfileMeta>,
+    ) -> Result<(Option<ProfileMeta>, Option<LoginGrant>)> {
+        let mut grant = None;
+        let profile = match self {
+            Self::RdpOnce(target, once) => {
+                grant = Some(once);
                 profiles
                     .into_iter()
-                    .find(|p| p.same_destination(&target))
-                    .context("Назначение профиля изменилось / Profile destination changed")?,
-            )),
-        }
+                    .find(|p| p.protocol == Protocol::Rdp && p == &target)
+                    .context("Назначение RDP изменилось / RDP destination changed")?
+            }
+            Self::Local => return Ok((None, None)),
+            Self::Saved(id) => profiles
+                .into_iter()
+                .find(|p| p.id == id)
+                .context("Подключение не найдено / Profile no longer exists")?,
+            Self::Confirmed(target) | Self::Interactive(target) | Self::Agent(target) => profiles
+                .into_iter()
+                .find(|p| p.same_destination(&target))
+                .context("Назначение профиля изменилось / Profile destination changed")?,
+        };
+        Ok((Some(profile), grant))
     }
 }
 struct Controller {
@@ -146,6 +296,7 @@ struct Controller {
     store: SharedStore,
     forwards: Option<String>,
     layout: Option<String>,
+    rdp_setup: RdpSetup,
 }
 fn drive(
     rt: Runtime,
@@ -154,8 +305,10 @@ fn drive(
     store: SharedStore,
     forwards: Option<String>,
     layout: Option<String>,
+    rdp_setup: RdpSetup,
 ) -> Result<()> {
     let mut app = Controller {
+        rdp_setup,
         forwards,
         layout,
         importer: interchange::Importer::default(),
@@ -229,14 +382,26 @@ impl Controller {
     ) -> Result<()> {
         let result = guard(&self.store).and_then(|mut store| {
             let error = change(&mut store, &profile).err().map(|e| e.to_string());
-            let root = store.rdp_share(&profile)?;
-            Ok((root, error))
+            Ok((store.rdp_grant(&profile)?, error))
         });
+        use ptsr_model::rdp::DriveAccess;
         self.bus.send(match result {
-            Ok((root, error)) => Event::RdpShare {
+            Ok((Some((root, DriveAccess::ReadOnlyFolder)), error)) => Event::RdpReadOnlyFolder {
                 request,
                 profile,
                 root,
+                error,
+            },
+            Ok((Some((path, DriveAccess::SingleFile)), error)) => Event::RdpFileShare {
+                request,
+                profile,
+                path,
+                error,
+            },
+            Ok((grant, error)) => Event::RdpShare {
+                request,
+                profile,
+                root: grant.map(|(root, _)| root),
                 error,
             },
             Err(e) => Event::RdpShareUnavailable {
@@ -333,7 +498,7 @@ impl Controller {
             Requested::Agent(_) => SshLogin::Agent,
             _ => SshLogin::Standard,
         };
-        let meta = profile.resolve(snap.profiles)?;
+        let (meta, explicit) = profile.resolve(snap.profiles)?;
         if login != SshLogin::Standard
             && !meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh)
         {
@@ -367,9 +532,22 @@ impl Controller {
         let store = self.store.clone();
         self.bus
             .send(lane.state(Stage::Connecting, String::new()))?;
+        let pcm = self.rdp_setup.playback.clone();
+        let grant = self
+            .rdp_setup
+            .grant
+            .take()
+            .and_then(|(pane, expected, grant)| {
+                (pane == id && meta.as_ref() == Some(&expected)).then_some(grant)
+            });
+        let grant = explicit.or(grant);
+        let stops = Arc::new(rdp::Stops::default());
+        let worker_stops = stops.clone();
         let task = rt.spawn(async move {
             let end = match meta {
-                Some(p) if p.protocol == Protocol::Rdp => rdp::run(&lane, store, p, ops).await,
+                Some(p) if p.protocol == Protocol::Rdp => {
+                    rdp::run(&lane, store, p, ops, pcm, grant, worker_stops).await
+                }
                 Some(p) if p.protocol == Protocol::Ssh => {
                     ssh::run(&lane, store, p, login, size, ops).await
                 }
@@ -410,6 +588,7 @@ impl Controller {
             Route {
                 ssh,
                 graphical,
+                stops,
                 tx,
                 halt,
                 ready,
@@ -511,6 +690,57 @@ impl Controller {
                 }
                 self.bus.send(forward_reply(&self.forwards))
             }
+            Command::ReadSecurityOverview { request } => {
+                let overview = guard(&self.store)?.security_overview().ok();
+                self.bus.send(Event::SecurityOverview { request, overview })
+            }
+            Command::RevokeRdpDrives { request, expected } => {
+                let saved = guard(&self.store)?.revoke_rdp_drives(&expected).is_ok();
+                self.bus.send(Event::RdpDrivesRevoked { request, saved })
+            }
+            Command::RevokeRdpText { request, expected } => {
+                let (saved, snapshot) = {
+                    let mut store = guard(&self.store)?;
+                    let saved = store.revoke_rdp_text(&expected).is_ok();
+                    (saved, store.snapshot())
+                };
+                self.bus.send(Event::Snapshot(snapshot))?;
+                self.bus.send(Event::RdpTextRevoked { request, saved })
+            }
+            Command::ListDrafts => {
+                let inventory = guard(&self.store)?.draft_inventory().ok();
+                self.bus.send(Event::Drafts(inventory))
+            }
+            Command::RecoverDraft { name, destination } => {
+                let saved = guard(&self.store)?
+                    .recover_draft(&name, &destination)
+                    .is_ok();
+                self.bus.send(Event::DraftRecovered(saved))
+            }
+            Command::ListSshPins | Command::ForgetSshPin(_) => {
+                let (rows, revoked) = {
+                    let mut store = guard(&self.store)?;
+                    let revoked = match c {
+                        Command::ForgetSshPin(pin) => Some(
+                            store
+                                .forget_ssh_pin(&pin.host, pin.port, &pin.fingerprint)
+                                .is_ok(),
+                        ),
+                        _ => None,
+                    };
+                    (store.ssh_pins(), revoked)
+                };
+                let rows = rows.ok().map(|rows| {
+                    rows.into_iter()
+                        .map(|(host, port, fingerprint)| ptsr_model::pins::Pin {
+                            host,
+                            port,
+                            fingerprint,
+                        })
+                        .collect()
+                });
+                self.bus.send(Event::SshPins { rows, revoked })
+            }
             Command::ListRdpPins => {
                 let rows = guard(&self.store)?.rdp_pins();
                 match rows {
@@ -555,6 +785,20 @@ impl Controller {
                     _ => Ok(store.set_rdp_share(id, &root)?),
                 }
             }),
+            Command::SetRdpReadOnlyFolder {
+                request,
+                profile,
+                root,
+            } => self.share_reply(request, profile, |store, id| {
+                Ok(store.set_rdp_read_only_folder(id, &root)?)
+            }),
+            Command::SetRdpFile {
+                request,
+                profile,
+                path,
+            } => self.share_reply(request, profile, |store, id| {
+                Ok(store.set_rdp_file(id, &path)?)
+            }),
             Command::ClearRdpShare { request, profile } => {
                 self.share_reply(request, profile, |store, id| Ok(store.clear_rdp_share(id)?))
             }
@@ -574,6 +818,26 @@ impl Controller {
                 cols,
                 rows,
             } => self.opening(rt, pane, Requested::Confirmed(target), cols, rows),
+            Command::ConnectPrintOnce {
+                pane,
+                target,
+                cols,
+                rows,
+                job,
+            } => {
+                let grant = LoginGrant::Printer(Box::new(PrintOnce(Some(job))));
+                self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
+            Command::ConnectSoundOnce {
+                pane,
+                target,
+                cols,
+                rows,
+                feed,
+            } => {
+                let grant = LoginGrant::Audio(Audio::Playback(Box::new(SoundCheck(feed))));
+                self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
             Command::ConnectAgent {
                 pane,
                 target,
@@ -610,6 +874,20 @@ impl Controller {
                     }
                     permit.send(Op::Input(bytes));
                 })?;
+                Ok(())
+            }
+            action @ (Command::StopRdpText { pane } | Command::StopRdpDrive { pane }) => {
+                let route = self.route(pane)?;
+                if !route.graphical {
+                    bail!("Требуется панель RDP / RDP pane required");
+                }
+                // Unlike input, these requests survive the retry queue drain.
+                // Only the worker reports a change in effective access.
+                let stop = match action {
+                    Command::StopRdpDrive { .. } => &route.stops.drive,
+                    _ => &route.stops.text,
+                };
+                stop.store(true, Ordering::Release);
                 Ok(())
             }
             Command::RdpInput { pane, events } => self.input(pane, Op::Rdp(events)),
@@ -673,8 +951,16 @@ impl Controller {
             Command::AnswerKeyFile {
                 pane,
                 path,
+                saved,
                 passphrase,
-            } => answer(&self.route(pane)?.gate, Reply::KeyFile { path, passphrase }),
+            } => answer(
+                &self.route(pane)?.gate,
+                Reply::KeyFile {
+                    path,
+                    saved,
+                    passphrase,
+                },
+            ),
             Command::AnswerInteractive {
                 pane,
                 round,
@@ -790,7 +1076,7 @@ impl Controller {
                 },
             ),
             c => {
-                let (mut result, snap) = {
+                let (result, snap) = {
                     let mut s = guard(&self.store)?;
                     let op = match c {
                         Command::SaveMacro { name, body } => s.save_macro(name, body).map(|_| ()),
@@ -803,11 +1089,11 @@ impl Controller {
                         Command::AddDynamicGroup(group) => s.add_dynamic_group(group),
                         Command::RemoveDynamicGroup(group) => s.remove_dynamic_group(&group),
                         Command::SetFavorite { id, enabled } => s.set_favorite(&id, enabled),
-                        Command::DeleteProfile(id) => s.delete_profile(&id),
+                        Command::DeleteProfile(expected) => s.delete_profile_checked(&expected),
                         Command::AddFolder(f) => s.add_folder(&f),
                         Command::SetFolderTags { path, tags } => s.set_folder_tags(&path, &tags),
                         Command::RenameFolder { path, name } => s.rename_folder(&path, &name),
-                        Command::DeleteFolder { path } => s.delete_folder(&path),
+                        Command::DeleteFolder { expected } => s.delete_folder_checked(&expected),
                         Command::MoveProfile { id, folder } => s.move_profile(&id, &folder),
                         Command::MoveFolder { path, parent } => s.move_folder(&path, &parent),
                         Command::DuplicateProfile(id) => s.duplicate_profile(&id).map(|_| ()),
@@ -823,21 +1109,37 @@ impl Controller {
                             username,
                             password,
                         } => s.edit_account(&id, name, username, password).map(|_| ()),
-                        Command::DeleteAccount(id) => s.remove_account(&id),
+                        Command::DeleteAccount(expected) => s.remove_account_checked(&expected),
                         Command::PromoteProfile { id, name } => {
                             s.promote_profile(&id, name).map(|_| ())
                         }
                         _ => unreachable!("session commands handled above"),
                     };
-                    (op.map_err(anyhow::Error::from), s.snapshot())
+                    (op, s.snapshot())
                 };
                 // Reconcile optimistic UI settings with disk even if a save was refused.
-                if let Err(e) = &result {
-                    self.bus.send(Event::Notice(e.to_string()))?;
-                    result = Ok(());
+                if let Err(e) = result {
+                    let message = match e {
+                        ptsr_profiles::Error::DeleteTargetChanged => {
+                            snap.settings.language.deletion_refused().to_owned()
+                        }
+                        ptsr_profiles::Error::RdpTextSharingActive => {
+                            snap.settings.language.rdp_text_change_refused().to_owned()
+                        }
+                        ptsr_profiles::Error::RdpShareActive => snap
+                            .settings
+                            .language
+                            .text(
+                                "Не сохранено. Сначала отзовите доступ в разделе «Локальная папка» профиля RDP.",
+                                "Not saved. Revoke access under Local folder in the RDP profile first.",
+                            )
+                            .to_owned(),
+                        other => other.to_string(),
+                    };
+                    self.bus.send(Event::Notice(message))?;
                 }
                 self.bus.send(Event::Snapshot(snap))?;
-                result
+                Ok(())
             }
         }
     }

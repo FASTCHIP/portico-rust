@@ -33,6 +33,7 @@ enum Status {
 #[derive(Clone, Default)]
 pub(crate) struct RdpShare {
     profile: Option<String>,
+    pub(crate) access: Option<ptsr_model::rdp::DriveAccess>,
     root: Option<PathBuf>,
     error: Option<String>,
     status: Status,
@@ -42,6 +43,7 @@ impl RdpShare {
     fn pending(profile: String, request: u64) -> Self {
         Self {
             profile: Some(profile),
+            access: None,
             root: None,
             error: None,
             status: Status::Waiting {
@@ -63,6 +65,9 @@ impl RdpShare {
     pub(crate) fn answered(profile: String, root: Option<PathBuf>, error: Option<String>) -> Self {
         Self {
             profile: Some(profile),
+            access: root
+                .as_ref()
+                .map(|_| ptsr_model::rdp::DriveAccess::WritableFolder),
             root,
             error,
             status: Status::Confirmed,
@@ -90,6 +95,7 @@ impl RdpShare {
         let mut next = Self::pending(profile, request);
         if same {
             next.root = self.root.take();
+            next.access = self.access;
         }
         *self = next;
         true

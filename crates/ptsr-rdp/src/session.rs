@@ -1,10 +1,29 @@
 //! An owned RDP desktop on the already-approved TLS socket.
+mod audin;
 mod auth;
 pub mod clipboard;
 mod input;
+mod printer;
+pub use printer::PrintSink;
 pub mod rdpdr;
+mod reader;
+pub use reader::ReaderSource;
 mod resize;
+mod sound;
 mod wire;
+
+pub use audin::{PcmSource, SourceState};
+pub use sound::{PcmBlock, PcmSink};
+
+/// The selected audio endpoints for one login. None leaves both off.
+pub enum Audio {
+    Playback(Box<dyn PcmSink>),
+    Input(Box<dyn PcmSource>),
+    Duplex {
+        source: Box<dyn PcmSource>,
+        sink: Box<dyn PcmSink>,
+    },
+}
 
 use std::fmt;
 use std::net::{Shutdown, TcpStream};
@@ -95,7 +114,6 @@ pub struct Desktop {
     wire: Wire<TlsStream>,
     stage: ActiveStage,
     image: DecodedImage,
-    published: Option<Vec<u8>>,
     input: input::Encoder,
     activation: ConnectionActivationFactory,
     io_channel: u16,
@@ -140,7 +158,62 @@ impl Desktop {
         options: ptsr_model::rdp::Options,
         share: Option<rdpdr::Drive>,
     ) -> Result<Self, Failure> {
-        let (wire, ready) = auth::connect(tls, username, secret, resolution, options, share)?;
+        Self::login_with_channels(tls, username, secret, resolution, options, share, None)
+    }
+
+    /// Advertise sound only when this login owns a consumer.
+    pub fn login_with_channels(
+        tls: Trusted,
+        username: &str,
+        secret: SecretText,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        share: Option<rdpdr::Drive>,
+        pcm: Option<Box<dyn PcmSink>>,
+    ) -> Result<Self, Failure> {
+        Self::login_with_audio(
+            tls,
+            username,
+            secret,
+            resolution,
+            options,
+            share,
+            pcm.map(Audio::Playback),
+        )
+    }
+
+    pub fn login_with_audio(
+        tls: Trusted,
+        username: &str,
+        secret: SecretText,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        share: Option<rdpdr::Drive>,
+        audio: Option<Audio>,
+    ) -> Result<Self, Failure> {
+        Self::login_with_devices(
+            tls,
+            username,
+            secret,
+            resolution,
+            options,
+            share.map(Rdpdr::new),
+            audio,
+        )
+    }
+
+    /// One RDPDR channel owns all devices explicitly granted for this login.
+    pub fn login_with_devices(
+        tls: Trusted,
+        username: &str,
+        secret: SecretText,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        device: Option<Rdpdr>,
+        audio: Option<Audio>,
+    ) -> Result<Self, Failure> {
+        let (wire, ready) =
+            auth::connect(tls, username, secret, resolution, options, device, audio)?;
         let (width, height) = (ready.desktop_size.width, ready.desktop_size.height);
         if !Frame::valid_size(width, height) {
             return Err(Failure::Graphics);
@@ -179,7 +252,6 @@ impl Desktop {
             wire,
             stage,
             image: DecodedImage::new(PixelFormat::RgbA32, width, height),
-            published: None,
             input,
             activation,
             io_channel,
@@ -197,11 +269,37 @@ impl Desktop {
         if self.closed {
             return Ok(Step::Closed);
         }
-        let result = self.advance_once(screen);
+        let result = self.advance_once(screen).and_then(|step| {
+            if !matches!(step, Step::Closed) {
+                self.send_audio_input()?;
+            }
+            Ok(step)
+        });
         if !matches!(result, Ok(Step::Idle | Step::Updated)) {
             self.close();
         }
         result
+    }
+
+    // Pump only after processing the inbound DVC state and sending its replies.
+    fn send_audio_input(&mut self) -> Result<(), Failure> {
+        let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() else {
+            return Ok(());
+        };
+        let Some(pdus) = channel.processor_mut().pull() else {
+            return Ok(());
+        };
+        let msgs = ironrdp_dvc::encode_dvc_messages(
+            channel.channel_id(),
+            pdus,
+            ironrdp_svc::ChannelFlags::empty(),
+        )
+        .map_err(|_| Failure::Transport)?;
+        let bytes = self
+            .stage
+            .encode_dvc_messages(msgs)
+            .map_err(|_| Failure::Transport)?;
+        self.wire.send(&bytes).map_err(|_| Failure::Transport)
     }
 
     fn advance_once(&mut self, screen: &Screen) -> Result<Step, Failure> {
@@ -230,13 +328,19 @@ impl Desktop {
             )
             .map_err(|_| Failure::Graphics)?;
         self.wire.bytes.clear();
-        let mut graphics = false;
+        let mut graphics: Option<ironrdp_pdu::geometry::InclusiveRectangle> = None;
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(data) => {
                     self.wire.send(&data).map_err(|_| Failure::Transport)?
                 }
-                ActiveStageOutput::GraphicsUpdate(_) => graphics = true,
+                ActiveStageOutput::GraphicsUpdate(rect) => {
+                    use ironrdp_pdu::geometry::Rectangle as _;
+                    graphics = Some(match graphics {
+                        None => rect,
+                        Some(prev) => prev.union(&rect),
+                    });
+                }
                 ActiveStageOutput::Terminate(_) => return Ok(Step::Closed),
                 // A Server Deactivate All asks for a Deactivation-Reactivation Sequence,
                 // not for the end of the session: answer it, drive the activation
@@ -247,7 +351,14 @@ impl Desktop {
                 _ => (),
             }
         }
-        if graphics && publish(screen, self.size(), self.image.data(), &mut self.published)? {
+        if let Some(rect) = graphics
+            && publish(
+                screen,
+                self.size(),
+                self.image.data(),
+                [rect.left, rect.top, rect.right, rect.bottom],
+            )?
+        {
             Ok(Step::Updated)
         } else {
             Ok(Step::Idle)
@@ -355,7 +466,6 @@ impl Desktop {
         if self.size() != (width, height) {
             // A new size invalidates both the decoder buffer and the repeat detector.
             self.image = DecodedImage::new(PixelFormat::RgbA32, width, height);
-            self.published = None;
         }
         Ok(())
     }
@@ -373,7 +483,9 @@ impl Desktop {
     /// `None` означает, что каталог не выбирался и канал не объявлялся: сервер
     /// не сможет открыть на нашей стороне ни одного файла.
     pub fn drive_channel(&mut self) -> Option<&mut Rdpdr> {
-        self.stage.get_svc_processor_mut::<Rdpdr>()
+        self.stage
+            .get_svc_processor_mut::<Rdpdr>()
+            .filter(|channel| channel.drive().is_some())
     }
 
     /// Состояние канала диска по имени состояния, либо `None` без канала.
@@ -486,33 +598,13 @@ impl Desktop {
     }
 }
 
-// Only the RGB channels are meaningful in the decoder. Compare them before
-// acquiring the screen mutex: repeats (including alpha-only changes) are idle.
 fn publish(
     screen: &Screen,
-    (width, height): (u16, u16),
+    (w, h): (u16, u16),
     src: &[u8],
-    published: &mut Option<Vec<u8>>,
+    area: [u16; 4],
 ) -> Result<bool, Failure> {
-    if !Frame::valid_size(width, height)
-        || src.len() != usize::from(width) * usize::from(height) * 4
-    {
-        return Err(Failure::Graphics);
-    }
-    let mut changed = published.is_none();
-    let rgba = published.get_or_insert_with(|| vec![255; src.len()]);
-    let (dst_pixels, _) = rgba.as_chunks_mut::<4>();
-    let (src_pixels, _) = src.as_chunks::<4>();
-    for (out, pixel) in dst_pixels.iter_mut().zip(src_pixels) {
-        if out[..3] != pixel[..3] {
-            out[..3].copy_from_slice(&pixel[..3]);
-            changed = true;
-        }
-    }
-    if changed && !screen.update(width, height, rgba) {
-        return Err(Failure::Graphics);
-    }
-    Ok(changed)
+    screen.paint(w, h, src, area).ok_or(Failure::Graphics)
 }
 
 #[cfg(test)]
@@ -522,57 +614,25 @@ mod tests {
     #[test]
     fn only_different_rgb_replaces_the_single_slot_with_opaque_rgba() {
         let screen = Screen::default();
-        let mut published = None;
-        assert!(
-            publish(
-                &screen,
-                (2, 1),
-                &[153, 85, 51, 0, 0, 0, 0, 3],
-                &mut published
-            )
-            .unwrap()
-        );
+        let published = [0, 0, 1, 0];
+        assert!(publish(&screen, (2, 1), &[153, 85, 51, 0, 0, 0, 0, 3], published).unwrap());
         let first = screen.take().unwrap();
         assert_eq!((first.width, first.height), (2, 1));
         assert_eq!(&*first.rgba, &[153, 85, 51, 255, 0, 0, 0, 255]);
-        assert!(
-            !publish(
-                &screen,
-                (2, 1),
-                &[153, 85, 51, 19, 0, 0, 0, 9],
-                &mut published
-            )
-            .unwrap()
-        );
+        assert!(!publish(&screen, (2, 1), &[153, 85, 51, 19, 0, 0, 0, 9], published).unwrap());
         assert!(screen.take().is_none());
-        assert!(
-            publish(
-                &screen,
-                (2, 1),
-                &[152, 85, 51, 2, 1, 3, 2, 0],
-                &mut published
-            )
-            .unwrap()
-        );
-        assert!(
-            publish(
-                &screen,
-                (2, 1),
-                &[154, 85, 51, 2, 1, 3, 2, 0],
-                &mut published
-            )
-            .unwrap()
-        );
+        assert!(publish(&screen, (2, 1), &[152, 85, 51, 2, 1, 3, 2, 0], published).unwrap());
+        assert!(publish(&screen, (2, 1), &[154, 85, 51, 2, 1, 3, 2, 0], published).unwrap());
         assert_eq!(
             &*screen.take().unwrap().rgba,
             &[154, 85, 51, 255, 1, 3, 2, 255]
         );
         assert_eq!(
-            publish(&screen, (2049, 1), &[], &mut None),
+            publish(&screen, (2049, 1), &[], published),
             Err(Failure::Graphics)
         );
         assert_eq!(
-            publish(&screen, (2, 1), &[0; 7], &mut None),
+            publish(&screen, (2, 1), &[0; 7], published),
             Err(Failure::Graphics)
         );
     }

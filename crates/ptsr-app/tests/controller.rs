@@ -147,15 +147,28 @@ fn folder_rename_and_delete_reach_the_store_and_a_refusal_changes_nothing() {
     let s = app.snapshot();
     assert!(s.folders.iter().any(|f| f == "Работа/Узлы"));
     assert!(s.folders.iter().any(|f| f == "Работа/Архив"));
+    // A changed label on an empty child invalidates the parent's confirmation.
+    let target = |book| ptsr_model::FolderDeletion::capture(book, "Работа");
+    let held = target(&s);
+    app.send(Command::SetFolderTags {
+        path: "Работа/Архив".into(),
+        tags: vec!["keep".into()],
+    });
+    let changed = app.snapshot();
+    assert_eq!(changed.folder_tags["Работа/Архив"], ["keep"]);
+    app.send(Command::DeleteFolder { expected: held });
+    assert!(
+        matches!(app.event(), Event::Notice(msg) if msg == changed.settings.language.deletion_refused())
+    );
+    assert_eq!(app.snapshot(), changed);
     // Deleting the parent removes the whole subtree in one transaction.
+    let expected = target(&changed);
     app.send(Command::DeleteFolder {
-        path: "Работа".into(),
+        expected: expected.clone(),
     });
     assert!(app.snapshot().folders.is_empty());
     // Deleting a folder that no longer exists is refused without a new write.
-    app.send(Command::DeleteFolder {
-        path: "Работа".into(),
-    });
+    app.send(Command::DeleteFolder { expected });
     app.until(|e| matches!(e, Event::Notice(_)));
     assert!(app.snapshot().folders.is_empty());
     app.close();
@@ -371,6 +384,34 @@ fn draft(proto: Protocol, port: u16) -> ProfileDraft {
     }
 }
 #[test]
+fn deletion_confirmation_does_not_follow_a_changed_profile_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path());
+    app.snapshot();
+    let mut row = draft(Protocol::Rdp, 3389);
+    app.send(Command::SaveProfile {
+        draft: row.clone(),
+        password: PasswordChange::Clear,
+    });
+    let shown = app.snapshot().profiles.remove(0);
+    row.id = Some(shown.id.clone());
+    row.port = 3390;
+    app.send(Command::SaveProfile {
+        draft: row,
+        password: PasswordChange::Clear,
+    });
+    let current = app.snapshot();
+    assert_eq!(current.profiles[0].id, shown.id);
+    assert_eq!(current.profiles[0].port, 3390);
+    app.send(Command::DeleteProfile(shown));
+    assert!(matches!(app.event(), Event::Notice(_)));
+    assert_eq!(app.snapshot(), current);
+    app.send(Command::DeleteProfile(current.profiles[0].clone()));
+    assert!(app.snapshot().profiles.is_empty());
+    app.close();
+}
+
+#[test]
 fn preferences_folders_and_book_survive_restart_and_errors_do_not_mutate() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path());
@@ -396,11 +437,11 @@ fn preferences_folders_and_book_survive_restart_and_errors_do_not_mutate() {
         assert!(!format!("{s:?}").contains("qa-only-reset"));
         app.send(Command::SaveProfile {
             draft: draft(Protocol::Ssh, 22),
-            password: PasswordChange::FromAccount(account.clone()),
+            password: PasswordChange::FromAccount(account),
         });
         let s = app.snapshot();
         assert!(s.profiles[0].has_password);
-        app.send(Command::DeleteAccount(account));
+        app.send(Command::DeleteAccount(s.accounts[0].clone()));
         let s = app.snapshot();
         assert!(s.accounts.is_empty() && s.profiles[0].has_password);
         app.send(Command::SaveSettings(Settings {
@@ -771,6 +812,93 @@ fn term_contains(a: &App, pane_id: u64, marker: &[u8]) {
         }
     }
 }
+#[cfg(windows)]
+#[test]
+fn declining_a_jump_during_recovery_stops_before_another_attempt() {
+    use ptsr_model::{GatewayRef, JumpStep};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut target = peer::Peer::new_flags(None, &["--drop-session", "1"]);
+    let mut gateway = peer::Peer::new_flags(None, &["--jump-only", &target.port.to_string()]);
+    let mut store = ptsr_profiles::Store::open(tmp.path()).unwrap();
+    let mut first = draft(Protocol::Ssh, gateway.port);
+    first.name = "Gateway".into();
+    first.folder.clear();
+    first.username = "jump-user".into();
+    store
+        .pin_ssh_key(&first.host, first.port, &gateway.fp)
+        .unwrap();
+    let first = store
+        .save_profile(
+            first,
+            PasswordChange::New(SecretText::new("local-jump-only".into())),
+        )
+        .unwrap();
+    let mut dest = draft(Protocol::Ssh, target.port);
+    dest.folder.clear();
+    dest.host = "target.ptsr.invalid".into();
+    dest.gateway = Some(GatewayRef::from_profile(&first));
+    store
+        .pin_ssh_key(&dest.host, dest.port, &target.fp)
+        .unwrap();
+    let dest = store
+        .save_profile(
+            dest,
+            PasswordChange::New(SecretText::new("fixture-only".into())),
+        )
+        .unwrap();
+    drop(store);
+    let app = App::new(tmp.path());
+    app.snapshot();
+    open_ssh(&app, 1, &dest.id);
+    let answer = |accept| {
+        app.until(|e| {
+            assert!(!matches!(
+                e,
+                Event::State {
+                    stage: Stage::Failed,
+                    ..
+                }
+            ));
+            matches!(
+                e,
+                Event::Jump {
+                    pane: 1,
+                    step: JumpStep::Continue,
+                    fingerprint: None,
+                    ..
+                }
+            )
+        });
+        app.send(Command::AnswerJump {
+            pane: 1,
+            step: JumpStep::Continue,
+            fingerprint: None,
+            accept,
+        });
+    };
+    answer(true);
+    no_question_connected(&app, 1);
+    term_contains(&app, 1, b"fixture-pty-ready");
+    app.until(|e| matches!(e, Event::State { pane: 1, stage: Stage::Connecting, message } if message.contains("1/3")));
+    answer(false);
+    app.until(|e| match e {
+        Event::State {
+            pane: 1,
+            stage: Stage::Closed,
+            ..
+        } => true,
+        Event::State { stage, message, .. } => {
+            panic!("recovery did not stop on refusal: {stage:?} {message}")
+        }
+        Event::Jump { .. } | Event::Password { .. } | Event::Trust { .. } => {
+            panic!("unexpected prompt after refusal: {e:?}")
+        }
+        _ => false,
+    });
+    assert_eq!(gateway.status()["connections"], 4);
+    assert_eq!(target.status()["connections"], 2);
+}
+
 #[cfg(windows)]
 #[test]
 fn sftp_editor_save_is_atomic_and_a_conflict_never_touches_the_source() {
@@ -1196,6 +1324,67 @@ fn saved_book_one_login_pty_sftp_rotation_and_no_secret_fallback() {
     );
 }
 #[test]
+fn saved_key_choice_requires_confirmation_even_for_a_valid_default_or_single_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = App::new(&tmp.path().join("profile"));
+    let mut peer = peer::Peer::new(None);
+    let path = tmp.path().join("identity");
+    peer.save_test_identity(&path);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ptsr_ssh::KeyFileProbe::Usable(fp) = runtime.block_on(ptsr_ssh::probe_key_file(&path))
+    else {
+        panic!("expected a usable test identity");
+    };
+    app.until(|e| matches!(e, Event::Keys(_)));
+    app.send(Command::SaveProfile {
+        draft: draft(Protocol::Ssh, peer.port),
+        password: PasswordChange::Clear,
+    });
+    let id = app.snapshot().profiles.remove(0).id;
+    for (pane, default) in [(1, "D\t1\n"), (2, "")] {
+        let text = format!(
+            "ptsr-keys;1\nE\t1\ted25519\t{fp}\tTest\t\t{}\n{default}",
+            path.display()
+        );
+        app.send(Command::SaveKeys(text.clone()));
+        app.until(|e| matches!(e, Event::Keys(Some(s)) if s == &text));
+        open_ssh(&app, pane, &id);
+        if pane == 1 {
+            app.until(|e| matches!(e, Event::Trust { pane: 1, .. }));
+            app.send(Command::AnswerTrust {
+                pane,
+                accept: true,
+                fingerprint: peer.fp.clone(),
+            });
+        }
+        let event = app.until(|e| {
+            matches!(
+                e,
+                Event::Password { .. }
+                    | Event::State {
+                        stage: Stage::Connected | Stage::Failed,
+                        ..
+                    }
+            )
+        });
+        assert_eq!(
+            peer.status()["auth"].as_array().unwrap().len(),
+            0,
+            "unexpected sign-in before explicit choice"
+        );
+        assert!(matches!(event, Event::Password { pane: p, .. } if p == pane));
+        app.send(Command::Close(pane));
+        app.until(
+            |e| matches!(e, Event::State { pane: p, stage: Stage::Closed, .. } if *p == pane),
+        );
+    }
+    assert!(peer.status()["auth"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn manual_key_and_password_prompts_are_one_use_and_pane_bound() {
     let tmp = tempfile::tempdir().unwrap();
     let app = App::new(&tmp.path().join("profile"));
@@ -1244,6 +1433,7 @@ fn manual_key_and_password_prompts_are_one_use_and_pane_bound() {
     app.send(Command::AnswerKeyFile {
         pane: 2,
         path,
+        saved: None,
         passphrase: None,
     });
     no_question_connected(&app, 2);

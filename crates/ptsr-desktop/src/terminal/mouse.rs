@@ -1,7 +1,7 @@
 //! Local gestures; never transmit mouse events or clipboard contents to another pane.
+use super::SshInput;
 use crate::vt::Terminal;
 use eframe::egui::{self, Event, MouseWheelUnit, PointerButton, Pos2, Rect, Response};
-use ptsr_model::Language;
 use zeroize::Zeroizing;
 type Cell = (u16, u16);
 const MAX: usize = 1024 * 1024 - 12;
@@ -38,10 +38,15 @@ fn preview(text: &str) -> String {
     result
 }
 
+struct PendingPaste {
+    text: Zeroizing<String>,
+    lines: usize,
+    special: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct SshMouse {
     reveal: bool,
-    lines: usize,
     delta: i16,
     wheel: f32,
     range: Option<(Cell, Cell)>,
@@ -49,7 +54,7 @@ pub(crate) struct SshMouse {
     down: Cell,
     extend: bool,
     stamp: (u64, usize),
-    pending: Option<Zeroizing<String>>,
+    pending: Option<PendingPaste>,
     notice: Option<&'static str>,
 }
 impl SshMouse {
@@ -104,9 +109,10 @@ impl SshMouse {
         &mut self,
         text: String,
         bracketed: bool,
-        lang: Language,
+        ssh: SshInput<'_>,
         out: &mut Vec<u8>,
     ) {
+        let lang = ssh.language;
         let text = Zeroizing::new(text);
         if text.is_empty() {
             return;
@@ -120,12 +126,18 @@ impl SshMouse {
                 "Слишком большой текст или управляющие символы.",
                 "Text is too large or contains control characters.",
             ));
-        } else if text.contains(['\n', '\r', '\t']) {
-            self.reveal = false;
-            self.lines = line_count(&text);
-            self.pending = Some(text);
         } else {
-            encode(&text, bracketed, out);
+            let special = text.contains(['\n', '\r', '\t']);
+            if ssh.confirm_all_pastes || special {
+                self.reveal = false;
+                self.pending = Some(PendingPaste {
+                    lines: line_count(&text),
+                    special,
+                    text,
+                });
+            } else {
+                encode(&text, bracketed, out);
+            }
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -135,12 +147,13 @@ impl SshMouse {
         rect: Rect,
         cell_size: (f32, f32),
         term: &Terminal,
-        lang: Language,
-        destination: &str,
+        ssh: SshInput<'_>,
         copy_on_select: bool,
         base: u8,
         out: &mut Vec<u8>,
     ) -> bool {
+        let lang = ssh.language;
+        let destination = ssh.destination;
         let ctx = &r.ctx;
         let stamp = (term.revision(), term.scroll);
         if self.stamp != stamp {
@@ -158,23 +171,34 @@ impl SshMouse {
             let modal = egui::Modal::new(r.id.with("ssh-paste-confirm")).show(ctx, |ui| {
                 if let Some(n) = self.notice {
                     ui.label(n);
-                } else if let Some(text) = &self.pending {
+                } else if let Some(paste) = &self.pending {
                     ui.set_max_width(360.0);
                     ui.strong(format!("SSH · {}", preview(destination)));
-                    ui.label(format!("{}: {}", lang.text("Строк", "Lines"), self.lines));
+                    ui.label(format!("{}: {}", lang.text("Строк", "Lines"), paste.lines));
                     ui.checkbox(
                         &mut self.reveal,
                         lang.text("Показать начало текста", "Show preview"),
                     );
                     if self.reveal {
                         egui::ScrollArea::vertical().max_height(72.).show(ui, |ui| {
-                            ui.add(egui::Label::new(preview(text)).wrap().selectable(false));
+                            ui.add(
+                                egui::Label::new(preview(&paste.text))
+                                    .wrap()
+                                    .selectable(false),
+                            );
                         });
                     }
-                    ui.label(lang.text(
-                        "В буфере переносы строк или табуляция. Вставить в этот SSH-терминал?",
-                        "Clipboard contains line breaks or tabs. Paste into this SSH terminal?",
-                    ));
+                    ui.label(if paste.special {
+                        lang.text(
+                            "В буфере переносы строк или табуляция. Вставить в этот SSH-терминал?",
+                            "Clipboard contains line breaks or tabs. Paste into this SSH terminal?",
+                        )
+                    } else {
+                        lang.text(
+                            "Вставить текст в этот SSH-терминал?",
+                            "Paste text into this SSH terminal?",
+                        )
+                    });
                 }
                 ui.horizontal(|ui| {
                     cancel = ui.button(lang.text("Отмена", "Cancel")).clicked();
@@ -187,7 +211,7 @@ impl SshMouse {
             });
             if yes || cancel || modal.should_close() {
                 if yes && let Some(s) = self.pending.take() {
-                    encode(&s, term.screen().bracketed_paste(), out);
+                    encode(&s.text, term.screen().bracketed_paste(), out);
                 }
                 self.reveal = false;
                 self.pending = None;
@@ -279,7 +303,7 @@ impl SshMouse {
         }
         if hover && r.clicked_by(PointerButton::Secondary) {
             match read_clipboard() {
-                Ok(s) => self.paste(s, term.screen().bracketed_paste(), lang, out),
+                Ok(s) => self.paste(s, term.screen().bracketed_paste(), ssh, out),
                 Err(arboard::Error::ContentNotAvailable) => {}
                 Err(_) => {
                     self.notice = Some(lang.text(

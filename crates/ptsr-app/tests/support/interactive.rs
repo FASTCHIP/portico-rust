@@ -223,7 +223,7 @@ fn interactive_aborts_when_profile_or_pin_changes_while_waiting() {
             // Corrupt only the fixture's temporary store; this must fail closed.
             std::fs::remove_file(tmp.path().join("ssh-pins-v1.json")).unwrap();
         } else {
-            app.send(Command::DeleteProfile(target.id));
+            app.send(Command::DeleteProfile(target));
             assert!(app.snapshot().profiles.is_empty());
         }
         app.send(command(1, first, &["dummy-first"]));
@@ -321,6 +321,62 @@ fn a_lost_link_reconnects_through_the_whole_login_and_never_reuses_a_stale_pin()
         std::fs::read(tmp.path().join("ssh-pins-v1.json")).unwrap(),
         pins
     );
+}
+
+#[test]
+fn reconnect_opens_the_new_pty_at_the_last_size_without_another_resize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = peer::Peer::new_flags(None, &["--drop-after-sftp"]);
+    let app = App::new(tmp.path());
+    app.snapshot();
+    let target = save(&app, Protocol::Ssh, server.port);
+    open(&app, 1, &target);
+    trust(&app, 1, &server, true);
+    for login in 0..2 {
+        let first = prompt(&app, 1, "First factor:");
+        app.send(command(1, first, &["dummy-first"]));
+        let second = prompt(&app, 1, "Second factor:");
+        app.send(command(1, second, &["dummy-second"]));
+        no_question_connected(&app, 1);
+        term_contains(&app, 1, b"fixture-pty-ready");
+        let report = server.status();
+        let ptys: Vec<_> = report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "pty")
+            .collect();
+        assert_eq!(ptys.len(), login + 1);
+        assert_eq!(ptys[0]["cols"], 80);
+        assert_eq!(ptys[0]["rows"], 24);
+        if login == 0 {
+            for (cols, rows) in [(96, 32), (132, 38)] {
+                app.send(Command::Resize {
+                    pane: 1,
+                    cols,
+                    rows,
+                });
+            }
+        } else {
+            assert_ne!(ptys[0]["connection"], ptys[1]["connection"]);
+            assert_eq!(ptys[1]["cols"], 132);
+            assert_eq!(ptys[1]["rows"], 38);
+        }
+        app.send(Command::Input {
+            pane: 1,
+            bytes: b"wait-resize\r".to_vec(),
+        });
+        term_contains(&app, 1, b"fixture-size:132x38");
+        if login == 0 {
+            // Trigger the peer's disconnect only after the terminal acknowledged the size.
+            app.send(Command::ListDir {
+                pane: 1,
+                request: 5,
+                path: "/nested".into(),
+            });
+            app.until(|e| matches!(e, Event::TransferChannelClosed(1)));
+        }
+    }
 }
 
 #[test]
@@ -492,7 +548,7 @@ fn interactive_refuses_non_ssh_and_stale_destination_before_dialing() {
             ..
         }
     ));
-    app.send(Command::DeleteProfile(target.id));
+    app.send(Command::DeleteProfile(target));
     assert!(app.snapshot().profiles.is_empty());
     let target = save(&app, Protocol::Ssh, listener.local_addr().unwrap().port());
     let mut stale = target;

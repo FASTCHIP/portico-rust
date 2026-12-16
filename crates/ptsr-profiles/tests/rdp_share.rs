@@ -55,6 +55,207 @@ fn a_share_exists_only_after_an_explicit_choice() {
 }
 
 #[test]
+fn read_only_folder_grant_survives_restart_without_writable_fallback() {
+    use ptsr_model::rdp::DriveAccess;
+    let tmp = fixture();
+    let chosen = tmp.path().join("chosen");
+    fs::create_dir(&chosen).unwrap();
+    let grants = tmp.path().join(SHARES);
+    let mut store = Store::open(tmp.path()).unwrap();
+    let id = store.save_profile(rdp(), PasswordChange::Clear).unwrap().id;
+    store.set_rdp_share(&id, &chosen).unwrap();
+    let writable = fs::read(&grants).unwrap();
+    store.set_rdp_read_only_folder(&id, &chosen).unwrap();
+    drop(store);
+    let saved = fs::read(&grants).unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert_eq!(
+        store.rdp_grant(&id).unwrap(),
+        Some((chosen.canonicalize().unwrap(), DriveAccess::ReadOnlyFolder))
+    );
+    assert_eq!(store.rdp_share(&id).unwrap(), None);
+    assert_eq!(store.rdp_file(&id).unwrap(), None);
+    let mut edit = rdp();
+    edit.id = Some(id.clone());
+    edit.port += 1;
+    assert!(matches!(
+        store.save_profiles(vec![edit]),
+        Err(Error::RdpShareActive)
+    ));
+    assert_eq!(fs::read(&grants).unwrap(), saved);
+    store.set_rdp_share(&id, &chosen).unwrap();
+    assert_eq!(fs::read(&grants).unwrap(), writable);
+    drop(store);
+    for (field, value) in [
+        ("single_file", serde_json::json!(true)),
+        ("read_only_directory", serde_json::json!("invalid")),
+        ("mode", serde_json::json!("unknown")),
+    ] {
+        let mut data: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(data["entries"][0]["read_only_directory"], true);
+        data["entries"][0][field] = value;
+        let invalid = serde_json::to_vec(&data).unwrap();
+        fs::write(&grants, &invalid).unwrap();
+        assert!(Store::open(tmp.path()).is_err());
+        assert_eq!(fs::read(&grants).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn single_file_grant_keeps_its_kind_across_restart_and_replacement() {
+    let tmp = fixture();
+    let chosen = tmp.path().join("one.txt");
+    fs::write(&chosen, b"one").unwrap();
+    let canonical = fs::canonicalize(&chosen).unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let p = store.save_profile(rdp(), PasswordChange::Clear).unwrap();
+    store.set_rdp_file(&p.id, &chosen).unwrap();
+    assert!(store.set_rdp_share(&p.id, &chosen).is_err());
+    assert!(store.set_rdp_file(&p.id, tmp.path()).is_err());
+    drop(store);
+    fs::remove_file(&chosen).unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.rdp_file(&p.id).unwrap().as_ref(), Some(&canonical));
+    fs::create_dir(&chosen).unwrap();
+    assert_eq!(store.rdp_share(&p.id).unwrap(), None);
+    assert_eq!(store.rdp_file(&p.id).unwrap(), Some(canonical));
+    let mut edit = rdp();
+    edit.id = Some(p.id.clone());
+    edit.port += 1;
+    assert!(matches!(
+        store.save_profiles(vec![edit]),
+        Err(Error::RdpShareActive)
+    ));
+    store.clear_rdp_share(&p.id).unwrap();
+    assert_eq!(store.rdp_file(&p.id).unwrap(), None);
+    store.set_rdp_share(&p.id, &chosen).unwrap();
+    assert!(
+        !fs::read_to_string(tmp.path().join(SHARES))
+            .unwrap()
+            .contains("single_file")
+    );
+}
+
+#[test]
+fn text_sharing_requires_a_separate_save_after_changing_destination() {
+    let tmp = fixture();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let mut edit = rdp();
+    edit.rdp_options.clipboard.to_remote = true;
+    edit.rdp_options.clipboard.to_local = true;
+    let p = store
+        .save_profile(edit.clone(), PasswordChange::Clear)
+        .unwrap();
+    assert!(!p.has_password && store.rdp_grant(&p.id).unwrap().is_none());
+    edit.id = Some(p.id.clone());
+    let mut other = rdp();
+    other.name = "Neighbor".into();
+    let peer = store
+        .save_profile(other.clone(), PasswordChange::Clear)
+        .unwrap();
+    other.id = Some(peer.id.clone());
+    other.tags.push("valid".into());
+    let before = store.snapshot();
+    let disk = || fs::read(tmp.path().join("profiles-v1.json")).unwrap();
+    let original = disk();
+    let mut moved = edit.clone();
+    moved.port += 1;
+    let mut host = edit.clone();
+    host.host = "other.invalid".into();
+    host.rdp_options.clipboard.to_local = false;
+    let mut user = edit.clone();
+    user.username = "another".into();
+    user.rdp_options.clipboard.to_remote = false;
+    let mut routed = edit.clone();
+    routed.gateway = Some(ptsr_model::GatewayRef::from_profile(&peer));
+    for changed in [moved.clone(), host, user, routed] {
+        assert!(matches!(
+            store.save_profile(changed.clone(), PasswordChange::Clear),
+            Err(Error::RdpTextSharingActive)
+        ));
+        assert!(matches!(
+            store.save_profiles(vec![other.clone(), changed]),
+            Err(Error::RdpTextSharingActive)
+        ));
+        assert_eq!(store.snapshot(), before);
+        assert_eq!(disk(), original);
+    }
+    edit.tags.push("ok".into());
+    let saved = store.save_profiles(vec![other, edit]).unwrap();
+    assert_eq!(saved[1].rdp_options.clipboard, p.rdp_options.clipboard);
+    moved.rdp_options.clipboard = Default::default();
+    store
+        .save_profile(moved.clone(), PasswordChange::Clear)
+        .unwrap();
+    moved.rdp_options.clipboard.to_local = true;
+    let granted = store.save_profile(moved, PasswordChange::Keep).unwrap();
+    drop(store);
+    let reopened = Store::open(tmp.path()).unwrap();
+    assert_eq!(reopened.snapshot().profiles, [granted, saved[0].clone()]);
+}
+
+#[test]
+fn changing_a_shared_destination_requires_revocation_even_without_a_password() {
+    let tmp = fixture();
+    let chosen = tmp.path().join("chosen");
+    fs::create_dir(&chosen).unwrap();
+    let canonical = fs::canonicalize(&chosen).unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let p = store.save_profile(rdp(), PasswordChange::Clear).unwrap();
+    assert!(!p.has_password);
+    store.set_rdp_share(&p.id, &chosen).unwrap();
+    let mut edit = rdp();
+    edit.id = Some(p.id.clone());
+    edit.tags.push("kept".into());
+    let mut other = rdp();
+    other.name = "Other".into();
+    let peer = store
+        .save_profile(other.clone(), PasswordChange::Clear)
+        .unwrap();
+    let mut routed = edit.clone();
+    routed.gateway = Some(ptsr_model::GatewayRef::from_profile(&peer));
+    other.id = Some(peer.id);
+    other.port += 1;
+    store.save_profiles(vec![edit.clone()]).unwrap();
+    let before = store.snapshot().profiles;
+    let disk = || ["profiles-v1.json", SHARES].map(|f| fs::read(tmp.path().join(f)).unwrap());
+    let original = disk();
+    drop(store);
+    let mut store = Store::open(tmp.path()).unwrap();
+    let mut moved = edit.clone();
+    moved.port += 1;
+    let mut host = edit.clone();
+    host.host = "other.invalid".into();
+    let mut user = edit.clone();
+    user.username = "another".into();
+    let mut protocol = edit.clone();
+    protocol.protocol = Protocol::Ssh;
+    for changed in [moved.clone(), host, user, protocol, routed] {
+        assert!(matches!(
+            store.save_profile(changed.clone(), PasswordChange::Clear),
+            Err(Error::RdpShareActive)
+        ));
+        assert!(matches!(
+            store.save_profiles(vec![other.clone(), changed]),
+            Err(Error::RdpShareActive)
+        ));
+        assert_eq!(store.snapshot().profiles, before);
+        assert_eq!(disk(), original);
+        assert_eq!(store.rdp_share(&p.id).unwrap().as_ref(), Some(&canonical));
+    }
+    drop(store);
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert_eq!(store.snapshot().profiles, before);
+    assert_eq!(store.rdp_share(&p.id).unwrap(), Some(canonical));
+    store.clear_rdp_share(&p.id).unwrap();
+    let saved = store.save_profiles(vec![other, moved.clone()]).unwrap();
+    assert_eq!(saved[0].port, moved.port);
+    assert_eq!(saved[1].port, moved.port);
+    assert_eq!(saved[1].tags, edit.tags);
+    assert_eq!(store.rdp_share(&p.id).unwrap(), None);
+}
+
+#[test]
 fn a_share_is_refused_for_a_missing_file_relative_path_or_other_protocol() {
     let tmp = fixture();
     let chosen = tmp.path().join("chosen");

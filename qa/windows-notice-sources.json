@@ -71,6 +71,14 @@
     }
   },
   "devolutions/sspi-rs": {
+    "53467dabcd4ceba12a6fa41904de8718cb9259f7": {
+      "LICENSE-APACHE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      }
+    },
     "b21f4581a880cfb5eb096d95c64d0dcea5229158": {
       "LICENSE-APACHE": {
         "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
@@ -111,6 +119,11 @@
     }
   },
   "warp-tech/russh": {
+    "047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d": {
+      "LICENSE.txt": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    },
     "183a22e8f8f490fa09b6eb7bd044ef99d8c4414f": {
       "LICENSE.txt": {
         "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
@@ -121,9 +134,30 @@
         "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
       }
     },
+    "407355ec6e961934e35c0da37ba3a14cf3a40068": {
+      "LICENSE.txt": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    },
     "4977b1afba8802137ac93f3e2c8bf916c35f437c": {
       "LICENSE.txt": {
         "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    },
+    "5bcf538470eae5b0abfc825595b13b496c97b8a7": {
+      "LICENSE.txt": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "license_revision": "407355ec6e961934e35c0da37ba3a14cf3a40068",
+        "verified_sources": {
+          "Cargo.toml": "c73af7dedb75d57b6fab5a720fef4ca32db394e2",
+          "src/cryptovec.rs": "53f961699f8b2ef3a865f4439f318a4caebac173",
+          "src/lib.rs": "c1f4f778401e56291f53e50c17a2d5bd8b6746d9",
+          "src/platform/mod.rs": "8ac789365f88368b93eb473926f5beef3f2e2dd5",
+          "src/platform/unix.rs": "972819e3fada5ca89c53a74951ec384ee58eeb2c",
+          "src/platform/wasm.rs": "67e58db3a2cd9e99ddd08440bcdf0490bb2d2a4a",
+          "src/platform/windows.rs": "bae5a658e357ef27687305bdd8bc2252151c0b9b",
+          "src/ssh.rs": "0b43ece79e323cf4d3a75580f4d0599057d0a1e2"
+        }
       }
     },
     "907c732562c5732aad6c140dba958eafddc41ba0": {

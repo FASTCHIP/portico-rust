@@ -11,6 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) enum RdpOnce {
+    Print,
+    Sound,
+}
+
 mod forwards;
 mod history;
 mod interactive;
@@ -55,6 +60,8 @@ pub(crate) struct Tab {
     pub sftp: Sftp,
     pub mux: mux::Panel,
     pub metrics: Option<ptsr_model::MetricsState>,
+    /// Changes when SSH retires a transport but reuses this pane for a retry.
+    pub ssh_generation: u64,
     /// Content-free session journal; `Some` only after explicit consent.
     pub journal: Option<ptsr_model::SessionJournal>,
     /// This pane's terminal appearance: the saved settings as a base plus the
@@ -553,6 +560,32 @@ impl Challenge {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecurityChange {
+    Text,
+    Drives,
+}
+
+pub(crate) enum SecurityState {
+    Loading(u64),
+    Unavailable,
+    Ready {
+        data: ptsr_model::SecurityOverview,
+        targets: Vec<ptsr_model::ProfileMeta>,
+        confirming: Option<SecurityChange>,
+        stale: bool,
+    },
+    Saving(u64),
+    Revoked(SecurityChange),
+    Refused,
+}
+
+pub(crate) enum DraftList {
+    Loading,
+    Unavailable,
+    Ready(ptsr_model::DraftInventory),
+}
+
 pub(crate) struct Workspace {
     tx: CommandSink,
     rx: Receiver<Event>,
@@ -584,6 +617,11 @@ pub(crate) struct Workspace {
     /// requested when the window opens; nothing is written until the person
     /// confirms one revoke.
     pub pins: PinnedCerts,
+    pub ssh_pins: PinnedCerts,
+    pub ssh_revoked: Option<bool>,
+    ssh_pins_pending: bool,
+    pub security: SecurityState,
+    pub drafts: DraftList,
     // Both read and revoke return an untagged RdpPins event.
     pins_pending: bool,
     /// The folder grant of the RDP profile currently open in the details window.
@@ -641,6 +679,11 @@ impl Workspace {
             forwards_pending: false,
             keys: SavedKeys::default(),
             pins: PinnedCerts::default(),
+            ssh_pins: PinnedCerts::default(),
+            ssh_revoked: None,
+            ssh_pins_pending: false,
+            security: SecurityState::Unavailable,
+            drafts: DraftList::Unavailable,
             pins_pending: false,
             share: RdpShare::default(),
             drive: RdpDrive::default(),
@@ -1009,7 +1052,30 @@ impl Workspace {
         );
     }
     fn open_with_mode(&mut self, profile: Option<ProfileMeta>, login: SshLogin) {
-        let Some(pane) = self.spawn_pane(profile.as_ref(), login) else {
+        self.open_session(profile, login, None);
+    }
+    pub fn confirm_rdp_once(&mut self, target: ProfileMeta, once: RdpOnce) {
+        if self.offline || target.protocol != Protocol::Rdp || self.profile() != Some(&target) {
+            self.notice = self
+                .snapshot
+                .settings
+                .language
+                .text(
+                    "Назначение изменилось. Подключение отменено.",
+                    "Destination changed. Connection cancelled.",
+                )
+                .into();
+            return;
+        }
+        self.open_session(Some(target), SshLogin::Standard, Some(once));
+    }
+    fn open_session(
+        &mut self,
+        profile: Option<ProfileMeta>,
+        login: SshLogin,
+        once: Option<RdpOnce>,
+    ) {
+        let Some(pane) = self.spawn_pane(profile.as_ref(), login, once) else {
             return;
         };
         if let Some(target) = &profile {
@@ -1116,7 +1182,7 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|t| t.id == pane) else {
             return;
         };
-        let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard) else {
+        let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard, None) else {
             return;
         };
         // Replace in place only after queue acceptance. Reconnecting a closed
@@ -1147,7 +1213,12 @@ impl Workspace {
             self.send(Command::Close(pane));
         }
     }
-    fn spawn_pane(&mut self, profile: Option<&ProfileMeta>, login: SshLogin) -> Option<PaneId> {
+    fn spawn_pane(
+        &mut self,
+        profile: Option<&ProfileMeta>,
+        login: SshLogin,
+        once: Option<RdpOnce>,
+    ) -> Option<PaneId> {
         if self.tabs.len() >= MAX_PANES {
             self.notice = self
                 .snapshot
@@ -1157,15 +1228,50 @@ impl Workspace {
                 .into();
             return None;
         }
-        let tab = self.queue_tab(profile, login)?;
+        let tab = self.queue_tab(profile, login, once)?;
         let pane = tab.id;
         self.tabs.push(tab);
         Some(pane)
     }
-    fn queue_tab(&mut self, profile: Option<&ProfileMeta>, login: SshLogin) -> Option<Tab> {
+    fn queue_tab(
+        &mut self,
+        profile: Option<&ProfileMeta>,
+        login: SshLogin,
+        once: Option<RdpOnce>,
+    ) -> Option<Tab> {
         let pane = self.id();
         let (cols, rows) = self.geometry;
-        let command = login.command(profile, pane, cols, rows);
+        let mut print = None;
+        let mut sound = None;
+        let command = if let Some(once) = once {
+            let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
+            match once {
+                RdpOnce::Print => {
+                    let (job, rx) = std::sync::mpsc::sync_channel(1);
+                    print = Some(crate::rdp_view::PrintJob::Waiting(rx));
+                    Command::ConnectPrintOnce {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        job,
+                    }
+                }
+                RdpOnce::Sound => {
+                    let feed = ptsr_model::rdp::SoundFeed::default();
+                    sound = Some(feed.meter());
+                    Command::ConnectSoundOnce {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        feed,
+                    }
+                }
+            }
+        } else {
+            login.command(profile, pane, cols, rows)
+        };
         if !self.send(command) {
             return None;
         }
@@ -1176,7 +1282,10 @@ impl Workspace {
             protocol: profile.map(|p| p.protocol),
             message: String::new(),
             content: if profile.is_some_and(|p| p.protocol == Protocol::Rdp) {
-                Content::Desktop(Default::default())
+                let mut desktop = crate::rdp_view::Desktop::default();
+                desktop.print = print;
+                desktop.sound = sound;
+                Content::Desktop(desktop)
             } else {
                 Content::Terminal(Box::new(crate::vt::Terminal::new(
                     cols,
@@ -1192,6 +1301,7 @@ impl Workspace {
                 ..Default::default()
             },
             metrics: None,
+            ssh_generation: 0,
             journal: None,
             style: Tab::new_style(&self.snapshot.settings),
             interactive: (login == SshLogin::Interactive).then(interactive::Login::default),
@@ -1383,6 +1493,84 @@ impl Workspace {
         self.keys = SavedKeys::default();
         true
     }
+    pub fn load_security(&mut self) {
+        // Each opening supersedes any read still in flight, even on queue refusal.
+        let request = self.id();
+        self.security = if self.send(Command::ReadSecurityOverview { request }) {
+            SecurityState::Loading(request)
+        } else {
+            SecurityState::Unavailable
+        };
+    }
+
+    pub fn revoke_rdp_drives(&mut self) {
+        let SecurityState::Ready {
+            data,
+            confirming: Some(SecurityChange::Drives),
+            ..
+        } = &self.security
+        else {
+            return;
+        };
+        if !data.drives.any() {
+            return;
+        }
+        let expected = data.drives.clone();
+        let request = self.id();
+        self.security = if self.send(Command::RevokeRdpDrives { request, expected }) {
+            SecurityState::Saving(request)
+        } else {
+            SecurityState::Refused
+        };
+    }
+
+    pub fn revoke_rdp_text(&mut self) {
+        let SecurityState::Ready {
+            targets,
+            confirming: Some(SecurityChange::Text),
+            stale: false,
+            ..
+        } = &mut self.security
+        else {
+            return;
+        };
+        if targets.is_empty() || !self.snapshot.sharing_rdp_text().eq(targets.iter()) {
+            self.security = SecurityState::Refused;
+            return;
+        }
+        let expected = std::mem::take(targets);
+        let request = self.id();
+        self.security = if self.send(Command::RevokeRdpText { request, expected }) {
+            SecurityState::Saving(request)
+        } else {
+            SecurityState::Refused
+        };
+    }
+
+    pub fn load_drafts(&mut self) -> bool {
+        if matches!(self.drafts, DraftList::Loading) {
+            return true;
+        }
+        if !self.send(Command::ListDrafts) {
+            return false;
+        }
+        self.drafts = DraftList::Loading;
+        true
+    }
+
+    pub fn ssh_pins_load(&mut self) -> bool {
+        self.ssh_pins_pending || self.ssh_pins_request(None)
+    }
+    pub fn ssh_pins_request(&mut self, revoke: Option<ptsr_model::pins::Pin>) -> bool {
+        let cmd = revoke.map_or(Command::ListSshPins, Command::ForgetSshPin);
+        if self.ssh_pins_pending || !self.send(cmd) {
+            return false;
+        }
+        self.ssh_pins_pending = true;
+        self.ssh_pins = PinnedCerts::default();
+        self.ssh_revoked = None;
+        true
+    }
     /// Ask the backend what is pinned. The answer arrives as `Event::RdpPins`;
     /// the rows on screen never come from anything else.
     pub fn pins_load(&mut self) -> bool {
@@ -1426,8 +1614,22 @@ impl Workspace {
             root,
         })
     }
-    /// Revoke the grant. No disk is offered at the next login, and a refusal
-    /// leaves the previous folder visible with its reason.
+    pub fn share_read_only_folder(&mut self, profile: String, root: std::path::PathBuf) -> bool {
+        self.share_request(profile, |profile, request| Command::SetRdpReadOnlyFolder {
+            request,
+            profile,
+            root,
+        })
+    }
+    /// Replace the profile grant with read-only access to one file.
+    pub fn share_file(&mut self, profile: String, path: std::path::PathBuf) -> bool {
+        self.share_request(profile, |profile, request| Command::SetRdpFile {
+            profile,
+            request,
+            path,
+        })
+    }
+
     pub fn share_clear(&mut self, profile: String) -> bool {
         self.share_request(profile, |profile, request| Command::ClearRdpShare {
             request,
@@ -1633,8 +1835,73 @@ impl Workspace {
             }
             // The saved key descriptions arrive once at startup, empty included.
             Event::Keys(text) => self.keys = SavedKeys::load(text.as_deref()),
+            Event::SecurityOverview { request, overview } => {
+                if matches!(self.security, SecurityState::Loading(id) if id == request) {
+                    self.security = overview.map_or(SecurityState::Unavailable, |data| {
+                        // Freeze the book behind the counts, not a later selection at Confirm.
+                        let targets: Vec<_> = self.snapshot.sharing_rdp_text().cloned().collect();
+                        let stale = data.to_remote
+                            != targets
+                                .iter()
+                                .filter(|p| p.rdp_options.clipboard.to_remote)
+                                .count()
+                            || data.to_local
+                                != targets
+                                    .iter()
+                                    .filter(|p| p.rdp_options.clipboard.to_local)
+                                    .count();
+                        SecurityState::Ready {
+                            data,
+                            targets,
+                            confirming: None,
+                            stale,
+                        }
+                    });
+                }
+            }
+            Event::RdpDrivesRevoked { request, saved } => {
+                if matches!(self.security, SecurityState::Saving(id) if id == request) {
+                    self.security = if saved {
+                        SecurityState::Revoked(SecurityChange::Drives)
+                    } else {
+                        SecurityState::Refused
+                    };
+                }
+            }
+            Event::RdpTextRevoked { request, saved } => {
+                if matches!(self.security, SecurityState::Saving(id) if id == request) {
+                    self.security = if saved {
+                        SecurityState::Revoked(SecurityChange::Text)
+                    } else {
+                        SecurityState::Refused
+                    };
+                }
+            }
+            Event::Drafts(rows) => {
+                self.drafts = rows.map_or(DraftList::Unavailable, DraftList::Ready);
+            }
+            Event::DraftRecovered(saved) => {
+                let lang = self.snapshot.settings.language;
+                self.notice = if saved {
+                    lang.text(
+                        "Черновик сохранён в новом файле.",
+                        "Draft saved to a new file.",
+                    )
+                } else {
+                    lang.text(
+                        "Черновик не сохранён. Проверьте копию и выберите новое имя файла.",
+                        "Draft not saved. Check the copy and choose a new file name.",
+                    )
+                }
+                .into();
+            }
             // Pinned certificates arrive when the security window asks and again
             // after every revoke attempt, so the list is always the store's own.
+            Event::SshPins { rows, revoked } => {
+                self.ssh_pins_pending = false;
+                self.ssh_pins = PinnedCerts::ssh(rows);
+                self.ssh_revoked = revoked;
+            }
             Event::RdpPinsTooLarge => {
                 self.pins_pending = false;
                 self.pins = PinnedCerts::oversized();
@@ -1653,6 +1920,26 @@ impl Workspace {
             } => {
                 self.share.accept(request, profile, root, error);
             }
+            Event::RdpFileShare {
+                request,
+                profile,
+                path,
+                error,
+            } => {
+                if self.share.accept(request, profile, Some(path), error) {
+                    self.share.access = Some(ptsr_model::rdp::DriveAccess::SingleFile);
+                }
+            }
+            Event::RdpReadOnlyFolder {
+                request,
+                profile,
+                root,
+                error,
+            } => {
+                if self.share.accept(request, profile, Some(root), error) {
+                    self.share.access = Some(ptsr_model::rdp::DriveAccess::ReadOnlyFolder);
+                }
+            }
             Event::RdpShareUnavailable {
                 request,
                 profile,
@@ -1669,6 +1956,9 @@ impl Workspace {
                         history::push_recent(&mut self.recent, id, DURATION_LIMIT);
                         self.durations.record(id, u128::from(*ms), DURATION_LIMIT);
                     }
+                }
+                if let SecurityState::Ready { targets, stale, .. } = &mut self.security {
+                    *stale |= !snapshot.sharing_rdp_text().eq(targets.iter());
                 }
                 self.snapshot = snapshot;
                 self.ready = true;
@@ -1707,10 +1997,22 @@ impl Workspace {
                 if let Some(tab) = self.tab_mut(pane).filter(|tab| {
                     !tab.ended()
                         && (tab.stage != Stage::Connected
+                            // RDP publishes Connecting after the old session exits.
+                            // SSH retires its transport via TransferChannelClosed.
+                            || (tab.protocol == Some(Protocol::Rdp) && stage == Stage::Connecting)
                             || matches!(stage, Stage::Closed | Stage::Failed | Stage::Connected))
                 }) {
                     if stage != Stage::Connected {
                         tab.mux_reset();
+                    }
+                    // The next Connected may be rendered before its RdpScreen arrives.
+                    if stage == Stage::Connecting
+                        && let Content::Desktop(view) = &mut tab.content
+                    {
+                        if tab.stage == Stage::Connected {
+                            view.sound = None;
+                        }
+                        view.detach();
                     }
                     tab.stage = stage;
                     tab.message = message;
@@ -1815,6 +2117,28 @@ impl Workspace {
             Event::RdpMessage { pane, message } => {
                 if let Some(tab) = self.tab_mut(pane).filter(|tab| !tab.ended()) {
                     tab.message = message;
+                }
+            }
+            Event::RdpTextAccess {
+                pane,
+                policy,
+                ready,
+            } => {
+                if let Some(tab) = self
+                    .tab_mut(pane)
+                    .filter(|tab| tab.stage == Stage::Connected)
+                    && let Content::Desktop(view) = &mut tab.content
+                {
+                    view.set_text_access(policy, ready);
+                }
+            }
+            Event::RdpDriveAccess { pane, access } => {
+                if let Some(tab) = self
+                    .tab_mut(pane)
+                    .filter(|tab| tab.stage == Stage::Connected)
+                    && let Content::Desktop(view) = &mut tab.content
+                {
+                    view.set_drive_access(access);
                 }
             }
             // The drive channel's own verdict, keyed by profile so the grant page
@@ -2091,6 +2415,25 @@ impl Workspace {
             Event::TransferChannelClosed(pane) => {
                 if let Some(tab) = self.tab_mut(pane) {
                     tab.sftp.retire_transfers();
+                    // The SSH worker retires the old transport before announcing
+                    // a retry. Only then may this pane accept login prompts again.
+                    if tab.connected_ssh() {
+                        // A retry reuses the pane, not the user's recording consent.
+                        tab.stop_journal("disconnect");
+                        tab.ssh_generation = tab.ssh_generation.wrapping_add(1);
+                        tab.metrics = None;
+                        tab.stage = Stage::Connecting;
+                        tab.message.clear();
+                        tab.mux_reset();
+                        // A new PTY can be connected before the next frame. Never
+                        // carry an unfinished paste or selection into that session.
+                        if let Some(term) = tab.term_mut() {
+                            term.mouse.deactivate();
+                        }
+                        let history = std::mem::take(&mut tab.sftp.transfers);
+                        tab.sftp.reset_remote();
+                        tab.sftp.transfers = history;
+                    }
                 }
             }
             Event::TransferUpdate {
@@ -2761,6 +3104,93 @@ mod tests {
             message: String::new(),
         });
         pane
+    }
+
+    #[test]
+    fn only_a_retired_ssh_connection_can_prompt_again() {
+        let (tx, commands) = channel();
+        let (_events, rx) = channel();
+        let mut ws = Workspace::new(tx, rx);
+        let pane = connected_ssh_pane(&mut ws, &commands);
+        let retry = || Event::State {
+            pane,
+            stage: Stage::Connecting,
+            message: "retry 1/3".into(),
+        };
+        let jump = || Event::Jump {
+            pane,
+            step: ptsr_model::JumpStep::ContinueToGateway,
+            gateway: "A".into(),
+            target: "B".into(),
+            fingerprint: None,
+        };
+        ws.event(retry());
+        ws.event(jump());
+        assert!(ws.tab(pane).unwrap().connected_ssh());
+        assert!(ws.challenges.is_empty());
+        ws.event(Event::TransferChannelClosed(pane));
+        ws.event(retry());
+        ws.event(jump());
+        let tab = ws.tab(pane).unwrap();
+        assert_eq!(tab.stage, Stage::Connecting);
+        assert_eq!(tab.message, "retry 1/3");
+        assert_eq!(ws.challenges.len(), 1);
+        ws.event(Event::State {
+            pane,
+            stage: Stage::Closed,
+            message: String::new(),
+        });
+        ws.event(Event::TransferChannelClosed(pane));
+        ws.event(retry());
+        ws.event(jump());
+        assert!(ws.tab(pane).unwrap().ended());
+        assert!(ws.challenges.is_empty());
+    }
+
+    #[test]
+    fn journal_stops_at_ssh_retirement_before_same_pane_retry() {
+        let dir = journal_fixture("retry");
+        let (tx, commands) = channel();
+        let (_events, rx) = channel();
+        let mut ws = Workspace::new(tx, rx);
+        ws.set_journal_dir(Some(dir.clone()));
+        let pane = connected_ssh_pane(&mut ws, &commands);
+        let neighbor = connected_ssh_pane(&mut ws, &commands);
+        ws.start_journal(pane).unwrap();
+        let path = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        ws.start_journal(neighbor).unwrap();
+        let state = |stage| Event::State {
+            pane,
+            stage,
+            message: String::new(),
+        };
+        ws.event(state(Stage::Connecting));
+        ws.event(state(Stage::Connected));
+        assert!(ws.recording(pane));
+        ws.event(Event::Bytes {
+            pane,
+            bytes: b"one".to_vec(),
+        });
+        ws.event(Event::TransferChannelClosed(pane));
+        assert!(!ws.recording(pane));
+        let expected = b"ptsr-journal;1\nS\nO 3\nX disconnect\n";
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        ws.event(state(Stage::Connecting));
+        ws.event(state(Stage::Connected));
+        ws.event(Event::Bytes {
+            pane,
+            bytes: b"second".to_vec(),
+        });
+        ws.event(state(Stage::Closed));
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+        assert!(ws.recording(neighbor));
+        ws.stop_journal(neighbor, "user");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

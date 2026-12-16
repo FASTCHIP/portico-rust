@@ -342,6 +342,41 @@ fn a_saved_draft_adds_a_version() {
     assert_eq!(kept.versions()[1].reason, history::Reason::Saved);
 }
 #[test]
+fn merge_undo_restores_the_unbookmarked_local_draft() {
+    let mut e = Editor::new(1, 13, "edit.conf".into());
+    e.receive(
+        EditorReply::Opened {
+            text: SecretText::new("\u{feff}имя=A\r\n".into()),
+            encoding: EditorEncoding::Utf8,
+        },
+        Language::En,
+    );
+    e.draft.as_mut().unwrap().body = Zeroizing::new("имя=C\n".into());
+    e.draft_changed();
+    checked(
+        &mut e,
+        conflict(
+            "\u{feff}имя=B\r\n",
+            vec![ptsr_model::ConflictBlock {
+                base: (0, 1),
+                local: (0, 1),
+                remote: (0, 1),
+            }],
+        ),
+    );
+    let mut frame = editor_frames(Language::En);
+    frame(&mut e, Some("From server"));
+    frame(&mut e, Some("Apply the chosen sides to the draft"));
+    assert_eq!(e.body().unwrap().expose(), "\u{feff}имя=B\r\n");
+    frame(&mut e, Some("Draft history"));
+    frame(&mut e, Some("Undo"));
+    assert_eq!(e.body().unwrap().expose(), "\u{feff}имя=C\r\n");
+    assert!(e.dirty && e.merge.is_none());
+    frame(&mut e, Some("Redo"));
+    assert_eq!(e.body().unwrap().expose(), "\u{feff}имя=B\r\n");
+}
+
+#[test]
 fn an_applied_merge_is_kept_and_earlier_versions_survive() {
     let mut e = Editor::new(1, 13, "merge-hist.txt".into());
     e.receive(
@@ -690,6 +725,71 @@ fn click_with_shortcut(e: &mut Editor, connected: bool, label: &str, shortcut: b
     }
     frame(events);
     action
+}
+
+#[test]
+fn size_boundary_rejects_whole_selection_replacement_before_same_frame_save() {
+    use egui::{Event, Key, Modifiers};
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+    };
+    for (src, bad, good) in [
+        ("draft", "x".repeat(MAX + 1), "ok"),
+        (
+            "\u{feff}draft\r\n",
+            format!("{}я\n", "x".repeat(MAX - 6)),
+            "\u{feff}ok",
+        ),
+    ] {
+        let mut e = Editor::new(1, 17, "sample.txt".into());
+        e.receive(
+            EditorReply::Opened {
+                text: SecretText::new(src.into()),
+                encoding: EditorEncoding::Utf8,
+            },
+            Language::En,
+        );
+        let ctx = egui::Context::default();
+        let id = egui::Id::new(("sftp-document-body", e.pane, e.doc));
+        let frame = |e: &mut Editor, events| {
+            let mut saves = 0;
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| {
+                if matches!(
+                    e.controls(ui, Language::En, true, false, false, false),
+                    Action::Save
+                ) {
+                    saves += 1;
+                }
+            });
+            saves
+        };
+        let replace = |text| {
+            vec![
+                key(Key::A, true),
+                key(Key::A, false),
+                Event::Text(text),
+                key(Key::S, true),
+                key(Key::S, false),
+            ]
+        };
+        frame(&mut e, vec![]);
+        ctx.memory_mut(|m| m.request_focus(id));
+        assert_eq!(frame(&mut e, replace(bad)), 0, "published rejected edit");
+        assert!(e.body().unwrap().expose() == src);
+        assert!(!e.dirty && !e.remote_saving && !e.pending);
+        assert!(e.store_notice.contains("256 KiB"));
+        assert_eq!(frame(&mut e, replace("ok".into())), 1);
+        assert_eq!(e.body().unwrap().expose(), good);
+        assert!(e.store_notice.is_empty());
+    }
 }
 
 #[test]
@@ -1229,6 +1329,50 @@ fn history_stops_at_twenty_versions() {
     assert_eq!(kept.len(), HISTORY_VERSIONS);
     assert_eq!(kept.current_text(), Some("v25\n"));
     assert!(kept.text(0).is_some_and(|text| text != "v0\n"));
+}
+
+#[test]
+fn gutter_numbers_are_visible_only_at_logical_line_starts() {
+    let body = format!("first\n{}\nlast", "long line ".repeat(40));
+    let mut editor = Editor::new(1, 17, "/file.txt".into());
+    editor.receive(
+        EditorReply::Opened {
+            text: SecretText::new(body.clone()),
+            encoding: EditorEncoding::Utf8,
+        },
+        Language::En,
+    );
+    let mut frame = editor_frames(Language::En);
+    for enabled in [true, false, true] {
+        let shot = frame(&mut editor, None);
+        let mut labels = Vec::new();
+        let mut heads = Vec::new();
+        for shape in &shot.shapes {
+            let egui::Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            let value = &text.galley.job.text;
+            if value == &body {
+                let rows = &text.galley.rows;
+                assert!(rows.len() > 3, "the middle line must wrap");
+                for (i, row) in rows.iter().enumerate() {
+                    if i == 0 || rows[i - 1].ends_with_newline {
+                        heads.push(text.pos.y + row.pos.y);
+                    }
+                }
+            } else if let Ok(number) = value.trim().parse::<usize>() {
+                assert!(shape.clip_rect.contains(text.pos));
+                labels.push((number, text.pos.y));
+            }
+        }
+        assert_eq!(heads.len(), 3);
+        assert_eq!(labels.len(), if enabled { 3 } else { 0 });
+        for (i, (number, top)) in labels.into_iter().enumerate() {
+            assert_eq!(number, i + 1);
+            assert!((top - heads[i]).abs() <= 1.0);
+        }
+        frame(&mut editor, Some("Line numbers"));
+    }
 }
 
 #[test]

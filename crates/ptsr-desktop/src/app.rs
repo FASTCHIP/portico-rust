@@ -103,8 +103,9 @@ pub struct PtsrApp {
     sidebar: bool,
     sidebar_drag: Option<splitter::Drag>,
     files: bool,
-    observed_ssh: Option<PaneId>,
-    watching: Option<PaneId>,
+    // A reconnect can replace the transport between frames without changing panes.
+    observed_ssh: Option<(PaneId, u64)>,
+    watching: Option<(PaneId, u64)>,
     query: String,
     favorites_only: bool,
     active_group: Option<ptsr_model::DynamicGroup>,
@@ -115,7 +116,7 @@ pub struct PtsrApp {
     dialog: Option<Dialog>,
     challenge_secret: Secret,
     challenge_pane: Option<PaneId>,
-    challenge_key: Option<crate::picker::Selection>,
+    challenge_key: Option<dialogs::LoginKey>,
     shown_interactive: Option<(PaneId, u64)>,
     focus_terminal: bool,
     link_sizes: BTreeMap<PaneId, (u16, u16)>,
@@ -428,11 +429,11 @@ impl PtsrApp {
             .ws
             .active_tab()
             .filter(|tab| tab.connected_ssh())
-            .map(|tab| tab.id);
+            .map(|tab| (tab.id, tab.ssh_generation));
         if self.observed_ssh != ssh {
             self.observed_ssh = ssh;
             self.files = ssh.is_some();
-            if let Some(pane) = ssh {
+            if let Some((pane, _)) = ssh {
                 self.sidebar = true;
                 if self
                     .ws
@@ -445,24 +446,27 @@ impl PtsrApp {
         }
         let next = ssh.filter(|_| self.ws.snapshot.settings.ssh_metrics && !self.ws.offline);
         if self.watching != next {
-            if let Some(old) = self.watching.take()
-                && self.ws.tab(old).is_some_and(Tab::connected_ssh)
+            if let Some((old, generation)) = self.watching
+                && self
+                    .ws
+                    .tab(old)
+                    .is_some_and(|tab| tab.connected_ssh() && tab.ssh_generation == generation)
             {
                 if !self.ws.send(Command::WatchMetrics {
                     pane: old,
                     enable: false,
                 }) {
-                    self.watching = Some(old);
                     return;
                 }
                 if let Some(t) = self.ws.tab_mut(old) {
                     t.metrics = None;
                 }
             }
-            if let Some(pane) = next
+            self.watching = None;
+            if let Some((pane, _)) = next
                 && self.ws.send(Command::WatchMetrics { pane, enable: true })
             {
-                self.watching = Some(pane);
+                self.watching = next;
                 if let Some(tab) = self.ws.tab_mut(pane) {
                     tab.metrics = Some(ptsr_model::MetricsState::Opening);
                 }
@@ -570,6 +574,23 @@ impl PtsrApp {
                     self.dialog = Some(Dialog::Trust(crate::forms::TrustForm::default()));
                 }
                 if ui
+                    .add_enabled(can_edit, raised(t("Отпечатки SSH…", "SSH fingerprints…")))
+                    .clicked()
+                    && self.ws.ssh_pins_load()
+                {
+                    self.dialog = Some(Dialog::Trust(crate::forms::TrustForm {
+                        ssh: true,
+                        ..Default::default()
+                    }));
+                }
+                if ui
+                    .add_enabled(can_edit, raised(t("Черновики…", "Drafts…")))
+                    .clicked()
+                    && self.ws.load_drafts()
+                {
+                    self.dialog = Some(Dialog::Drafts);
+                }
+                if ui
                     .add_enabled(can_edit, raised(t("Язык: Русский", "Language: English")))
                     .clicked()
                 {
@@ -630,11 +651,33 @@ impl PtsrApp {
                     self.ws.connect_agent();
                     self.focus_terminal = true;
                 }
+                if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+                    && ui
+                        .add_enabled(
+                            !self.ws.offline,
+                            raised(t("RDP: принять задание печати", "RDP: receive print job")),
+                        )
+                        .clicked()
+                {
+                    self.dialog = Some(Dialog::PrintOnce(target.clone()));
+                }
+                if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+                    && ui.add_enabled(!self.ws.offline, raised(t("RDP: проверить звук", "RDP: check sound"))).clicked()
+                {
+                    self.dialog = Some(Dialog::SoundOnce(target.clone()));
+                }
                 if ui
                     .add_enabled(can_edit, raised(t("Настройки", "Settings")))
                     .clicked()
                 {
                     self.dialog = Some(Dialog::Settings(self.ws.snapshot.settings.clone()));
+                }
+                if ui
+                    .add_enabled(can_edit, raised(t("Безопасность…", "Security…")))
+                    .clicked()
+                {
+                    self.ws.load_security();
+                    self.dialog = Some(Dialog::Security(Default::default()));
                 }
                 if self.ws.active_tab().is_some_and(Tab::connected_ssh)
                     && ui.add(raised("SFTP")).clicked()
@@ -762,7 +805,11 @@ impl PtsrApp {
         let appearance = tab.style.resolved();
         let ssh = destination
             .as_deref()
-            .map(|name| (s.language, appearance.copy_on_select, name));
+            .map(|destination| crate::terminal::SshInput {
+                language: s.language,
+                destination,
+                confirm_all_pastes: s.confirm_all_ssh_pastes,
+            });
         let focus = self.focus_terminal && connected && !blocked && active;
         if focus {
             self.focus_terminal = false;
@@ -1023,7 +1070,11 @@ impl PtsrApp {
                             t("Журнал", "Journal")
                         };
                         if ui.small_button(label).on_hover_text(t("Журнал сеанса: только факты, без содержимого терминала. Отдельный файл в каталоге профиля.","Session journal: facts only, no terminal content. A separate file inside the profile directory.")).clicked() {
-                            self.dialog = Some(Dialog::Journal { pane: tab.id, consent: false });
+                            self.dialog = Some(Dialog::Journal {
+                                pane: tab.id,
+                                generation: tab.ssh_generation,
+                                consent: false,
+                            });
                         }
                     }
                 } else {

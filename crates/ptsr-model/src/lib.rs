@@ -45,6 +45,20 @@ pub enum Language {
     En,
 }
 impl Language {
+    pub fn rdp_text_change_refused(self) -> &'static str {
+        self.text(
+            "Для смены назначения отключите оба направления в разделе «Взаимодействие → Обмен текстом». Сохраните изменения, затем разрешите обмен заново.",
+            "To change the destination, turn off both directions under Experience → Text sharing. Save the changes, then enable sharing again.",
+        )
+    }
+
+    pub fn deletion_refused(self) -> &'static str {
+        self.text(
+            "Запись изменилась или удалена. Выберите её заново.",
+            "Entry changed or removed. Select it again.",
+        )
+    }
+
     pub fn text<'a>(self, ru: &'a str, en: &'a str) -> &'a str {
         match self {
             Self::Ru => ru,
@@ -79,6 +93,8 @@ pub struct Settings {
     pub font_size: u8,
     pub history: u32,
     pub copy_on_select: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_all_ssh_pastes: bool,
     pub ssh_metrics: bool,
     pub sidebar_width: u16,
 }
@@ -92,6 +108,7 @@ impl Default for Settings {
             font_size: 14,
             history: 10000,
             copy_on_select: true,
+            confirm_all_ssh_pastes: false,
             ssh_metrics: true,
             sidebar_width: 280,
         }
@@ -251,6 +268,72 @@ pub struct Snapshot {
     pub folder_tags: std::collections::BTreeMap<String, Vec<String>>,
     pub settings: Settings,
 }
+
+impl Snapshot {
+    /// A bidirectional profile is still just one revocation target.
+    pub fn sharing_rdp_text(&self) -> impl Iterator<Item = &ProfileMeta> {
+        self.profiles
+            .iter()
+            .filter(|p| p.protocol == Protocol::Rdp && p.rdp_options.clipboard.advertised())
+    }
+}
+
+/// The exact book entries offered for deletion, without passwords or unrelated rows.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FolderDeletion {
+    pub path: String,
+    pub folders: Vec<(String, Vec<String>)>,
+    pub profiles: Vec<ProfileMeta>,
+}
+
+impl FolderDeletion {
+    fn contains(&self, path: &str) -> bool {
+        path == self.path
+            || path
+                .strip_prefix(&self.path)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }
+
+    fn entries<'a>(
+        &'a self,
+        book: &'a Snapshot,
+    ) -> impl Iterator<Item = (&'a String, &'a [String])> {
+        // Store snapshots include implicit ancestors as well as empty folders.
+        book.folders
+            .iter()
+            .filter(|p| self.contains(p))
+            .map(|p| (p, book.folder_tags.get(p).map_or(&[][..], Vec::as_slice)))
+    }
+
+    fn sessions<'a>(&'a self, book: &'a Snapshot) -> impl Iterator<Item = &'a ProfileMeta> {
+        book.profiles.iter().filter(|p| self.contains(&p.folder))
+    }
+
+    pub fn capture(book: &Snapshot, path: &str) -> Self {
+        let mut target = Self {
+            path: path.into(),
+            folders: Vec::new(),
+            profiles: Vec::new(),
+        };
+        target.folders = target
+            .entries(book)
+            .map(|(p, tags)| (p.clone(), tags.to_vec()))
+            .collect();
+        target.profiles = target.sessions(book).cloned().collect();
+        target
+    }
+
+    /// Check both before sending and at the writer; no per-frame book clone.
+    pub fn matches(&self, book: &Snapshot) -> bool {
+        !self.path.is_empty()
+            && self.folders.iter().any(|(p, _)| p == &self.path)
+            && self
+                .entries(book)
+                .eq(self.folders.iter().map(|(p, tags)| (p, tags.as_slice())))
+            && self.sessions(book).eq(&self.profiles)
+    }
+}
+
 /// A one-operation input: neither serializable nor cloneable. Debug never contains its value.
 pub struct SecretText(Zeroizing<String>);
 impl SecretText {
@@ -401,6 +484,53 @@ pub enum MetricsState {
     Timeout,
     Ended,
 }
+/// Lexical gate shared by the picker and store. Do not probe a network or
+/// device namespace to decide whether it is an acceptable plaintext target.
+pub fn draft_destination(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if !path.is_absolute()
+        || text.chars().any(char::is_control)
+        || !path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| text.ends_with(s))
+    {
+        return false;
+    }
+    path.components().all(|part| match part {
+        Component::Prefix(p) => matches!(p.kind(), std::path::Prefix::Disk(_)),
+        Component::RootDir => true,
+        Component::CurDir | Component::ParentDir => false,
+        Component::Normal(value) => {
+            let Some(name) = value.to_str() else {
+                return false;
+            };
+            if !cfg!(windows) {
+                return true;
+            }
+            let stem = name
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            !name.contains([':', '*', '?', '"', '<', '>', '|'])
+                && !name.ends_with([' ', '.'])
+                && !matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+                )
+                && !["COM", "LPT"].into_iter().any(|prefix| {
+                    stem.strip_prefix(prefix)
+                        .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+                })
+        }
+    })
+}
+
 pub enum Command {
     Mux {
         pane: PaneId,
@@ -475,7 +605,8 @@ pub enum Command {
         id: String,
         enabled: bool,
     },
-    DeleteProfile(String),
+    /// Exact non-secret metadata the user confirmed, not just a reusable ID.
+    DeleteProfile(ProfileMeta),
     AddFolder(String),
     SetFolderTags {
         path: String,
@@ -488,7 +619,7 @@ pub enum Command {
     },
     /// Remove a folder subtree, including the profiles stored in it, in one transaction.
     DeleteFolder {
-        path: String,
+        expected: FolderDeletion,
     },
     /// Move one saved connection to another existing folder (empty = root). The
     /// profile keeps its identity, password and host pin; only the folder changes.
@@ -518,7 +649,7 @@ pub enum Command {
         username: String,
         password: Option<SecretText>,
     },
-    DeleteAccount(String),
+    DeleteAccount(AccountMeta),
     PromoteProfile {
         id: String,
         name: String,
@@ -540,6 +671,22 @@ pub enum Command {
         target: ProfileMeta,
         cols: u16,
         rows: u16,
+    },
+    /// Measure incoming stereo PCM for this attempt only, without playback.
+    ConnectSoundOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        feed: rdp::SoundFeed,
+    },
+    /// One complete, opaque print job for this login. Not a profile setting.
+    ConnectPrintOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        job: std::sync::mpsc::SyncSender<Vec<u8>>,
     },
     /// Use the local SSH agent only for this target. Never enable agent forwarding.
     ConnectAgent {
@@ -565,6 +712,26 @@ pub enum Command {
         fingerprint: String,
         accept: bool,
     },
+    ReadSecurityOverview {
+        request: u64,
+    },
+    RevokeRdpDrives {
+        request: u64,
+        expected: DriveOverview,
+    },
+    /// Clear both directions for precisely the saved rows confirmed in the overview.
+    RevokeRdpText {
+        request: u64,
+        expected: Vec<ProfileMeta>,
+    },
+    /// Protected editor copies in the active store. Never accept a source path.
+    ListDrafts,
+    RecoverDraft {
+        name: String,
+        destination: PathBuf,
+    },
+    ListSshPins,
+    ForgetSshPin(pins::Pin),
     /// Answer the question "which certificates are pinned to which address".
     /// Carries no secret: the answer is a public fingerprint.
     ListRdpPins,
@@ -591,6 +758,18 @@ pub enum Command {
         profile: String,
         root: PathBuf,
     },
+    /// Allow listing and reading an existing folder, never changing it.
+    SetRdpReadOnlyFolder {
+        request: u64,
+        profile: String,
+        root: PathBuf,
+    },
+    /// Replace the profile grant with read-only access to this file, never its folder.
+    SetRdpFile {
+        request: u64,
+        profile: String,
+        path: PathBuf,
+    },
     /// Revoke the grant: no disk reaches the server at the next login.
     ClearRdpShare {
         request: u64,
@@ -603,7 +782,17 @@ pub enum Command {
     AnswerKeyFile {
         pane: PaneId,
         path: PathBuf,
+        /// Exact catalog selection shown at confirmation; None for a manual file.
+        saved: Option<Box<keys::KeyEntry>>,
         passphrase: Option<SecretText>,
+    },
+    /// Disable text sharing for this pane, including automatic retries, not its profile.
+    StopRdpText {
+        pane: PaneId,
+    },
+    /// Drop this pane's drive and prevent its return on automatic retries.
+    StopRdpDrive {
+        pane: PaneId,
     },
     RdpInput {
         pane: PaneId,
@@ -775,7 +964,61 @@ pub enum EditorReply {
     },
     Failed(String),
 }
+/// A single directory snapshot. Never expose legacy or unrelated names to the UI.
+#[derive(Default)]
+pub struct DraftInventory {
+    pub protected: Vec<String>,
+    pub legacy: usize,
+    pub ignored: usize,
+}
+
+impl DraftInventory {
+    pub const LIMIT: usize = 32;
+
+    pub fn used(&self) -> usize {
+        self.protected.len() + self.legacy
+    }
+}
+
+/// Saved grants only. The revision is compared by allocation identity, not value.
+#[derive(Clone, Default)]
+pub struct DriveOverview {
+    pub writable: usize,
+    pub read_only: usize,
+    pub files: usize,
+    pub revision: std::sync::Arc<()>,
+}
+
+impl DriveOverview {
+    pub fn any(&self) -> bool {
+        self.writable != 0 || self.read_only != 0 || self.files != 0
+    }
+}
+
+/// Counts only: loading the overview must not produce any item identities.
+pub struct SecurityOverview {
+    pub drives: DriveOverview,
+    pub ssh_pins: usize,
+    pub rdp_pins: usize,
+    pub to_remote: usize,
+    pub to_local: usize,
+    /// The directory may be unavailable even if the book is readable.
+    pub drafts_used: Option<usize>,
+}
+
 pub enum Event {
+    RdpDrivesRevoked {
+        request: u64,
+        saved: bool,
+    },
+    RdpTextRevoked {
+        request: u64,
+        saved: bool,
+    },
+    SecurityOverview {
+        request: u64,
+        overview: Option<SecurityOverview>,
+    },
     Mux {
         pane: PaneId,
         epoch: u64,
@@ -813,6 +1056,18 @@ pub enum Event {
     RdpMetrics {
         pane: PaneId,
         reading: rdp::metrics::Reading,
+    },
+    /// Effective policy of this login. Monitor Ready is independent of text availability.
+    RdpTextAccess {
+        pane: PaneId,
+        policy: rdp::clipboard::Policy,
+        ready: bool,
+    },
+    /// Confirmed access for the current desktop of this pane, not a stored grant.
+    /// A channel restarting its handshake withdraws the indication with `None`.
+    RdpDriveAccess {
+        pane: PaneId,
+        access: Option<rdp::DriveAccess>,
     },
     /// What the drive channel of one profile's session actually did. The store's
     /// grant says what would be redirected; this says whether the server
@@ -977,6 +1232,14 @@ pub enum Event {
         request: u64,
         message: String,
     },
+    /// Protected names and aggregate counts. A failed read is not an empty profile.
+    Drafts(Option<DraftInventory>),
+    DraftRecovered(bool),
+    /// A complete SSH list or a read failure. Only a revoke has an outcome.
+    SshPins {
+        rows: Option<Vec<pins::Pin>>,
+        revoked: Option<bool>,
+    },
     /// Record of every pinned RDP certificate, one row per pin as
     /// [`pins::parse`] reads it. `None` means the store exists but could not be
     /// read: the window shows that instead of an empty list, because "no pins"
@@ -991,6 +1254,20 @@ pub enum Event {
         request: u64,
         profile: String,
         root: Option<PathBuf>,
+        error: Option<String>,
+    },
+    /// A confirmed read-only folder is distinct from a normal writable share.
+    RdpReadOnlyFolder {
+        request: u64,
+        profile: String,
+        root: PathBuf,
+        error: Option<String>,
+    },
+    /// The persisted permission is for a single file, even if it is now missing.
+    RdpFileShare {
+        request: u64,
+        profile: String,
+        path: PathBuf,
         error: Option<String>,
     },
     /// No authoritative value could be read, even after an attempted change.
@@ -1048,6 +1325,8 @@ impl fmt::Debug for Command {
             Self::OpenLocal { .. } => "OpenLocal",
             Self::Connect { .. } => "Connect",
             Self::ConnectChecked { .. } => "ConnectChecked",
+            Self::ConnectPrintOnce { .. } => "ConnectPrintOnce",
+            Self::ConnectSoundOnce { .. } => "ConnectSoundOnce",
             Self::ConnectAgent { .. } => "ConnectAgent",
             Self::ConnectInteractive { .. } => "ConnectInteractive",
             Self::AnswerInteractive { .. } => "AnswerInteractive",
@@ -1056,6 +1335,8 @@ impl fmt::Debug for Command {
             Self::AnswerPassword { .. } => "AnswerPassword",
             Self::AnswerKeyFile { .. } => "AnswerKeyFile",
             Self::RdpInput { .. } => "RdpInput",
+            Self::StopRdpText { .. } => "StopRdpText",
+            Self::StopRdpDrive { .. } => "StopRdpDrive",
             Self::RdpResize { .. } => "RdpResize",
             Self::Mux { .. } => "Mux",
             Self::Input { .. } => "Input",
@@ -1077,10 +1358,19 @@ impl fmt::Debug for Command {
             Self::Chmod { .. } => "Chmod",
             Self::CompareDirs { .. } => "CompareDirs",
             Self::SyncLocal { .. } => "SyncLocal",
+            Self::ReadSecurityOverview { .. } => "ReadSecurityOverview",
+            Self::RevokeRdpDrives { .. } => "RevokeRdpDrives",
+            Self::RevokeRdpText { .. } => "RevokeRdpText",
+            Self::ListDrafts => "ListDrafts",
+            Self::RecoverDraft { .. } => "RecoverDraft",
+            Self::ListSshPins => "ListSshPins",
+            Self::ForgetSshPin(_) => "ForgetSshPin",
             Self::ListRdpPins => "ListRdpPins",
             Self::ForgetRdpPin { .. } => "ForgetRdpPin",
             Self::RdpShareStatus { .. } => "RdpShareStatus",
             Self::SetRdpShare { .. } => "SetRdpShare",
+            Self::SetRdpReadOnlyFolder { .. } => "SetRdpReadOnlyFolder",
+            Self::SetRdpFile { .. } => "SetRdpFile",
             Self::ClearRdpShare { .. } => "ClearRdpShare",
         })
     }
@@ -1104,6 +1394,8 @@ impl fmt::Debug for Event {
             Self::RdpScreen { .. } => "RdpScreen",
             Self::RdpMessage { .. } => "RdpMessage",
             Self::RdpMetrics { .. } => "RdpMetrics",
+            Self::RdpTextAccess { .. } => "RdpTextAccess",
+            Self::RdpDriveAccess { .. } => "RdpDriveAccess",
             Self::RdpDrive { .. } => "RdpDrive",
             Self::Mux { .. } => "Mux",
             Self::Bytes { .. } => "Bytes",
@@ -1125,9 +1417,17 @@ impl fmt::Debug for Event {
             Self::CompareFailed { .. } => "CompareFailed",
             Self::Synced { .. } => "Synced",
             Self::SyncFailed { .. } => "SyncFailed",
+            Self::SecurityOverview { .. } => "SecurityOverview",
+            Self::RdpDrivesRevoked { .. } => "RdpDrivesRevoked",
+            Self::RdpTextRevoked { .. } => "RdpTextRevoked",
+            Self::Drafts(_) => "Drafts",
+            Self::DraftRecovered(_) => "DraftRecovered",
+            Self::SshPins { .. } => "SshPins",
             Self::RdpPins(_) => "RdpPins",
             Self::RdpPinsTooLarge => "RdpPinsTooLarge",
             Self::RdpShare { .. } => "RdpShare",
+            Self::RdpReadOnlyFolder { .. } => "RdpReadOnlyFolder",
+            Self::RdpFileShare { .. } => "RdpFileShare",
             Self::RdpShareUnavailable { .. } => "RdpShareUnavailable",
         })
     }

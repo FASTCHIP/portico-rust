@@ -1,7 +1,7 @@
 //! Progress-34 stand: the RDP worker itself must reconnect after the server drops
 //! the link, without the driver issuing a second Connect.
 //!
-//! Driven by an external loopback test harness, which
+//! Driven by `artifacts/audit-team-20261212/runs/stand/reconnect_stand.py`, which
 //! owns the disposable FreeRDP peer and a loopback relay, drops the relay once the
 //! first session has taken a keystroke, and then checks the peer's own log: two
 //! logins, one keystroke per session, and no replay of the keystroke that was

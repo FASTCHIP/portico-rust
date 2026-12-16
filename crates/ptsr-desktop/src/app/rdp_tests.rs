@@ -89,6 +89,185 @@ fn assert_no_input(cmd: &Receiver<Command>, expected: PaneId) {
 }
 
 #[test]
+fn rdp_sound_once_never_follows_a_changed_target_or_cancel() {
+    use super::tests::click_text;
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = Language::En;
+    app.ws.pick("rdp");
+    for (time, cancel) in [(0.4, true), (1.5, false)] {
+        let first = frame(&mut app, &ctx, time - 0.2, vec![]);
+        assert!(has_text(&first, "RDP: check sound"));
+        click_text(&mut app, &ctx, time, "RDP: check sound");
+        frame(&mut app, &ctx, time + 0.1, vec![]);
+        let shown = frame(&mut app, &ctx, time + 0.2, vec![]);
+        assert!(has_text(&shown, "qa@fixture.invalid:3389"));
+        assert!(has_text(&shown, "No playback"));
+        if !cancel {
+            app.ws.snapshot.profiles[1].port += 1;
+        }
+        let action = if cancel {
+            "Cancel"
+        } else {
+            "Allow for this login"
+        };
+        click_text(&mut app, &ctx, time + 0.5, action);
+        assert!(app.dialog.is_none() && app.ws.tabs.is_empty());
+        assert!(cmd.try_recv().is_err());
+    }
+    click_text(&mut app, &ctx, 2.5, "▷ Connect");
+    assert!(
+        matches!(cmd.try_recv(), Ok(Command::ConnectChecked { target, .. }) if target.port == 3390)
+    );
+}
+
+#[test]
+fn rdp_sound_once_is_bound_to_the_pane_and_not_its_retry() {
+    use super::tests::click_text;
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = Language::En;
+    app.ws.pick("rdp");
+    click_text(&mut app, &ctx, 0.4, "RDP: check sound");
+    frame(&mut app, &ctx, 0.5, vec![]);
+    click_text(&mut app, &ctx, 0.9, "Allow for this login");
+    let Command::ConnectSoundOnce { pane, mut feed, .. } = cmd.try_recv().unwrap() else {
+        panic!()
+    };
+    let stage = |stage| {
+        tx.send(Event::State {
+            pane,
+            stage,
+            message: String::new(),
+        })
+        .unwrap()
+    };
+    stage(Stage::Connecting);
+    stage(Stage::Connected);
+    assert!(has_text(
+        &frame(&mut app, &ctx, 1.0, vec![]),
+        "Sound: waiting for PCM"
+    ));
+    assert!(feed.add(2, 32768, 400));
+    app.ws.connect();
+    assert_ne!(app.ws.active, Some(pane));
+    assert!(!has_text(&frame(&mut app, &ctx, 1.1, vec![]), "Sound:"));
+    app.ws.set_active(Some(pane));
+    assert!(has_text(
+        &frame(&mut app, &ctx, 1.2, vec![]),
+        "peaks L/R: 32768/400"
+    ));
+    stage(Stage::Connecting);
+    stage(Stage::Connected);
+    assert!(feed.add(1, 0, 2000));
+    assert!(!has_text(&frame(&mut app, &ctx, 1.3, vec![]), "Sound:"));
+}
+
+#[test]
+fn rdp_print_once_requires_fresh_consent_for_the_displayed_destination() {
+    use super::tests::click_text;
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = Language::En;
+    app.ws.pick("rdp");
+    let first = frame(&mut app, &ctx, 0.1, vec![]);
+    assert!(has_text(&first, "RDP: receive print job"));
+    click_text(&mut app, &ctx, 0.5, "RDP: receive print job");
+    frame(&mut app, &ctx, 0.6, vec![]);
+    let shown = frame(&mut app, &ctx, 0.7, vec![]);
+    assert!(has_text(&shown, "qa@fixture.invalid:3389"));
+    assert!(has_text(&shown, "1 MiB"));
+    click_text(&mut app, &ctx, 1.0, "Cancel");
+    assert!(app.dialog.is_none());
+    click_text(&mut app, &ctx, 1.4, "RDP: receive print job");
+    frame(&mut app, &ctx, 1.5, vec![]);
+    app.ws.snapshot.profiles[1].port += 1;
+    click_text(&mut app, &ctx, 1.9, "Allow for this login");
+    assert!(app.ws.tabs.is_empty());
+    assert!(cmd.try_recv().is_err());
+    click_text(&mut app, &ctx, 2.4, "▷ Connect");
+    assert!(
+        matches!(cmd.try_recv(), Ok(Command::ConnectChecked { target, .. }) if target.port == 3390)
+    );
+}
+
+#[test]
+fn rdp_print_once_discard_is_local_to_the_approved_pane() {
+    use super::tests::click_text;
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = Language::En;
+    app.ws.pick("rdp");
+    click_text(&mut app, &ctx, 0.4, "RDP: receive print job");
+    frame(&mut app, &ctx, 0.5, vec![]);
+    click_text(&mut app, &ctx, 0.9, "Allow for this login");
+    let Command::ConnectPrintOnce { pane, job, .. } = cmd.try_recv().unwrap() else {
+        panic!()
+    };
+    app.ws.connect();
+    assert_ne!(app.ws.active, Some(pane));
+    job.try_send(vec![1, 0, 2]).unwrap();
+    assert!(!has_text(&frame(&mut app, &ctx, 1.0, vec![]), "Print job:"));
+    app.ws.set_active(Some(pane));
+    assert!(has_text(
+        &frame(&mut app, &ctx, 1.1, vec![]),
+        "Print job: 3 bytes"
+    ));
+    click_text(&mut app, &ctx, 1.5, "Discard job");
+    assert!(!has_text(&frame(&mut app, &ctx, 1.6, vec![]), "Print job:"));
+    assert!(job.try_send(vec![4]).is_err());
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn rdp_retry_prompt_survives_transport_loss_but_not_cancel() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    let state = |stage, text: &str| {
+        tx.send(Event::State {
+            pane,
+            stage,
+            message: text.into(),
+        })
+        .unwrap();
+    };
+    let question = || {
+        tx.send(Event::Password {
+            pane,
+            label: "QA retry".into(),
+        })
+        .unwrap();
+    };
+    state(Stage::Connected, "QA attached");
+    state(Stage::Authenticating, "unexpected");
+    question();
+    let live = frame(&mut app, &ctx, 0.1, vec![]);
+    assert!(has_text(&live, "QA attached"));
+    assert!(app.ws.challenges.is_empty());
+
+    state(Stage::Connecting, "QA reconnect");
+    let pause = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&pause, "QA reconnect"));
+    assert!(!has_text(&pause, "QA attached"));
+    state(Stage::Authenticating, "");
+    question();
+    question();
+    frame(&mut app, &ctx, 0.3, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.4, vec![]);
+    assert_eq!(app.ws.challenges.len(), 1);
+    assert!(has_text(&prompt, "QA retry"));
+    click_at(&mut app, &ctx, 0.6, label(&prompt, "Отмена"));
+    assert!(matches!(cmd.try_recv(), Ok(Command::Close(id)) if id == pane));
+    state(Stage::Connecting, "late");
+    state(Stage::Authenticating, "late");
+    question();
+    state(Stage::Connected, "late");
+    let closed = frame(&mut app, &ctx, 0.7, vec![]);
+    assert_eq!(app.ws.tab(pane).unwrap().stage, Stage::Closed);
+    assert!(app.ws.challenges.is_empty());
+    assert!(!has_text(&closed, "QA retry"));
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
 fn rdp_home_trust_and_one_time_password_have_separate_safe_actions() {
     let (mut app, ctx, tx, cmd) = fixture_rdp();
     let home = frame(&mut app, &ctx, 0.1, vec![]);
@@ -605,11 +784,64 @@ fn rdp_profile_form_selects_default_port_and_saves_book_credentials_without_conn
     let menu = frame(&mut app, &ctx, 2.1, vec![]);
     click_at(&mut app, &ctx, 2.2, label(&menu, "1920 × 1080"));
     let out = frame(&mut app, &ctx, 2.3, vec![]);
-    click_at(&mut app, &ctx, 2.4, label(&out, "Save"));
+    click_at(
+        &mut app,
+        &ctx,
+        2.4,
+        label(&out, "Request two virtual monitors side by side"),
+    );
+    let out = frame(&mut app, &ctx, 2.5, vec![]);
+    assert!(has_text(
+        &out,
+        "Request: 2 × (1024 × 768), fixed desktop 2048 × 768"
+    ));
+    click_at(&mut app, &ctx, 2.6, label(&out, "Save"));
     assert!(
         matches!(cmd.try_recv().unwrap(), Command::SaveProfile { draft, password: ptsr_model::PasswordChange::FromAccount(id) }
-        if draft.resolution.size()==(1920,1080) && id == "rdp-book" && draft.protocol == Protocol::Rdp && draft.port == 3389
+        if draft.rdp_options.dual_monitor && draft.resolution.size()==(1920,1080) && id == "rdp-book" && draft.protocol == Protocol::Rdp && draft.port == 3389
         && draft.host == "fixture.invalid" && draft.username == "qa-book" && draft.name == "New RDP fixture")
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn rdp_link_presets_preview_all_effects_without_overwriting_manual_choices() {
+    use super::tests::click_text;
+    let (mut app, ctx, _events, cmd) = fixture_rdp();
+    let p = app.ws.snapshot.profiles.last().unwrap().clone();
+    let old = p.rdp_options;
+    app.dialog = Some(Dialog::Profile(ProfileForm::new(Some(p), String::new())));
+    frame(&mut app, &ctx, 0.1, vec![]);
+    click_text(&mut app, &ctx, 0.5, "Взаимодействие");
+    let manual = [true, false, false, true, true, false];
+    let mut time = 0.6;
+    for (mode, expected) in [
+        ("Экономный", [false; 6]),
+        ("Локальная сеть", [true; 6]),
+        ("Вручную", manual),
+    ] {
+        time += 0.4;
+        click_text(&mut app, &ctx, time, mode);
+        let out = frame(&mut app, &ctx, time + 0.05, vec![]);
+        for (name, value) in [
+            "Фон рабочего стола",
+            "Содержимое окна при перетаскивании",
+            "Анимация меню",
+            "Визуальные стили",
+            "Сглаживание шрифтов",
+            "Композиция рабочего стола",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let flag = node(&out, name).unwrap().1;
+            assert_eq!(flag.toggled(), Some(value.into()), "{mode}: {name}");
+            assert_eq!(flag.is_disabled(), mode != "Вручную");
+        }
+    }
+    click_text(&mut app, &ctx, time + 0.4, "Сохранить");
+    assert!(
+        matches!(cmd.try_recv(), Ok(Command::SaveProfile {draft, ..}) if draft.rdp_options == old)
     );
     assert!(cmd.try_recv().is_err());
 }
@@ -888,6 +1120,673 @@ fn the_caption_never_turns_an_unmeasured_value_into_zero() {
 }
 
 #[test]
+fn rdp_retry_drops_old_picture_and_reading_before_new_screen() {
+    use ptsr_model::rdp::metrics::Reading;
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    let state = |stage| {
+        tx.send(Event::State {
+            pane,
+            stage,
+            message: String::new(),
+        })
+        .unwrap();
+    };
+    let publish = |red| {
+        let screen = Screen::default();
+        assert!(screen.update(640, 360, &[red, 8, 7, 255].repeat(640 * 360)));
+        tx.send(Event::RdpScreen { pane, screen }).unwrap();
+    };
+    state(Stage::Connected);
+    publish(9);
+    tx.send(Event::RdpMetrics {
+        pane,
+        reading: Reading {
+            fps: Some(5.0),
+            latency_ms: Some(334),
+            frames: 23,
+        },
+    })
+    .unwrap();
+    let old = frame(&mut app, &ctx, 0.1, vec![]);
+    assert!(has_text(&old, "5.0 кадра/с · ввод → кадр 334 мс"));
+
+    // Connected and RdpScreen are separate events. A paint may split them.
+    state(Stage::Connecting);
+    state(Stage::Connected);
+    let gap = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(!has_text(&gap, "334 мс"));
+    assert!(!has_text(&gap, "5.0 кадра/с"));
+    assert!(has_text(&gap, "Ожидание изображения…"));
+    publish(20);
+    let fresh = frame(&mut app, &ctx, 0.3, vec![]);
+    assert!(has_text(&fresh, "Задержка и кадры: не измерено"));
+}
+
+#[test]
+fn stop_rdp_drive_waits_for_the_worker_and_targets_one_pane() {
+    use ptsr_model::rdp::DriveAccess::{ReadOnlyFolder, SingleFile, WritableFolder};
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    let mut ids = Vec::new();
+    for access in [ReadOnlyFolder, SingleFile, WritableFolder] {
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        ids.push(pane);
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap();
+        tx.send(Event::RdpDriveAccess {
+            pane,
+            access: Some(access),
+        })
+        .unwrap();
+    }
+    let stop = "Отключить P:";
+    for (i, &pane) in ids.iter().enumerate().rev() {
+        app.ws.focus(pane);
+        let t = (ids.len() - i) as f64;
+        let pos = label(&frame(&mut app, &ctx, t, vec![]), stop);
+        cmd.try_iter().for_each(drop);
+        click_at(&mut app, &ctx, t + 0.3, pos);
+        let sent: Vec<_> = cmd.try_iter().collect();
+        assert!(matches!(sent.as_slice(), [Command::StopRdpDrive { pane: id }] if *id == pane));
+        assert!(has_text(&frame(&mut app, &ctx, t + 0.5, vec![]), stop));
+        tx.send(Event::RdpDriveAccess { pane, access: None })
+            .unwrap();
+        assert!(!has_text(&frame(&mut app, &ctx, t + 0.7, vec![]), stop));
+    }
+}
+
+#[test]
+fn stop_rdp_text_waits_for_the_worker_and_targets_one_pane() {
+    use ptsr_model::rdp::clipboard::Policy;
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    let both = Policy {
+        to_remote: true,
+        to_local: true,
+    };
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        ids.push(pane);
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap();
+        tx.send(Event::RdpTextAccess {
+            pane,
+            policy: both,
+            ready: true,
+        })
+        .unwrap();
+    }
+    let out = frame(&mut app, &ctx, 0.1, vec![]);
+    assert!(has_text(&out, "Буфер сейчас: оба направления"));
+    let stop = "Остановить обмен текстом";
+    let pos = label(&out, stop);
+    cmd.try_iter().for_each(drop);
+    click_at(&mut app, &ctx, 0.4, pos);
+    let stops: Vec<_> = cmd
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            Command::StopRdpText { pane } => Some(pane),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops, [ids[1]]);
+    assert!(has_text(
+        &frame(&mut app, &ctx, 0.6, vec![]),
+        "Буфер сейчас: оба направления"
+    ));
+    tx.send(Event::RdpTextAccess {
+        pane: ids[1],
+        policy: Policy::default(),
+        ready: false,
+    })
+    .unwrap();
+    let off = frame(&mut app, &ctx, 0.8, vec![]);
+    assert!(has_text(&off, "Буфер сейчас: выключен") && !has_text(&off, stop));
+    app.ws.focus(ids[0]);
+    let other = frame(&mut app, &ctx, 1.0, vec![]);
+    assert!(has_text(&other, "Буфер сейчас: оба направления") && has_text(&other, stop));
+}
+
+#[test]
+fn stop_rdp_text_busy_leaves_the_live_status_and_button() {
+    use ptsr_model::command_queue;
+    let (source, ctx, _events, _cmd) = fixture_rdp();
+    let (tx, queue) = command_queue::channel(1);
+    let (_events, rx) = std::sync::mpsc::channel();
+    let mut app = PtsrApp::new(tx, rx);
+    app.ws.event(Event::Snapshot(source.ws.snapshot.clone()));
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    let _ = queue.recv();
+    app.ws.event(Event::State {
+        pane,
+        stage: Stage::Connected,
+        message: String::new(),
+    });
+    app.ws.event(Event::RdpScreen {
+        pane,
+        screen: Screen::default(),
+    });
+    app.ws.event(Event::RdpTextAccess {
+        pane,
+        policy: ptsr_model::rdp::clipboard::Policy {
+            to_local: true,
+            to_remote: false,
+        },
+        ready: false,
+    });
+    let stop = "Остановить обмен текстом";
+    let pos = label(&frame(&mut app, &ctx, 0.1, vec![]), stop);
+    let _ = app.ws.send(Command::AddFolder("busy".into()));
+    app.ws.notice.clear();
+    click_at(&mut app, &ctx, 0.4, pos);
+    assert!(app.ws.notice.contains("Служба занята"));
+    let out = frame(&mut app, &ctx, 0.6, vec![]);
+    assert!(has_text(&out, stop) && has_text(&out, "Буфер сейчас: ожидание канала"));
+    app.ws.event(Event::RdpDriveAccess {
+        pane,
+        access: Some(ptsr_model::rdp::DriveAccess::SingleFile),
+    });
+    let stop = "Отключить P:";
+    let pos = label(&frame(&mut app, &ctx, 0.9, vec![]), stop);
+    app.ws.notice.clear();
+    click_at(&mut app, &ctx, 1.2, pos);
+    assert!(app.ws.notice.contains("Служба занята"));
+    let out = frame(&mut app, &ctx, 1.4, vec![]);
+    assert!(has_text(&out, stop) && has_text(&out, "Сейчас P: один файл, только чтение"));
+}
+
+#[test]
+fn live_text_access_follows_each_screen_not_the_saved_profile() {
+    use ptsr_model::rdp::clipboard::Policy;
+    let (mut app, ctx, tx, _cmd) = fixture_rdp();
+    let state = |pane, stage| {
+        tx.send(Event::State {
+            pane,
+            stage,
+            message: String::new(),
+        })
+        .unwrap()
+    };
+    let screen = |pane| {
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap()
+    };
+    let access = |pane, policy, ready| {
+        tx.send(Event::RdpTextAccess {
+            pane,
+            policy,
+            ready,
+        })
+        .unwrap()
+    };
+    let both = Policy {
+        to_remote: true,
+        to_local: true,
+    };
+    let one = Policy {
+        to_remote: false,
+        to_local: true,
+    };
+    let check = |app: &mut PtsrApp, time, expected: &[&str]| {
+        let out = frame(app, &ctx, time, vec![]);
+        let text = inspect(&out).0;
+        let labels: Vec<_> = text
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .filter(|s| s.starts_with("Буфер сейчас:"))
+            .collect();
+        assert_eq!(labels, expected);
+    };
+    app.ws
+        .snapshot
+        .profiles
+        .last_mut()
+        .unwrap()
+        .rdp_options
+        .clipboard = both;
+    app.pick_profile("rdp", true);
+    let a = app.ws.active.unwrap();
+    state(a, Stage::Connected);
+    screen(a);
+    access(a, both, true);
+    let mut snapshot = app.ws.snapshot.clone();
+    snapshot.profiles.last_mut().unwrap().rdp_options.clipboard = one;
+    tx.send(Event::Snapshot(snapshot)).unwrap();
+    check(&mut app, 0.1, &["Буфер сейчас: оба направления"]);
+    app.pick_profile("rdp", true);
+    let b = app.ws.active.unwrap();
+    assert_ne!(a, b);
+    state(b, Stage::Connected);
+    screen(b);
+    access(b, one, false);
+    check(&mut app, 0.2, &["Буфер сейчас: ожидание канала"]);
+    access(b, one, true);
+    check(&mut app, 0.3, &["Буфер сейчас: только из сеанса"]);
+    app.ws.focus(a);
+    check(&mut app, 0.4, &["Буфер сейчас: оба направления"]);
+    state(a, Stage::Connecting);
+    state(a, Stage::Connected);
+    access(a, both, true);
+    check(&mut app, 0.5, &[]);
+    screen(a);
+    access(a, Policy::default(), false);
+    check(&mut app, 0.6, &["Буфер сейчас: выключен"]);
+    app.ws.focus(b);
+    check(&mut app, 0.7, &["Буфер сейчас: только из сеанса"]);
+}
+
+#[test]
+fn center_stop_drives_freezes_panes_and_modes_and_counts_only_acks() {
+    use super::tests::click_text;
+    use ptsr_model::rdp::DriveAccess::{ReadOnlyFolder, SingleFile, WritableFolder};
+    let (mut app, ctx, tx, commands) = fixture_rdp();
+    let drive = |pane, access| tx.send(Event::RdpDriveAccess { pane, access }).unwrap();
+    let [a, b, c] = [Some(WritableFolder), Some(ReadOnlyFolder), None].map(|access| {
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap();
+        drive(pane, access);
+        pane
+    });
+    open_empty_security_overview(&mut app, &ctx, &tx, &commands);
+    let stop = "Отключить P: во всех панелях…";
+    let confirm = "Подтвердить отключение P:";
+    let counts = "Папка с записью: 1 · Только чтение: 1 · Один файл: 0";
+    click_text(&mut app, &ctx, 1., stop);
+    let preview = frame(&mut app, &ctx, 1.1, vec![]);
+    label(&preview, "Панелей для отключения: 2");
+    label(&preview, counts);
+    click_text(&mut app, &ctx, 1.4, "Отмена");
+    assert_no_overview_requests(&commands);
+    for (i, mode) in [ReadOnlyFolder, WritableFolder].into_iter().enumerate() {
+        let t = 2. + i as f64;
+        click_text(&mut app, &ctx, t, stop);
+        let pos = label(&frame(&mut app, &ctx, t + 0.1, vec![]), confirm);
+        if i == 0 {
+            drive(b, None);
+            drive(c, Some(mode));
+        } else {
+            drive(a, Some(ReadOnlyFolder));
+            drive(c, Some(mode));
+        }
+        click_at(&mut app, &ctx, t + 0.4, pos);
+        let changed = frame(&mut app, &ctx, t + 0.5, vec![]);
+        label(&changed, counts);
+        label(
+            &changed,
+            "Панели или права изменились. Проверьте список заново.",
+        );
+        assert_no_overview_requests(&commands);
+        click_text(&mut app, &ctx, t + 0.8, "Отмена");
+    }
+    drive(c, Some(SingleFile));
+    click_text(&mut app, &ctx, 4.2, stop);
+    app.ws.tabs.swap(0, 2);
+    click_text(&mut app, &ctx, 4.6, confirm);
+    let sent: Vec<_> = commands.try_iter().collect();
+    assert!(
+        matches!(&sent[..],[Command::StopRdpDrive{pane:x},Command::StopRdpDrive{pane:y}] if (*x,*y)==(a,c))
+    );
+    label(
+        &frame(&mut app, &ctx, 4.9, vec![]),
+        "Папка с записью: 0 · Только чтение: 1 · Один файл: 1",
+    );
+    drive(c, None);
+    label(
+        &frame(&mut app, &ctx, 5.2, vec![]),
+        "Папка с записью: 0 · Только чтение: 1 · Один файл: 0",
+    );
+    drive(a, None);
+    let done = frame(&mut app, &ctx, 5.5, vec![]);
+    label(
+        &done,
+        "Папка с записью: 0 · Только чтение: 0 · Один файл: 0",
+    );
+    assert!(!has_text(&done, stop));
+    assert_no_overview_requests(&commands);
+}
+
+#[test]
+fn center_stop_drives_partial_queue_does_not_clear_access() {
+    use super::tests::click_text;
+    use ptsr_model::command_queue::{Delivery, channel};
+    let (source, ctx, _events, _cmd) = fixture_rdp();
+    let (tx, queue) = channel(1);
+    let (_events, rx) = std::sync::mpsc::channel();
+    let mut app = PtsrApp::new(tx, rx);
+    app.ws.event(Event::Snapshot(source.ws.snapshot.clone()));
+    let [a, _b] = std::array::from_fn(|_| {
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        assert!(matches!(
+            queue.recv(),
+            Delivery::Command(Command::ConnectChecked { .. })
+        ));
+        app.ws.event(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        });
+        app.ws.event(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        });
+        app.ws.event(Event::RdpDriveAccess {
+            pane,
+            access: Some(ptsr_model::rdp::DriveAccess::WritableFolder),
+        });
+        pane
+    });
+    frame(&mut app, &ctx, 0.1, vec![]);
+    click_text(&mut app, &ctx, 0.5, "Безопасность…");
+    for i in 0..2 {
+        let t = 1. + i as f64;
+        click_text(&mut app, &ctx, t, "Отключить P: во всех панелях…");
+        click_text(&mut app, &ctx, t + 0.4, "Подтвердить отключение P:");
+        let out = frame(&mut app, &ctx, t + 0.6, vec![]);
+        label(&out, "Папка с записью: 2 · Только чтение: 0 · Один файл: 0");
+        label(
+            &out,
+            &format!("Не отправлено: {}. Проверьте доступ и повторите.", 2 - i),
+        );
+        if i == 0 {
+            assert!(matches!(
+                queue.recv(),
+                Delivery::Command(Command::ReadSecurityOverview { .. })
+            ));
+        } else {
+            assert!(
+                matches!(queue.recv(),Delivery::Command(Command::StopRdpDrive{pane}) if pane==a)
+            );
+        }
+    }
+    app.ws.event(Event::RdpDriveAccess {
+        pane: a,
+        access: None,
+    });
+    label(
+        &frame(&mut app, &ctx, 3., vec![]),
+        "Папка с записью: 1 · Только чтение: 0 · Один файл: 0",
+    );
+}
+
+#[test]
+fn security_counts_live_panes_even_when_the_saved_profile_is_the_same() {
+    use ptsr_model::rdp::DriveAccess::{ReadOnlyFolder, SingleFile, WritableFolder};
+    let (mut app, ctx, tx, commands) = fixture_rdp();
+    let drive = |pane, access| tx.send(Event::RdpDriveAccess { pane, access }).unwrap();
+    let screen = |pane| {
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap()
+    };
+    let state = |pane, stage| {
+        tx.send(Event::State {
+            pane,
+            stage,
+            message: String::new(),
+        })
+        .unwrap()
+    };
+    let [a, b, c] = [WritableFolder, ReadOnlyFolder, SingleFile].map(|mode| {
+        app.pick_profile("rdp", true);
+        let id = app.ws.active.unwrap();
+        state(id, Stage::Connected);
+        drive(id, Some(mode)); // No screen yet: this must not be latched.
+        id
+    });
+    assert!(a != b && b != c && c != a);
+    app.ws.focus(a);
+    open_empty_security_overview(&mut app, &ctx, &tx, &commands);
+    let mut time = 0.7;
+    let mut check = |app: &mut PtsrApp, w, ro, f| {
+        time += 0.1;
+        let out = frame(app, &ctx, time, vec![]);
+        label(&out, "Папки с записью: 0");
+        label(
+            &out,
+            &format!("Папка с записью: {w} · Только чтение: {ro} · Один файл: {f}"),
+        );
+        assert_no_overview_requests(&commands);
+    };
+    check(&mut app, 0, 0, 0);
+    screen(a);
+    check(&mut app, 0, 0, 0);
+    drive(a, Some(WritableFolder));
+    check(&mut app, 1, 0, 0);
+    screen(b);
+    drive(b, Some(ReadOnlyFolder));
+    check(&mut app, 1, 1, 0);
+    screen(c);
+    drive(c, Some(SingleFile));
+    check(&mut app, 1, 1, 1);
+    drive(c, Some(SingleFile));
+    app.ws.focus(b);
+    check(&mut app, 1, 1, 1);
+    drive(a, None);
+    check(&mut app, 0, 1, 1);
+    app.ws.close(b);
+    check(&mut app, 0, 0, 1);
+    drive(a, Some(SingleFile));
+    check(&mut app, 0, 0, 2);
+    state(c, Stage::Closed);
+    check(&mut app, 0, 0, 1);
+    app.ws.close(a);
+    check(&mut app, 0, 0, 0);
+}
+
+fn open_empty_security_overview(
+    app: &mut PtsrApp,
+    ctx: &egui::Context,
+    tx: &Sender<Event>,
+    commands: &Receiver<Command>,
+) {
+    frame(app, ctx, 0.1, vec![]);
+    super::tests::click_text(app, ctx, 0.5, "Безопасность…");
+    let requests: Vec<_> = commands
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            Command::ReadSecurityOverview { request } => Some(request),
+            _ => None,
+        })
+        .collect();
+    let [request] = requests[..] else {
+        panic!("expected one overview")
+    };
+    tx.send(Event::SecurityOverview {
+        request,
+        overview: Some(ptsr_model::SecurityOverview {
+            ssh_pins: 0,
+            rdp_pins: 0,
+            drives: Default::default(),
+            to_remote: 0,
+            to_local: 0,
+            drafts_used: Some(0),
+        }),
+    })
+    .unwrap();
+    frame(app, ctx, 0.6, vec![]);
+}
+
+fn assert_no_overview_requests(commands: &Receiver<Command>) {
+    assert!(commands.try_iter().all(|cmd| matches!(
+        cmd,
+        Command::Close(_) | Command::SaveLayout { .. } | Command::RdpResize { .. }
+    )));
+}
+
+#[test]
+fn security_counts_text_directions_and_waiting_per_connected_pane() {
+    use ptsr_model::rdp::clipboard::Policy;
+    let (mut app, ctx, tx, commands) = fixture_rdp();
+    let text = |pane, to_remote, to_local, ready| {
+        tx.send(Event::RdpTextAccess {
+            pane,
+            policy: Policy {
+                to_remote,
+                to_local,
+            },
+            ready,
+        })
+        .unwrap();
+    };
+    let [a, b, c] = std::array::from_fn(|_| {
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        text(pane, true, true, true); // No screen yet.
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap();
+        pane
+    });
+    app.ws.focus(a);
+    open_empty_security_overview(&mut app, &ctx, &tx, &commands);
+    let mut time = 0.7;
+    let mut check = |app: &mut PtsrApp, send, receive, waiting| {
+        time += 0.1;
+        let out = frame(app, &ctx, time, vec![]);
+        label(&out, "На сервер: 0");
+        label(&out, "С сервера: 0");
+        label(
+            &out,
+            &format!("На сервер: {send} · С сервера: {receive} · Ожидают канала: {waiting}"),
+        );
+        assert_no_overview_requests(&commands);
+    };
+    check(&mut app, 0, 0, 0);
+    text(a, true, true, true);
+    text(b, true, false, true);
+    text(c, false, true, false);
+    check(&mut app, 2, 1, 1);
+    text(a, true, true, true);
+    check(&mut app, 2, 1, 1);
+    app.ws.focus(b);
+    check(&mut app, 2, 1, 1);
+    text(a, true, true, false);
+    check(&mut app, 1, 0, 2);
+    text(a, false, false, false);
+    check(&mut app, 1, 0, 1);
+    text(c, false, true, true);
+    check(&mut app, 1, 1, 0);
+    app.ws.close(b);
+    check(&mut app, 0, 1, 0);
+    tx.send(Event::State {
+        pane: c,
+        stage: Stage::Closed,
+        message: String::new(),
+    })
+    .unwrap();
+    check(&mut app, 0, 0, 0);
+}
+
+#[test]
+fn live_drive_access_belongs_to_one_desktop_not_its_profile_or_message() {
+    use ptsr_model::rdp::DriveAccess::{ReadOnlyFolder, SingleFile, WritableFolder};
+    let (mut app, ctx, tx, _cmd) = fixture_rdp();
+    let state = |pane, stage| {
+        tx.send(Event::State {
+            pane,
+            stage,
+            message: String::new(),
+        })
+        .unwrap()
+    };
+    let screen = |pane| {
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap()
+    };
+    let drive = |pane, access| tx.send(Event::RdpDriveAccess { pane, access }).unwrap();
+    app.pick_profile("rdp", true);
+    let a = app.ws.active.unwrap();
+    state(a, Stage::Connected);
+    screen(a);
+    drive(a, Some(WritableFolder));
+    tx.send(Event::RdpMessage {
+        pane: a,
+        message: "Display Control".into(),
+    })
+    .unwrap();
+    let rw = "Сейчас P: папка, чтение и запись";
+    let ro = "Сейчас P: папка, только чтение";
+    let file = "Сейчас P: один файл, только чтение";
+    let first = frame(&mut app, &ctx, 0.1, vec![]);
+    assert!(has_text(&first, rw) && has_text(&first, "Display Control"));
+    app.pick_profile("rdp", true);
+    let b = app.ws.active.unwrap();
+    assert_ne!(a, b);
+    state(b, Stage::Connected);
+    screen(b);
+    drive(b, Some(SingleFile));
+    let second = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&second, file) && !has_text(&second, rw));
+    app.ws.focus(a);
+    let back = frame(&mut app, &ctx, 0.3, vec![]);
+    assert!(has_text(&back, rw) && !has_text(&back, file));
+    drive(a, None);
+    assert!(!has_text(&frame(&mut app, &ctx, 0.4, vec![]), "Сейчас P:"));
+    drive(a, Some(ReadOnlyFolder));
+    assert!(has_text(&frame(&mut app, &ctx, 0.5, vec![]), ro));
+    state(a, Stage::Connecting);
+    drive(a, Some(WritableFolder));
+    state(a, Stage::Connected);
+    drive(a, Some(WritableFolder));
+    assert!(!has_text(&frame(&mut app, &ctx, 0.6, vec![]), "Сейчас P:"));
+    screen(a);
+    assert!(!has_text(&frame(&mut app, &ctx, 0.7, vec![]), "Сейчас P:"));
+    app.ws.focus(b);
+    assert!(has_text(&frame(&mut app, &ctx, 0.8, vec![]), file));
+}
+
+#[test]
 fn the_pane_shows_measured_rate_and_latency_after_they_are_measured() {
     use ptsr_model::rdp::metrics::Reading;
     let (mut app, ctx, tx, cmd) = fixture_rdp();
@@ -1050,15 +1949,69 @@ fn grant_timeout_shows_unknown_and_refresh_recovers_without_claiming_a_revoke() 
     })
     .unwrap();
     let shot = frame(&mut app, &ctx, 0.8, vec![]);
-    assert!(has_text(&shot, "Диск PCO:"));
+    assert!(has_text(&shot, "Диск P:"));
     assert!(!has_text(&shot, "в другом окне"));
     super::tests::click_text(&mut app, &ctx, 1.0, "Отозвать");
     assert!(app.ws.expire_share(late()));
     let shot = frame(&mut app, &ctx, 1.1, vec![]);
     assert!(has_text(&shot, "Последняя известная папка"));
     assert!(has_text(&shot, "last-fixture"));
-    assert!(!has_text(&shot, "Диск PCO:"));
+    assert!(!has_text(&shot, "Диск P:"));
     assert!(!has_text(&shot, "Состояние канала появится"));
+}
+
+#[test]
+fn read_only_folder_grant_requires_confirmation_before_replacing_access() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    let p = app.ws.snapshot.profiles.last().unwrap().clone();
+    app.dialog = Some(Dialog::Profile(ProfileForm::new(Some(p), String::new())));
+    frame(&mut app, &ctx, 0.1, vec![]);
+    super::tests::click_text(&mut app, &ctx, 0.3, "Локальная папка");
+    cmd.try_iter().for_each(drop);
+    tx.send(Event::RdpShare {
+        request: app.ws.share.pending_id().unwrap(),
+        profile: "rdp".into(),
+        root: Some("previous-folder".into()),
+        error: None,
+    })
+    .unwrap();
+    let shot = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(has_text(&shot, "Папка (только чтение)"));
+    super::tests::click_text(&mut app, &ctx, 0.6, "Папка (только чтение)");
+    let shot = frame(&mut app, &ctx, 0.7, vec![]);
+    assert!(has_text(&shot, "Разрешить только чтение"));
+    super::tests::click_text(&mut app, &ctx, 0.9, "Отменить выбор папки");
+    let shot = frame(&mut app, &ctx, 1.0, vec![]);
+    assert!(has_text(&shot, "previous-folder"));
+    assert!(!has_text(&shot, "Разрешить только чтение"));
+    assert!(cmd.try_iter().next().is_none());
+}
+
+#[test]
+fn single_file_grant_is_explicit_and_cancel_preserves_the_folder() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    let p = app.ws.snapshot.profiles.last().unwrap().clone();
+    app.dialog = Some(Dialog::Profile(ProfileForm::new(Some(p), String::new())));
+    frame(&mut app, &ctx, 0.1, vec![]);
+    super::tests::click_text(&mut app, &ctx, 0.3, "Локальная папка");
+    cmd.try_iter().for_each(drop);
+    tx.send(Event::RdpShare {
+        request: app.ws.share.pending_id().unwrap(),
+        profile: "rdp".into(),
+        root: Some("previous-folder".into()),
+        error: None,
+    })
+    .unwrap();
+    let shot = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(has_text(&shot, "Один файл (только чтение)"));
+    super::tests::click_text(&mut app, &ctx, 0.6, "Один файл (только чтение)");
+    let shot = frame(&mut app, &ctx, 0.7, vec![]);
+    assert!(has_text(&shot, "Разрешить чтение"));
+    super::tests::click_text(&mut app, &ctx, 0.9, "Отменить выбор файла");
+    let shot = frame(&mut app, &ctx, 1.0, vec![]);
+    assert!(has_text(&shot, "previous-folder"));
+    assert!(!has_text(&shot, "Разрешить чтение"));
+    assert!(cmd.try_iter().next().is_none());
 }
 
 #[test]
@@ -1107,6 +2060,8 @@ fn the_grant_page_shows_the_measured_channel_instead_of_the_folder_setting() {
     time += 0.1;
     let shot = frame(&mut app, &ctx, time, vec![]);
     assert!(has_text(&shot, "подтвердил канал диска"));
+    assert!(has_text(&shot, "Диск P:"));
+    assert!(has_text(&shot, "как диск P:"));
     assert!(
         !has_text(&shot, "wait-capabilities"),
         "an older refusal must not survive the next session"
@@ -1195,7 +2150,7 @@ fn the_revoke_button_sends_one_command_for_the_folder_and_a_refusal_keeps_it() {
     );
     assert!(has_text(&shot, "store is read-only"));
     assert!(has_text(&shot, "Без изменений."));
-    assert!(has_text(&shot, "Диск PCO:"));
+    assert!(has_text(&shot, "Диск P:"));
     assert!(!has_text(&shot, "Статус папки неизвестен"));
     // The same button works again, and this time the store takes the revoke.
     time += 0.2;

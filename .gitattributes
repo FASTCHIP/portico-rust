@@ -1,6 +1,6 @@
 *.patch -text
 # Empty context lines in unified diffs consist of a single space.
-tools/patches/ironrdp-sspi-024.patch whitespace=-blank-at-eol
+tools/patches/*.patch whitespace=-blank-at-eol
 *.otf binary
 *.png binary
 *.ico binary
