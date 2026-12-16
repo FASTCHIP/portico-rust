@@ -36,10 +36,10 @@ def import_table(exe):
     assert result and 'kernel32.dll' in result;return sorted(result)
 
 def pkg_rows(args):
-    cmd=[sys.executable,str(args.runner),'cargo','tree','--offline','--locked','-p','portico-app','--target','x86_64-pc-windows-msvc','--edges','normal,build','--prefix','none','--format','{p}'];v=subprocess.run(cmd,cwd=ROOT,capture_output=True,encoding='utf-8',errors='replace',timeout=120,check=True);rows=set()
+    cmd=[sys.executable,str(args.runner),'cargo','tree','--offline','--locked','-p','ptsr-app','--target','x86_64-pc-windows-msvc','--edges','normal,build','--prefix','none','--format','{p}'];v=subprocess.run(cmd,cwd=ROOT,capture_output=True,encoding='utf-8',errors='replace',timeout=120,check=True);rows=set()
     for line in v.stdout.splitlines():
         m=re.match(r'^(\S+) v(\S+)',line);assert m,repr(line);n,ver=m.groups()
-        if not n.startswith('portico-'):rows.add((n,ver))
+        if not n.startswith('ptsr-'):rows.add((n,ver))
     assert rows
     locks={(q['name'],q['version']):q['checksum'] for q in tomllib.loads((ROOT/'Cargo.lock').read_text('utf-8'))['package'] if 'checksum'in q}
     # Path source IDs retain the upstream crate bytes. Verify all local files, not just metadata.
@@ -52,7 +52,7 @@ def pkg_rows(args):
     return rows,locks
 
 def bundled_font_notices(members):
-    root=ROOT/'crates/portico-desktop/assets/fonts'; font=root/'Cantarell-VF.otf'
+    root=ROOT/'crates/ptsr-desktop/assets/fonts'; font=root/'Cantarell-VF.otf'
     expected='9e144c48e9d9acb43ebd5085001b83e6b6843e60e1dff3ddcb702fe40c7bd4e4'
     if sha(font.read_bytes())!=expected:raise ValueError('Embedded Cantarell asset changed; review its notices')
     for name in ('LICENSE-OFL-1.1.txt','SOURCE.md'):
@@ -67,7 +67,7 @@ def original_notices(args,rows,locks,members):
         src='https://raw.githubusercontent.com/'+repo+'/'+revision+'/'+name;disk=cache_dir/(blob+'.txt')
         if disk.exists():b=disk.read_bytes()
         else:
-            net=build_opener(ProxyHandler({}));with_timeout=net.open(Request(src,headers={'User-Agent':'Portico pinned source notices'}),timeout=14)
+            net=build_opener(ProxyHandler({}));with_timeout=net.open(Request(src,headers={'User-Agent':'PTSR pinned source notices'}),timeout=14)
             with with_timeout:b=with_timeout.read(1024*1024)
         assert b and hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==blob,(repo,revision,name)
         # Avoid concurrent cache truncation for shared blobs.
@@ -172,7 +172,7 @@ INTERACTIVE_SUCCESS=('success','zero_then_empty')
 INTERACTIVE_SERVICES=('pty','shell','sftp','list')
 EVENT_FIELDS={'connection','kind','method','round','fields','echo','empty_label','count','matches','empty_count','valid'}
 CANTARELL_SHA='9e144c48e9d9acb43ebd5085001b83e6b6843e60e1dff3ddcb702fe40c7bd4e4'
-FONT_DIR=ROOT/'crates/portico-desktop/assets/fonts'
+FONT_DIR=ROOT/'crates/ptsr-desktop/assets/fonts'
 
 def _int(value):
     return type(value) is int
@@ -190,7 +190,7 @@ def _bound_report(path,exe_hash,label):
 
 @functools.lru_cache(maxsize=1)
 def _pixel_tools():
-    spec=importlib.util.spec_from_file_location('portico_appearance_pixels',ROOT/'qa/fixture/appearance_pixels.py')
+    spec=importlib.util.spec_from_file_location('ptsr_appearance_pixels',ROOT/'qa/fixture/appearance_pixels.py')
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     from PIL import Image,ImageChops
     return module.label_ink,Image,ImageChops
@@ -235,7 +235,7 @@ def appearance_evidence(path,exe_hash):
     for image in images:
         assert isinstance(image,dict) and _int(image.get('pid')) and image['pid']>0,('invalid owned process record',image)
         assert image.get('sha256')==exe_hash,('appearance process is not the packaged executable',image.get('pid'))
-        assert isinstance(image.get('image'),str) and image['image'].replace('\\','/').rsplit('/',1)[-1].lower()=='portico.exe',('appearance process image name',image.get('image'))
+        assert isinstance(image.get('image'),str) and image['image'].replace('\\','/').rsplit('/',1)[-1].lower()=='ptsr.exe',('appearance process image name',image.get('image'))
         pids.append(image['pid'])
     assert len(set(pids))==len(pids)==2,'appearance and restart did not run in distinct processes'
     for name in APPEARANCE_SAMPLES:
@@ -371,17 +371,17 @@ def main():
     special=[d for d in dlls if any(x in d for x in ('vcruntime','msvcp','freerdp','libssl','libcrypto','node.','electron','ssl-','crypto-','winpr','ironrdp.'))];assert not special,('unsatisfied/private imports',special)
     win=Path(os.environ['SystemRoot']);unresolved=[d for d in dlls if not d.startswith(('api-ms-win-','ext-ms-win-')) and not (win/'System32'/d).is_file()];assert not unresolved,unresolved
     package=tomllib.loads((ROOT/'Cargo.toml').read_text('utf-8'))['workspace']['package'];ver=package['version'];rev=(ROOT/'PREVIEW_BUILD').read_text('ascii').strip()
-    assert re.fullmatch(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)',rev) and a.dest.name==f'Portico-Rust-{ver}-win64-{rev}.zip','artifact name disagrees with release identity'
+    assert re.fullmatch(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)',rev) and a.dest.name==f'PTSR-{ver}-win64-{rev}.zip','artifact name disagrees with release identity'
     gates=release_evidence(rev,a,sha(app))
-    label=f'Portico Rust {ver} ({rev})'
+    label=f'PTSR {ver} ({rev})'
     assert subprocess.run([str(a.exe),'--version'],cwd=a.exe.parent,env={'SystemRoot':str(win),'PATH':str(win/'System32')},capture_output=True,timeout=8,check=True).stdout.decode().strip()==label
     assert ui['checks']['package_version_matches_native_about']=={'label':label,'revision':rev}
     for key in ('account_edited_from_window','frozen_selected_import_no_secrets_or_trust','metadata_export_existing_file_preserved','repeat_import_no_duplicates_no_connections','window_download_no_overwrite','edited_account_and_import_after_process_restart'):
         assert ui['checks'].get(key) is True,('missing release UI gate',key)
     transfer=ui['checks']['sftp_file_dialog_roundtrip'];assert transfer['bytes']==100003 and len(transfer['sha256'])==64
-    m={'portico.exe':app,'LICENSE-Portico.txt':(ROOT/'LICENSE').read_bytes(),'README-ru.md':(ROOT/'docs/windows-preview-readme.md').read_bytes()};rows,locks=pkg_rows(a);packages=original_notices(a,rows,locks,m);rust=a.rust_sysroot/'share/doc/rust';compiler_files=[rust/'COPYRIGHT-library.html',*sorted((rust/'licenses').glob('*.txt'))];assert all(x.is_file() for x in compiler_files)
+    m={'PTSR.exe':app,'LICENSE-PTSR.txt':(ROOT/'LICENSE').read_bytes(),'README-ru.md':(ROOT/'docs/windows-preview-readme.md').read_bytes()};rows,locks=pkg_rows(a);packages=original_notices(a,rows,locks,m);rust=a.rust_sysroot/'share/doc/rust';compiler_files=[rust/'COPYRIGHT-library.html',*sorted((rust/'licenses').glob('*.txt'))];assert all(x.is_file() for x in compiler_files)
     for p in compiler_files:m['notices/rust-stdlib/'+p.relative_to(rust).as_posix()]=p.read_bytes()
-    m['NOTICE-INDEX.json']=(json.dumps({'project':'Portico Rust','edition':'Windows x64 preview','version':ver,'revision':rev,'build_label':label,'project_license':'MIT; third-party terms are listed separately','package_scope':'Cargo target normal+build closure; not a claim that every build-only dependency is linked','target':'x86_64-pc-windows-msvc','pe_imported_dlls':dlls,'rustc':subprocess.run([str(a.rust_sysroot/'bin/rustc.exe'),'--version'],capture_output=True,check=True,encoding='utf-8').stdout.strip(),'cargo_lock_sha256':sha((ROOT/'Cargo.lock').read_bytes()),'embedded_fonts':[bundled_font_notices(m)],'packages':packages},indent=2,ensure_ascii=False)+'\n').encode()
+    m['NOTICE-INDEX.json']=(json.dumps({'project':'PTSR','edition':'Windows x64 preview','version':ver,'revision':rev,'build_label':label,'project_license':'MIT; third-party terms are listed separately','package_scope':'Cargo target normal+build closure; not a claim that every build-only dependency is linked','target':'x86_64-pc-windows-msvc','pe_imported_dlls':dlls,'rustc':subprocess.run([str(a.rust_sysroot/'bin/rustc.exe'),'--version'],capture_output=True,check=True,encoding='utf-8').stdout.strip(),'cargo_lock_sha256':sha((ROOT/'Cargo.lock').read_bytes()),'embedded_fonts':[bundled_font_notices(m)],'packages':packages},indent=2,ensure_ascii=False)+'\n').encode()
     m['FILES.sha256']=''.join(sha(b)+'  '+path+'\n' for path,b in sorted(m.items())).encode(); assert sum(n.lower().endswith(('.exe','.dll','.pdb')) for n in m)==1
     if int(rev.removeprefix('preview-r'))>=5:gates['cantarell']=cantarell_evidence(json.loads(m['NOTICE-INDEX.json']),m,m['FILES.sha256'])
     tmp=a.dest.with_name(a.dest.name+'.partial');assert not tmp.exists()

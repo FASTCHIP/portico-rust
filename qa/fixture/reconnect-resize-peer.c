@@ -1,4 +1,4 @@
-/* Portico test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
+/* PTSR test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
  * Reconnect + resize stand: the FIRST connection behaves like wheel-peer (it paints
  * the usual tile and reports input) so the client's own reconnect can be exercised
  * by cutting the relay. The SECOND connection, after ~1.5 s from its activation,

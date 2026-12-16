@@ -148,7 +148,7 @@ def integration(args, box):
     before = tree_state(home)
     active = box / 'server.crt'
     shutil.copyfile(leaves[0], active)
-    username = 'porticoqa' + secrets.token_hex(5)
+    username = 'ptsrqa' + secrets.token_hex(5)
     password = secrets.token_hex(20)
     wrong = secrets.token_hex(20)
     require(wrong != password, 'negative control must differ')
@@ -226,7 +226,7 @@ def main():
         parser.add_argument(f'--{key}', required=True, type=lambda s: Path(s).resolve())
     args = parser.parse_args()
     require(os.name == 'nt', 'requires Windows fixture inputs')
-    with tempfile.TemporaryDirectory(prefix='portico-rdp-auth-', dir=args.work) as directory:
+    with tempfile.TemporaryDirectory(prefix='ptsr-rdp-auth-', dir=args.work) as directory:
         report = integration(args, Path(directory))
     args.output.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(f'PASS: {len(report["cases"])} isolated RDP cases; evidence: {args.output}')

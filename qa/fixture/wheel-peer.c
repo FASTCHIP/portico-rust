@@ -1,4 +1,4 @@
-/* Portico test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
+/* PTSR test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
  * Paint a tiny viewport onto a larger grid. The last MOVE chooses the destination;
  * like Windows, ignore the coordinate fields in the wheel PDU itself. */
 #include <freerdp/freerdp.h>

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/portico-rdp", "crates/portico-model", "crates/portico-ssh", "crates/portico-profiles", "crates/portico-desktop", "crates/portico-terminal", "crates/portico-app"]
+members = ["crates/ptsr-rdp", "crates/ptsr-model", "crates/ptsr-ssh", "crates/ptsr-profiles", "crates/ptsr-desktop", "crates/ptsr-terminal", "crates/ptsr-app"]
 resolver = "3"
 exclude = [".cargo-vendor/*"]
 

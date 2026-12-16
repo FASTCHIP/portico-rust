@@ -3877,17 +3877,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "portico-app"
+name = "ptsr-app"
 version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "arboard",
- "portico-desktop",
- "portico-model",
- "portico-profiles",
- "portico-rdp",
- "portico-ssh",
- "portico-terminal",
+ "ptsr-desktop",
+ "ptsr-model",
+ "ptsr-profiles",
+ "ptsr-rdp",
+ "ptsr-ssh",
+ "ptsr-terminal",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3895,21 +3895,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "portico-desktop"
+name = "ptsr-desktop"
 version = "0.1.0-alpha.1"
 dependencies = [
  "arboard",
  "eframe",
  "image",
- "portico-model",
- "portico-terminal",
+ "ptsr-model",
+ "ptsr-terminal",
  "tempfile",
  "vt100",
  "zeroize",
 ]
 
 [[package]]
-name = "portico-model"
+name = "ptsr-model"
 version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
@@ -3918,10 +3918,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "portico-profiles"
+name = "ptsr-profiles"
 version = "0.1.0-alpha.1"
 dependencies = [
- "portico-model",
+ "ptsr-model",
  "serde",
  "serde_json",
  "tempfile",
@@ -3932,7 +3932,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "portico-rdp"
+name = "ptsr-rdp"
 version = "0.1.0-alpha.1"
 dependencies = [
  "ironrdp-blocking",
@@ -3946,17 +3946,17 @@ dependencies = [
  "ironrdp-svc",
  "picky-asn1-der",
  "picky-asn1-x509",
- "portico-model",
+ "ptsr-model",
  "rcgen",
  "ring",
  "rustls",
 ]
 
 [[package]]
-name = "portico-ssh"
+name = "ptsr-ssh"
 version = "0.1.0-alpha.1"
 dependencies = [
- "portico-model",
+ "ptsr-model",
  "ring",
  "russh",
  "russh-sftp",
@@ -3968,12 +3968,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "portico-terminal"
+name = "ptsr-terminal"
 version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "portable-pty",
- "portico-model",
+ "ptsr-model",
  "tempfile",
  "tokio",
  "vt100",

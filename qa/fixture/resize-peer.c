@@ -1,4 +1,4 @@
-/* Portico test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
+/* PTSR test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
  * Resize stand: activate at the default desktop size, paint the usual frame, then
  * after ~1.5 s change FreeRDP_DesktopWidth/Height and call update->DesktopResize,
  * which is FreeRDP's public entry into rdp_server_reactivate (update.c -> connection.c):

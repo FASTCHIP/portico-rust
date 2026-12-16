@@ -12,10 +12,10 @@ def main():
  def need(x):
   if not x:raise C.WinError(C.get_last_error())
   return x
- name='PorticoMouseQA_'+uuid.uuid4().hex;desktop='Scratch';station=need(api(u,'CreateWindowStationW',H,[S,U,U,P])(name,0,0x02000000,None));need(api(u,'SetProcessWindowStation',I,[H])(station));desk=need(api(u,'CreateDesktopW',H,[S,S,P,U,U,P])(desktop,None,None,0,0x02000000,None));need(api(u,'SetThreadDesktop',I,[H])(desk))
+ name='PTSRMouseQA_'+uuid.uuid4().hex;desktop='Scratch';station=need(api(u,'CreateWindowStationW',H,[S,U,U,P])(name,0,0x02000000,None));need(api(u,'SetProcessWindowStation',I,[H])(station));desk=need(api(u,'CreateDesktopW',H,[S,S,P,U,U,P])(desktop,None,None,0,0x02000000,None));need(api(u,'SetThreadDesktop',I,[H])(desk))
  get=api(u,'GetUserObjectInformationW',I,[H,C.c_int,P,U,C.POINTER(U)]);current=need(api(u,'GetProcessWindowStation',H,[])());actual=C.create_unicode_buffer(256);length=U();need(get(current,2,actual,C.sizeof(actual),C.byref(length)))
  if actual.value!=name or name.casefold()=='winsta0':raise RuntimeError('Private station not verified; no clipboard access')
- owner=need(api(u,'CreateWindowExW',H,[U,S,S,U,C.c_int,C.c_int,C.c_int,C.c_int,H,H,H,P])(0,'STATIC','SSH clipboard fixture',0,0,0,1,1,None,None,None,None));canary='portico-'+uuid.uuid4().hex+'-Я界';raw=(canary+'\0').encode('utf-16-le');mem=need(api(k,'GlobalAlloc',H,[U,C.c_size_t])(2,len(raw)));ptr=need(api(k,'GlobalLock',P,[H])(mem));C.memmove(ptr,raw,len(raw));api(k,'GlobalUnlock',I,[H])(mem)
+ owner=need(api(u,'CreateWindowExW',H,[U,S,S,U,C.c_int,C.c_int,C.c_int,C.c_int,H,H,H,P])(0,'STATIC','SSH clipboard fixture',0,0,0,1,1,None,None,None,None));canary='ptsr-'+uuid.uuid4().hex+'-Я界';raw=(canary+'\0').encode('utf-16-le');mem=need(api(k,'GlobalAlloc',H,[U,C.c_size_t])(2,len(raw)));ptr=need(api(k,'GlobalLock',P,[H])(mem));C.memmove(ptr,raw,len(raw));api(k,'GlobalUnlock',I,[H])(mem)
  need(api(u,'OpenClipboard',I,[H])(owner));
  try:need(api(u,'EmptyClipboard',I,[])());need(api(u,'SetClipboardData',H,[U,H])(13,mem))
  finally:need(api(u,'CloseClipboard',I,[])())

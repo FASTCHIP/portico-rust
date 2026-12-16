@@ -13,16 +13,16 @@ import tarfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-PREFIX = 'portico-src/'  # packaging/linux/portico.spec: %setup -n portico-src
+PREFIX = 'ptsr-src/'  # packaging/linux/ptsr.spec: %setup -n ptsr-src
 REQUIRED = (
-    'Cargo.toml', 'Cargo.lock', 'LICENSE', 'PREVIEW_BUILD', 'packaging/linux/portico.desktop',
-    'crates/portico-app/build.rs', 'crates/portico-app/portico.rc',
-    'crates/portico-app/src/main.rs', 'crates/portico-rdp/src/main.rs',
-    'crates/portico-desktop/assets/portico.ico', 'crates/portico-desktop/assets/portico.png',
-    'crates/portico-desktop/assets/session-icons.png',
-    'crates/portico-desktop/assets/fonts/Cantarell-VF.otf',
-    'crates/portico-desktop/assets/fonts/LICENSE-OFL-1.1.txt',
-    'crates/portico-desktop/assets/fonts/SOURCE.md',
+    'Cargo.toml', 'Cargo.lock', 'LICENSE', 'PREVIEW_BUILD', 'packaging/linux/ptsr.desktop',
+    'crates/ptsr-app/build.rs', 'crates/ptsr-app/ptsr.rc',
+    'crates/ptsr-app/src/main.rs', 'crates/ptsr-rdp/src/main.rs',
+    'crates/ptsr-desktop/assets/ptsr.ico', 'crates/ptsr-desktop/assets/ptsr.png',
+    'crates/ptsr-desktop/assets/session-icons.png',
+    'crates/ptsr-desktop/assets/fonts/Cantarell-VF.otf',
+    'crates/ptsr-desktop/assets/fonts/LICENSE-OFL-1.1.txt',
+    'crates/ptsr-desktop/assets/fonts/SOURCE.md',
 )
 
 
@@ -45,7 +45,7 @@ def files():
     manifest = tomllib.loads(checked(ROOT / 'Cargo.toml').read_text(encoding='utf8'))
     selected = {ROOT / name for name in REQUIRED}
     for member in manifest['workspace']['members']:
-        if not re.fullmatch(r'crates/portico-[a-z-]+', member):
+        if not re.fullmatch(r'crates/ptsr-[a-z-]+', member):
             raise ValueError(f'unexpected workspace member: {member}')
         crate = checked(ROOT / member)
         selected.update((crate / 'Cargo.toml', crate / 'src/lib.rs'))
@@ -62,7 +62,7 @@ def files():
             raise ValueError(f'unexpected library in {path}')
         selected.update((cargo, crate / 'src/lib.rs'))
         selected.update(sources(crate / 'src'))
-        for extra in ('build.rs', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'PORTICO-PATCH.md'):
+        for extra in ('build.rs', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'PTSR-PATCH.md'):
             if (crate / extra).exists():
                 selected.add(crate / extra)
         if name == 'eframe':

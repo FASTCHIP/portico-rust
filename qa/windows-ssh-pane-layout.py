@@ -1,4 +1,4 @@
-"""Exercise two explicitly opened SSH panes in an owned Portico window against a disposable peer."""
+"""Exercise two explicitly opened SSH panes in an owned PTSR window against a disposable peer."""
 import argparse
 import importlib.util
 import json

@@ -24,7 +24,7 @@ def load(name, path):
     return module
 
 
-PACK = load('portico_packager_preview', QA / 'package-windows-preview.py')
+PACK = load('ptsr_packager_preview', QA / 'package-windows-preview.py')
 ALL_GATES = object()
 
 
@@ -68,7 +68,7 @@ class AppearanceCases(unittest.TestCase):
         # Acceptance is the extracted copy with the recorded SHA, not the old target file.
         report = json.loads(json.dumps(self.report))
         for image in report['running_images']:
-            image['image'] = r'Z:\unpacked\build\portico.exe'
+            image['image'] = r'Z:\unpacked\build\PTSR.exe'
         self.write(report)
         gates = PACK.appearance_evidence(self.dir / 'results.json', self.exe)
         self.assertTrue(all(value is True for value in gates.values()))

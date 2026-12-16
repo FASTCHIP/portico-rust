@@ -26,7 +26,7 @@ class SourceArchive(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
-        self.archive = self.tmp / 'portico-src.tar.gz'
+        self.archive = self.tmp / 'ptsr-src.tar.gz'
         self.cli(self.archive)
         self.manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf8'))
 
@@ -36,18 +36,18 @@ class SourceArchive(unittest.TestCase):
             self.assertEqual(len(names), len(tar.getmembers()))
             for patch in self.manifest['patch']['crates-io'].values():
                 for file in ('Cargo.toml', 'src/lib.rs'):
-                    name = f"portico-src/{patch['path']}/{file}"
+                    name = f"ptsr-src/{patch['path']}/{file}"
                     self.assertTrue(name in names, name)
             for member in self.manifest['workspace']['members']:
                 for src in (ROOT / member / 'src').rglob('*.rs'):
-                    name = 'portico-src/' + src.relative_to(ROOT).as_posix()
+                    name = 'ptsr-src/' + src.relative_to(ROOT).as_posix()
                     reader = tar.extractfile(name)
                     if reader is None:
                         self.fail(name)
                     self.assertEqual(reader.read(), src.read_bytes(), name)
-            for path in ('Cargo.lock', 'PREVIEW_BUILD', 'crates/portico-app/build.rs',
-                         'packaging/linux/portico.desktop', 'crates/portico-desktop/assets/fonts/LICENSE-OFL-1.1.txt'):
-                self.assertIn('portico-src/' + path, names)
+            for path in ('Cargo.lock', 'PREVIEW_BUILD', 'crates/ptsr-app/build.rs',
+                         'packaging/linux/ptsr.desktop', 'crates/ptsr-desktop/assets/fonts/LICENSE-OFL-1.1.txt'):
+                self.assertIn('ptsr-src/' + path, names)
             self.assertFalse(any(set(n.split('/')) & {'target', 'qa', 'vendor', 'notices', 'tests'} for n in names))
         self.cli('--check', self.archive)
         second = self.tmp / 'second.tar.gz'
@@ -60,9 +60,9 @@ class SourceArchive(unittest.TestCase):
 
     def test_incomplete_or_altered(self):
         patch = self.manifest['patch']['crates-io']['eframe']['path']
-        lib = f'portico-src/{patch}/src/lib.rs'
-        for variant, name in [('omit', lib), ('change', 'portico-src/Cargo.lock'),
-                              ('omit', 'portico-src/crates/portico-app/src/main.rs'),
+        lib = f'ptsr-src/{patch}/src/lib.rs'
+        for variant, name in [('omit', lib), ('change', 'ptsr-src/Cargo.lock'),
+                              ('omit', 'ptsr-src/crates/ptsr-app/src/main.rs'),
                               ('duplicate', lib), ('link', lib)]:
             with self.subTest(variant=variant, name=name):
                 bad = self.tmp / 'changed.tar.gz'

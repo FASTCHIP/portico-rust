@@ -28,7 +28,7 @@ def load(name, path):
     return module
 
 
-VER = load('portico_archive_verify_under_test', QA / 'verify-windows-preview-archive.py')
+VER = load('ptsr_archive_verify_under_test', QA / 'verify-windows-preview-archive.py')
 
 
 def digest(data):
@@ -41,7 +41,7 @@ def manifest_of(members):
 
 def base_index(revision='preview-r4'):
     return {'version': '0.1.0-alpha.1', 'revision': revision,
-            'build_label': 'Portico Rust 0.1.0-alpha.1 (' + revision + ')',
+            'build_label': 'PTSR 0.1.0-alpha.1 (' + revision + ')',
             'packages': [{'name': 'synthetic', 'version': '1.0.0', 'cargo_checksum': 'a' * 64,
                           'notices': [{'file': 'notices/synthetic/license.txt',
                                        'sha256': digest(b'synthetic notice')}]}],
@@ -50,9 +50,9 @@ def base_index(revision='preview-r4'):
 
 def base_members(exe=b'MZ synthetic release program', index=None):
     idx = base_index() if index is None else index
-    return {'portico.exe': exe,
+    return {'PTSR.exe': exe,
             'README-ru.md': 'preview readme'.encode(),
-            'LICENSE-Portico.txt': b'MIT',
+            'LICENSE-PTSR.txt': b'MIT',
             'NOTICE-INDEX.json': json.dumps(idx, ensure_ascii=False).encode(),
             'notices/synthetic/license.txt': b'synthetic notice'}
 
@@ -138,7 +138,7 @@ class SyntheticArchive(unittest.TestCase):
         self.rejected('archive revision differs from the expected revision', revision='preview-r5')
 
     def test_label_disagrees_with_revision(self):
-        index = dict(base_index(), build_label='Portico Rust 0.1.0-alpha.1 (preview-r3)')
+        index = dict(base_index(), build_label='PTSR 0.1.0-alpha.1 (preview-r3)')
         self.rejected('build label disagrees with release revision', base_members(index=index))
 
     def test_r5_requires_embedded_font(self):
@@ -249,7 +249,7 @@ class EvidenceReports(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
-        self.exe = self.dir / 'unpacked' / 'portico.exe'
+        self.exe = self.dir / 'unpacked' / 'PTSR.exe'
         self.exe.parent.mkdir()
         self.exe.write_bytes(b'release executable')
         self.exe_hash = digest(self.exe.read_bytes())
@@ -284,7 +284,7 @@ class EvidenceReports(unittest.TestCase):
         self.assertEqual(VER.check_appearance(path, self.exe, self.exe_hash, self.validator(gates)), gates)
 
     def test_appearance_target_build_path_is_rejected(self):
-        target = ROOT / 'target' / 'x86_64-pc-windows-msvc' / 'release' / 'portico.exe'
+        target = ROOT / 'target' / 'x86_64-pc-windows-msvc' / 'release' / 'PTSR.exe'
         images = [{'pid': 1, 'image': str(target), 'sha256': self.exe_hash},
                   {'pid': 2, 'image': str(target), 'sha256': self.exe_hash}]
         path = self.report('appearance.json', self.appearance(images))
@@ -293,7 +293,7 @@ class EvidenceReports(unittest.TestCase):
         self.assertIn('build tree', str(caught.exception))
 
     def test_appearance_other_extracted_folder_is_rejected(self):
-        other = self.dir / 'elsewhere' / 'portico.exe'
+        other = self.dir / 'elsewhere' / 'PTSR.exe'
         images = [{'pid': 1, 'image': str(other), 'sha256': self.exe_hash},
                   {'pid': 2, 'image': str(other), 'sha256': self.exe_hash}]
         path = self.report('appearance.json', self.appearance(images))
@@ -432,7 +432,7 @@ class RevisionWiring(unittest.TestCase):
     def test_r4_keeps_six_suites(self):
         args = self.args(**self.six())
         VER.prepare(VER.parser(), args)
-        exe = self.dir / 'unpacked' / 'portico.exe'
+        exe = self.dir / 'unpacked' / 'PTSR.exe'
         cases = VER.suites(args, exe, 4)
         self.assertEqual([name for name, _, _ in cases], ['rdp', 'main', 'term', 'ssh', 'telnet', 'formats'])
         for name, script, flags in cases:
@@ -446,7 +446,7 @@ class RevisionWiring(unittest.TestCase):
         args = self.args(revision='preview-r5', **self.six(),
                          interactive_seed=self.tool['interactive-seed'], ssh2=self.tool['ssh2'])
         VER.prepare(VER.parser(), args)
-        exe = self.dir / 'unpacked' / 'portico.exe'
+        exe = self.dir / 'unpacked' / 'PTSR.exe'
         cases = VER.suites(args, exe, 5)
         self.assertEqual([name for name, _, _ in cases],
                          ['rdp', 'main', 'term', 'ssh', 'telnet', 'formats', 'appearance', 'interactive'])
@@ -464,7 +464,7 @@ class RevisionWiring(unittest.TestCase):
         # The suites list is the single source of the r5 requirement.
         args = self.args(revision='preview-r5', **self.six(),
                          interactive_seed=self.tool['interactive-seed'], ssh2=self.tool['ssh2'])
-        names = [name for name, _, _ in VER.suites(args, self.dir / 'portico.exe', 5)]
+        names = [name for name, _, _ in VER.suites(args, self.dir / 'PTSR.exe', 5)]
         self.assertEqual(len(set(names)), 8)
 
 

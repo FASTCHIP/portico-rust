@@ -1,8 +1,8 @@
-/* Portico test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
+/* PTSR test fixture (MIT), never shipped. Loopback-only, NLA with transient qa.sam.
  * Paint a tiny viewport and expose the cliprdr channel from the FreeRDP server side.
  * The peer advertises CF_UNICODETEXT itself, answers the client's data request and
  * asks for the client's text, so both directions are driven by a foreign implementation,
- * not by a second copy of Portico's own channel. */
+ * not by a second copy of PTSR's own channel. */
 #include <freerdp/freerdp.h>
 #include <freerdp/listener.h>
 #include <freerdp/crypto/crypto.h>

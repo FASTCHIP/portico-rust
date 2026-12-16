@@ -2,14 +2,14 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use portico_rdp_auth_proof::{Error, gate::Error as GateError, run};
+use ptsr_rdp_auth_proof::{Error, gate::Error as GateError, run};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let Some((port, username)) = args.get(0..3).filter(|_| args.len() == 3).and_then(|a| {
         let port = a[0].to_str()?.parse::<u16>().ok().filter(|p| *p != 0)?;
         let user = a[2].to_str()?;
-        if !user.starts_with("porticoqa")
+        if !user.starts_with("ptsrqa")
             || user.len() != 19
             || !user[9..].bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
         }
         Some((port, user.to_owned()))
     }) else {
-        eprintln!("Usage: portico-rdp-auth-proof PORT PROFILE_DIR SYNTHETIC_USER");
+        eprintln!("Usage: ptsr-rdp-auth-proof PORT PROFILE_DIR SYNTHETIC_USER");
         return ExitCode::from(2);
     };
     let emit = |marker: &str| {

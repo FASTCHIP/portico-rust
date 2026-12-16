@@ -57,7 +57,7 @@ fn configuration() -> Config {
         device_scale_factor: None,
         monitor_extended_layout: None,
         relative_mouse_input: false,
-        // Match the request already sent by Portico. The gate rejects SSL-only
+        // Match the request already sent by PTSR. The gate rejects SSL-only
         // confirms and the exact protocol is checked again before CredSSP.
         enable_tls: true,
         enable_credssp: true,
@@ -68,7 +68,7 @@ fn configuration() -> Config {
         },
         domain: None,
         client_build: 0,
-        client_name: "portico-qa".into(),
+        client_name: "ptsr-qa".into(),
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,

@@ -104,6 +104,6 @@ def run(home,probe,case):
     return {'case':case,'logins':s.logins,'direct_writes':s.direct,'stage_opens':s.opens,'stage_writes':s.writes,'stage_removes':s.removes,'posix_rename_requests':s.renames,'disk_replacements':s.replaces,'final_bytes_verified':case!='removed','deletion_verified':case=='removed'}
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--probe',type=Path,required=True);parser.add_argument('--work',type=Path,required=True);parser.add_argument('--report',type=Path,required=True);args=parser.parse_args();assert __debug__ and not args.report.exists();rows=[]
-    with tempfile.TemporaryDirectory(prefix='portico-fs-',dir=args.work) as temp:
+    with tempfile.TemporaryDirectory(prefix='ptsr-fs-',dir=args.work) as temp:
         for case in CASES:rows.append(run(Path(temp)/case,args.probe.resolve(),case))
     args.report.write_text(json.dumps({'probe_sha256':hashlib.sha256(args.probe.read_bytes()).hexdigest(),'peer':'Paramiko '+p.__version__,'checks':rows},indent=2),encoding='utf8');print('PASS',len(rows))

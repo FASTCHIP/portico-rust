@@ -86,7 +86,7 @@ class Peer:
         require(keys[0] == keys[1] and self.fingerprints['a'] != self.fingerprints['b'], 'invalid same-key renewal')
         self.spki_sha256 = {name: hashlib.sha256(openssl('pkey','-pubin','-outform','DER',data=pem)).hexdigest() for name,pem in zip(('a','b'),keys)}
         self.select_leaf('a')
-        self.user = 'porticoqa'+secrets.token_hex(5)
+        self.user = 'ptsrqa'+secrets.token_hex(5)
         # Disposable only; a numeral-only credential can be entered without touching the workstation's keyboard layout.
         self.good, self.wrong = ''.join(str(secrets.randbelow(10)) for _ in range(20)), secrets.token_hex(20)
         require(self.good != self.wrong, 'password controls must differ')

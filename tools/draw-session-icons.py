@@ -1,9 +1,9 @@
-"""Draw original Portico session artwork. Build tool only (Python + Pillow)."""
+"""Draw original PTSR session artwork. Build tool only (Python + Pillow)."""
 from pathlib import Path
 from math import cos,sin,pi
 from PIL import Image, ImageDraw, ImageColor
 S=5
-OUT=Path(__file__).resolve().parents[1]/'crates/portico-desktop/assets/session-icons.png'
+OUT=Path(__file__).resolve().parents[1]/'crates/ptsr-desktop/assets/session-icons.png'
 def tile(i):
     im=Image.new('RGBA',(32*S,32*S)); d=ImageDraw.Draw(im); ink='#263442'; hi='#e9faff'; pale='#abecff'
     def xy(v):return tuple(round(x*S) for x in v)

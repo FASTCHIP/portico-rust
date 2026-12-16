@@ -84,7 +84,7 @@ def run(a, r):
 
                 # A real SOCKS5 client: the name reaches the peer unresolved and
                 # the answer of the loopback service returns byte for byte.
-                client, reply = socks_connect(proxy, b'echo.portico.invalid', service_port)
+                client, reply = socks_connect(proxy, b'echo.ptsr.invalid', service_port)
                 assert (reply[0], reply[1]) == (5, 0), reply.hex()
                 got = b''
                 with client:
@@ -98,7 +98,7 @@ def run(a, r):
                 status = peer.status()
                 forwards = [e for e in status['events'] if e['kind'] == 'socks-forward']
                 assert len(forwards) == 1, status
-                assert forwards[0]['destIP'] == 'echo.portico.invalid', forwards
+                assert forwards[0]['destIP'] == 'echo.ptsr.invalid', forwards
                 assert forwards[0]['destPort'] == service_port, forwards
                 checks['peer_saw_one_unresolved_name'] = forwards[0]
 

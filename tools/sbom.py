@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline SBOM generator for Portico Rust (stdlib only).
+"""Offline SBOM generator for PTSR (stdlib only).
 
 Reads Cargo.lock, enriches every package with the licence declared by the crate
 manifest already unpacked in the local registry cache, and writes a CycloneDX
@@ -139,10 +139,10 @@ def build(lock: Path, cargo_home: Path, workspace_root: Path) -> tuple[dict, dic
         "specVersion": "1.5",
         "version": 1,
         "metadata": {
-            "tools": [{"vendor": "Portico Rust", "name": "tools/sbom.py"}],
+            "tools": [{"vendor": "PTSR", "name": "tools/sbom.py"}],
             "component": {
                 "type": "application",
-                "name": "portico-rust",
+                "name": "ptsr",
                 "version": "0.1.0-alpha.1",
             },
         },

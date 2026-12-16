@@ -16,7 +16,7 @@ class EditorWindow(sm.Window):
                 pid=wintypes.DWORD();u.GetWindowThreadProcessId(hwnd,ctypes.byref(pid));
                 if pid.value==self.p.pid and u.IsWindowVisible(hwnd):
                     buf=ctypes.create_unicode_buffer(256);u.GetWindowTextW(hwnd,buf,256)
-                    if buf.value=='SFTP editor — '+self.path:hits.append(hwnd)
+                    if buf.value=='PTSR Editor · SFTP editor — '+self.path:hits.append(hwnd)
                 return True
             u.EnumWindows(cb,0);assert len(hits)<=1;return hits[0] if hits else None
         self.hw=sm.until(locate);return self

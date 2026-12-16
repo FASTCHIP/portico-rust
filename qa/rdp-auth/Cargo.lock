@@ -1758,7 +1758,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "portico-rdp-auth-proof"
+name = "ptsr-rdp-auth-proof"
 version = "0.1.0"
 dependencies = [
  "ironrdp-blocking",

@@ -63,7 +63,7 @@ def run(app, sdk, gcc, work, runtime):
     actual = {p.relative_to(runtime).as_posix() for p in runtime.rglob('*') if p.is_file()}
     if actual != set(required) or any(sha(runtime / f) != digest for f, digest in required.items()):
         raise RuntimeError('test peer DLL directory does not match the pinned runtime')
-    with tempfile.TemporaryDirectory(prefix='portico-rdp-', dir=work) as directory:
+    with tempfile.TemporaryDirectory(prefix='ptsr-rdp-', dir=work) as directory:
         box = Path(directory)
         home = box / 'home'
         roaming = home / 'AppData/Roaming'

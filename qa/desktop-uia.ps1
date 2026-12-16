@@ -7,7 +7,7 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class PorticoQAPost {
+public static class PTSRQAPost {
   [StructLayout(LayoutKind.Sequential)] public struct Point {public int X; public int Y;}
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
   [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr handle, ref Point p);
@@ -15,11 +15,11 @@ public static class PorticoQAPost {
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 }
 '@
-[void][PorticoQAPost]::SetThreadDpiAwarenessContext([IntPtr](-4))
+[void][PTSRQAPost]::SetThreadDpiAwarenessContext([IntPtr](-4))
 function Invoke-OwnedRequest([string]$EncodedRequest) {
 $handle=[IntPtr]$HwndValue
 [uint32]$owner=0
-[void][PorticoQAPost]::GetWindowThreadProcessId($handle,[ref]$owner)
+[void][PTSRQAPost]::GetWindowThreadProcessId($handle,[ref]$owner)
 if($owner -ne $TargetPid){throw 'Target handle not owned by launched process'}
 $root=[Windows.Automation.AutomationElement]::FromHandle($handle)
 if($root.Current.ProcessId -ne $TargetPid){throw 'Target mismatch'}
@@ -73,15 +73,15 @@ if($hits[0].TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[re
     [Console]::WriteLine('{"toggled":true}');return
 }
 $r=$hits[0].Current.BoundingRectangle
-$p=[PorticoQAPost+Point]::new();$p.X=[int]($r.X+$r.Width/2);$p.Y=[int]($r.Y+$r.Height/2)
-if(-not [PorticoQAPost]::ScreenToClient($handle,[ref]$p)){throw 'Invalid target coordinates'}
+$p=[PTSRQAPost+Point]::new();$p.X=[int]($r.X+$r.Width/2);$p.Y=[int]($r.Y+$r.Height/2)
+if(-not [PTSRQAPost]::ScreenToClient($handle,[ref]$p)){throw 'Invalid target coordinates'}
 if($p.X -lt 0 -or $p.Y -lt 0 -or $p.X -gt 32767 -or $p.Y -gt 32767){throw 'Position outside target'}
 $pos=[IntPtr](($p.Y -shl 16) -bor $p.X)
-if(-not [PorticoQAPost]::PostMessageW($handle,0x0200,[IntPtr]0,$pos)){throw 'Move failed'}
+if(-not [PTSRQAPost]::PostMessageW($handle,0x0200,[IntPtr]0,$pos)){throw 'Move failed'}
 Start-Sleep -Milliseconds 70
-if(-not [PorticoQAPost]::PostMessageW($handle,0x0201,[IntPtr]1,$pos)){throw 'Down failed'}
+if(-not [PTSRQAPost]::PostMessageW($handle,0x0201,[IntPtr]1,$pos)){throw 'Down failed'}
 Start-Sleep -Milliseconds 65
-if(-not [PorticoQAPost]::PostMessageW($handle,0x0202,[IntPtr]0,$pos)){throw 'Up failed'}
+if(-not [PTSRQAPost]::PostMessageW($handle,0x0202,[IntPtr]0,$pos)){throw 'Up failed'}
 [Console]::WriteLine('{"posted":true}')
 }
 # One helper belongs to one target, never to the desktop. Every request revalidates the PID,

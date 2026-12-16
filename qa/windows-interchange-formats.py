@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location('portico_window_qa', HERE / 'windows-desktop-smoke.py')
+spec = importlib.util.spec_from_file_location('ptsr_window_qa', HERE / 'windows-desktop-smoke.py')
 qa = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qa)
 
@@ -57,13 +57,13 @@ def check(args, log, save):
     assert sys.platform == 'win32' and all(re.fullmatch(r'[0-9a-f]{64}', s) for s in (args.archive_sha256,args.exe_sha256))
     assert digest(archive) == args.archive_sha256
     args.work.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=args.work, prefix='formats-portico-') as name:
+    with tempfile.TemporaryDirectory(dir=args.work, prefix='formats-ptsr-') as name:
         home = Path(name).resolve()
         (home / 'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n')
-        exe = home / 'portico.exe'
+        exe = home / 'PTSR.exe'
         with zipfile.ZipFile(archive) as z:
-            assert z.namelist().count('portico.exe') == 1
-            with z.open('portico.exe') as i, exe.open('xb') as o:
+            assert z.namelist().count('PTSR.exe') == 1
+            with z.open('PTSR.exe') as i, exe.open('xb') as o:
                 shutil.copyfileobj(i,o)
         assert digest(exe) == args.exe_sha256
         env = qa.child_env(home)
@@ -121,13 +121,13 @@ def check(args, log, save):
                 assert rows['QA PuTTY']['password'] is None
                 assert rows['QA PuTTY']['fields']==dict(name='QA PuTTY',folder='',protocol='ssh',host='127.0.0.1',port=peer.port,username=r'QA\%USERNAME%')
                 gate('utf16le_putty_ssh_only_literal_username')
-                out=home/'native-export.json';choose_format(w,'Export','Portico Rust JSON')
+                out=home/'native-export.json';choose_format(w,'Export','PTSR JSON')
                 w.set_field('Absolute local path',str(out));w.click('Save new file');w.choose(lambda n:n=='Metadata exported');w.click('Done')
                 meta=json.loads(out.read_text('utf-8'));assert set(meta)=={'format','folders','sessions'} and meta['format']=='portico-rust-sessions-v1'
                 assert sorted(meta['sessions'],key=lambda r:r['name'])==sorted((r['fields'] for r in rows.values()),key=lambda r:r['name'])
                 assert all(set(r)==fields for r in meta['sessions']) and forbidden not in out.read_text('utf-8')
                 gate('native_export_six_metadata_fields_only')
-                unchanged=digest(db);preview(w,'Portico Rust JSON',out,'Тест Moba');apply(w,'Select all',0)
+                unchanged=digest(db);preview(w,'PTSR JSON',out,'Тест Moba');apply(w,'Select all',0)
                 assert digest(db)==unchanged;gate('reimport_native_export_adds_no_rows')
             with qa.Window(exe,home,env) as again:
                 again.choose(lambda n:n=='Language: English');again.choose(lambda n:'QA PuTTY' in n)

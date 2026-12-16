@@ -1,6 +1,6 @@
 """Exercise the RELEASE window via targeted Win32/UIA on a dedicated profile and 127.0.0.1.
 No global mouse/keyboard input, OS accounts, shell driving, real profiles or system trust changes.
-Usage: python qa/windows-desktop-smoke.py --exe .../portico.exe --seed .../seed_workspace.exe --work DIR --evidence NEW_DIR
+Usage: python qa/windows-desktop-smoke.py --exe .../PTSR.exe --seed .../seed_workspace.exe --work DIR --evidence NEW_DIR
 """
 import argparse,base64,contextlib,ctypes,hashlib,json,os,queue,subprocess,sys,tempfile,threading,time
 from datetime import datetime,timezone
@@ -40,7 +40,7 @@ class Window:
                 pid=wintypes.DWORD();user.GetWindowThreadProcessId(hwnd,ctypes.byref(pid));
                 if pid.value!=self.p.pid or not user.IsWindowVisible(hwnd):return True
                 buf=ctypes.create_unicode_buffer(200);user.GetWindowTextW(hwnd,buf,200)
-                if buf.value=='Portico':found.append(hwnd)
+                if buf.value=='PTSR':found.append(hwnd)
                 return True
             user.EnumWindows(cb,0);return found[0] if found else 0
         self.hw=until(locate);return self
@@ -113,7 +113,7 @@ class Window:
 
 class Peer:
     def __init__(self,node,env,home,*fixture_args):
-        self.proc=subprocess.Popen([str(node),str(HERE.parent/'crates/portico-ssh/tests/fixture.cjs'),*fixture_args],env=env,cwd=home,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        self.proc=subprocess.Popen([str(node),str(HERE.parent/'crates/ptsr-ssh/tests/fixture.cjs'),*fixture_args],env=env,cwd=home,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         self.q=queue.Queue();out=self.proc.stdout
         def lines():
             for line in out:self.q.put(line)
@@ -137,7 +137,7 @@ class Peer:
 
 def exercise_interchange(win,home,db,peer,gate):
     # The source contains synthetic forbidden fields: neither UI, store nor export may retain them.
-    src=home/'pick-portico.json';out=home/'save-portico.json';sentinel='never-copy-fixture-value'
+    src=home/'pick-ptsr.json';out=home/'save-ptsr.json';sentinel='never-copy-fixture-value'
     def source(names):
         rows=[{'id':'not-native-'+str(i),'name':n,'folder':'Imported QA','protocol':'ssh','cfg':{'host':'127.0.0.1','port':peer.port,'username':'synthetic','password':sentinel,'privateKey':sentinel,'auth':'password'},'fingerprint':sentinel} for i,n in enumerate(names)]
         src.write_text(json.dumps({'format':'portico-sessions-v1','sessions':rows,'folders':['Unselected empty folder']}),encoding='utf-8')
@@ -163,7 +163,7 @@ def verify(args,report):
                 w.choose(lambda x:x=='Учётные записи');gate('native_hwnd',{'pid':w.p.pid,'owned':w.owned()});gate('light_capture',w.capture(args.evidence/'01-light-ru.png'))
                 w.click('Тема');until(lambda:settings()['theme']=='dark',5);gate('theme_saved');w.click('Язык: Русский');until(lambda:settings()['language']=='en',5);w.choose(lambda n:n=='Accounts');gate('language_saved');gate('dark_capture',w.capture(args.evidence/'02-dark-en.png'))
                 import tomllib
-                version=tomllib.loads((HERE.parent/'Cargo.toml').read_text('utf-8'))['workspace']['package']['version'];revision=(HERE.parent/'PREVIEW_BUILD').read_text('ascii').strip();label=f'Portico Rust {version} ({revision})'
+                version=tomllib.loads((HERE.parent/'Cargo.toml').read_text('utf-8'))['workspace']['package']['version'];revision=(HERE.parent/'PREVIEW_BUILD').read_text('ascii').strip();label=f'PTSR {version} ({revision})'
                 cli=subprocess.run([str(args.exe.resolve()),'--version'],cwd=home,env=env,capture_output=True,timeout=8,check=True).stdout.decode().strip()
                 if cli!=label:raise AssertionError(f'CLI build ID {cli!r}, expected {label!r}')
                 w.click('About');w.choose(lambda n:n==label);w.choose(lambda n:'MIT' in n and 'fastchip' in n);w.click('Close');gate('package_version_matches_native_about',{'label':label,'revision':revision})
@@ -175,7 +175,7 @@ def verify(args,report):
                     s=peer.status();return s if len(s['auth'])==1 and {'shell','sftp'}<={v['kind'] for v in s['events']} else None
                 independently=until(connected,10);w.choose(lambda n:'nested' in n);gate('ssh_and_sftp_same_session',{'auth_count':len(independently['auth']),'all_one_connection':all(item['connection']==independently['auth'][0]['connection'] for item in independently['events'])});gate('sftp_capture',w.capture(args.evidence/'03-live-ssh-sftp.png'));gate('sftp_listing_seen');
                 payload=bytes((i*37+9)%256 for i in range(100003));source=home/'window-upload.bin';source.write_bytes(payload);dest=home/'window-download.bin'
-                w.click('↑ Upload');w.set_field('Absolute local path',str(source));w.click('Transfer');until(lambda:'/window-upload.bin' in peer.status()['files']);w.click('↻');remote=w.choose(lambda n:'window-upload.bin' in n);w.click(remote['name']);w.click('↓ Download');w.set_field('Absolute local path',str(dest));w.click('Transfer');until(lambda:dest.is_file() and dest.stat().st_size==len(payload));assert dest.read_bytes()==payload;gate('sftp_file_dialog_roundtrip',{'bytes':len(payload),'sha256':sha(dest),'selection':'explicit manual path field in Portico transfer dialog'})
+                w.click('↑ Upload');w.set_field('Absolute local path',str(source));w.click('Transfer');until(lambda:'/window-upload.bin' in peer.status()['files']);w.click('↻');remote=w.choose(lambda n:'window-upload.bin' in n);w.click(remote['name']);w.click('↓ Download');w.set_field('Absolute local path',str(dest));w.click('Transfer');until(lambda:dest.is_file() and dest.stat().st_size==len(payload));assert dest.read_bytes()==payload;gate('sftp_file_dialog_roundtrip',{'bytes':len(payload),'sha256':sha(dest),'selection':'explicit manual path field in PTSR transfer dialog'})
                 dest.write_bytes(b'local sentinel');w.click('↓ Download');w.set_field('Absolute local path',str(dest));w.click('Transfer');w.choose(lambda n:'already exists' in n);assert dest.read_bytes()==b'local sentinel';gate('window_download_no_overwrite');assert len(peer.status()['auth'])==1
                 w.click('Theme');until(lambda:settings()['theme']!='dark',4)
                 if settings()['theme']=='black-green':w.click('Theme') # newer builds include the third palette; old archives go straight to light

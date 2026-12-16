@@ -1,0 +1,38 @@
+[package]
+name = "ptsr-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ptsr"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:ptsr-desktop"]
+
+[dependencies]
+anyhow = "=1.0.105"
+# Same pinned version the desktop crate already uses; only the app's own binary
+# touches the OS clipboard, never a test.
+arboard = { version = "=3.7.0", default-features = false }
+ptsr-rdp = {path="../ptsr-rdp", features=["desktop-session"]}
+ptsr-model = { path = "../ptsr-model" }
+ptsr-desktop = { path = "../ptsr-desktop", optional = true }
+ptsr-profiles = { path = "../ptsr-profiles" }
+ptsr-ssh = { path = "../ptsr-ssh" }
+ptsr-terminal = { path = "../ptsr-terminal" }
+tokio = { version = "=1.54.2", features = ["time", "net", "sync", "macros", "rt-multi-thread", "io-util"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+serde_json = "=1.0.157"
+vt100 = "=0.18.1"

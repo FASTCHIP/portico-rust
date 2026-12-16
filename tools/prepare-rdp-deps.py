@@ -54,7 +54,7 @@ def material(cargo,base,online,name):
             files[source] = out.read_bytes()
             check(hashlib.sha256(files[source]).hexdigest() == '492691c484ef435561f1b9961a65123eb59e1445cb2994d302cab4e7b25d0774', 'unexpected patched eframe bytes')
         files.pop('.cargo_vcs_info.json')
-        files['PORTICO-PATCH.md'] = (patches/'PORTICO-PATCH.md').read_text(encoding='utf8').encode()
+        files['PTSR-PATCH.md'] = (patches/'PTSR-PATCH.md').read_text(encoding='utf8').encode()
     manifest=files['Cargo.toml'];
     # Bind the RDP consumers to stable RustCrypto; never modify the registry.
     if name == 'ironrdp-connector':

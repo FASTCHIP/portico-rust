@@ -1,4 +1,4 @@
-"""Verify a local Portico Windows preview ZIP and replay GUI acceptance from its extracted EXE.
+"""Verify a local PTSR Windows preview ZIP and replay GUI acceptance from its extracted EXE.
 Supports preview-r4 (default) and preview-r5; r5 adds the appearance and interactive SSH suites.
 One foreground test at a time; helpers, certificates and accounts belong only to the loopback fixtures.
 A manifest-only pass never produces a release approval. Does not publish or overwrite any release.
@@ -41,12 +41,12 @@ def revision_number(revision):
 def font_expectation():
     # Canonical Cantarell record and notice bytes from the audited asset the packager embeds.
     files = {}
-    record = module('portico_release_verify', 'package-windows-preview.py').bundled_font_notices(files)
+    record = module('ptsr_release_verify', 'package-windows-preview.py').bundled_font_notices(files)
     return record, files
 
 def verify_index(idx, revision, font=None):
     check(idx.get('revision') == revision, 'archive revision differs from the expected revision')
-    check(idx.get('build_label') == f"Portico Rust {idx.get('version')} ({revision})", 'build label disagrees with release revision')
+    check(idx.get('build_label') == f"PTSR {idx.get('version')} ({revision})", 'build label disagrees with release revision')
     fonts = idx.get('embedded_fonts')
     if fonts is None:
         check(revision_number(revision) < 5, 'missing embedded Cantarell notice')
@@ -77,7 +77,7 @@ def verify_zip(archive, wanted_zip, wanted_exe, dest, expected_revision='preview
                   not info.is_dir() and info.file_size < 128*1024*1024, 'invalid ZIP member')
         check(sum(i.file_size for i in z.infolist()) < 512*1024*1024, 'archive too large')
         check(z.testzip() is None, 'ZIP CRC mismatch')
-        check({'portico.exe','README-ru.md','LICENSE-Portico.txt','NOTICE-INDEX.json','FILES.sha256'} <= set(names),
+        check({'PTSR.exe','README-ru.md','LICENSE-PTSR.txt','NOTICE-INDEX.json','FILES.sha256'} <= set(names),
               'unexpected release contents')
         manifest = {}
         for line in z.read('FILES.sha256').decode('utf-8').splitlines():
@@ -85,9 +85,9 @@ def verify_zip(archive, wanted_zip, wanted_exe, dest, expected_revision='preview
             check(SHA.fullmatch(digest) and n not in manifest, 'malformed manifest')
             manifest[n] = digest
         check(set(manifest) == set(names)-{'FILES.sha256'}, 'manifest coverage mismatch')
-        check(manifest.get('portico.exe') == wanted_exe and [n for n in names if n.lower().endswith(('.exe','.dll','.pdb'))] == ['portico.exe'], 'unexpected or extra program')
+        check(manifest.get('PTSR.exe') == wanted_exe and [n for n in names if n.lower().endswith(('.exe','.dll','.pdb'))] == ['PTSR.exe'], 'unexpected or extra program')
         check(set(names) - {n for n in names if n.startswith('notices/')} ==
-              {'portico.exe','README-ru.md','LICENSE-Portico.txt','NOTICE-INDEX.json','FILES.sha256'}, 'unexpected release contents')
+              {'PTSR.exe','README-ru.md','LICENSE-PTSR.txt','NOTICE-INDEX.json','FILES.sha256'}, 'unexpected release contents')
         idx = json.loads(z.read('NOTICE-INDEX.json'))
         font, files = font_expectation() if 'embedded_fonts' in idx else (None, {})
         verify_index(idx, expected_revision, font)
@@ -101,14 +101,14 @@ def verify_zip(archive, wanted_zip, wanted_exe, dest, expected_revision='preview
             where.parent.mkdir(exist_ok=True, parents=True)
             with where.open('xb') as f:
                 f.write(data)
-    check(sha(dest/'portico.exe') == wanted_exe, 'extracted program identity mismatch')
+    check(sha(dest/'PTSR.exe') == wanted_exe, 'extracted program identity mismatch')
     packages = idx['packages']
     check(packages and len(packages) == len({(p['name'],p['version']) for p in packages}), 'invalid dependency index')
     for p in packages:
         check(p['notices'] and SHA.fullmatch(p['cargo_checksum']) and all(n['file'].startswith('notices/') and
               manifest.get(n['file']) == n['sha256'] for n in p['notices']), 'missing dependency notice')
-    pack = module('portico_release_verify', 'package-windows-preview.py')
-    check(pack.import_table((dest/'portico.exe').read_bytes()) == idx['pe_imported_dlls'], 'PE import list changed')
+    pack = module('ptsr_release_verify', 'package-windows-preview.py')
+    check(pack.import_table((dest/'PTSR.exe').read_bytes()) == idx['pe_imported_dlls'], 'PE import list changed')
     return {'revision':expected_revision, 'version':idx['build_label'], 'archive_sha256':wanted_zip, 'exe_sha256':wanted_exe,
             'members':len(names), 'manifest_verified_files':len(manifest), 'dependency_components':len(packages)}
 
@@ -129,7 +129,7 @@ def check_appearance(path, exe, exe_hash, evidence):
         check(isinstance(image, dict) and type(image.get('pid')) is int and image['pid'] > 0, 'invalid appearance process')
         check(image.get('sha256') == exe_hash, 'appearance window ran a different EXE')
         shown = Path(str(image.get('image')))
-        check(shown.is_absolute() and shown.name.casefold() == 'portico.exe', 'appearance recorded an unexpected image path')
+        check(shown.is_absolute() and shown.name.casefold() == 'ptsr.exe', 'appearance recorded an unexpected image path')
         check('target' not in {part.casefold() for part in shown.parts}, 'appearance recorded the build tree, not the extracted EXE')
         check(os.path.normcase(str(shown.resolve())) == expected, 'appearance window did not run from the extracted EXE')
     return flags
@@ -193,17 +193,17 @@ def main():
     result={'status':'running', 'suites':{}, 'window_gates':{}}
     out=a.evidence/'acceptance.json'
     try:
-        with tempfile.TemporaryDirectory(prefix='portico-unpacked-verified-',dir=a.work) as td:
+        with tempfile.TemporaryDirectory(prefix='ptsr-unpacked-verified-',dir=a.work) as td:
             home=Path(td); result['package']=verify_zip(a.archive,a.expected_zip_sha256,a.expected_exe_sha256,home,a.expected_revision)
-            exe=home/'portico.exe'
-            qa=module('portico_isolated_qa','windows-desktop-smoke.py')
+            exe=home/'PTSR.exe'
+            qa=module('ptsr_isolated_qa','windows-desktop-smoke.py')
             env=qa.child_env(home/'verify-cli')
             v=sp.run([exe,'--version'],cwd=home,env=env,stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=10,
                      encoding='utf-8',check=True,creationflags=sp.CREATE_NO_WINDOW).stdout.strip()
             check(v==result['package']['version'], 'unpacked CLI version differs from index')
             if a.manifest_only:
                 result['status']='manifest-only-passed'; save(out,result);print(json.dumps(result['package']));return
-            release=module('portico_final_gates','package-windows-preview.py')
+            release=module('ptsr_final_gates','package-windows-preview.py')
             for name,script,flags in suites(a,exe,number):
                 suite = a.evidence/name
                 child=sp.run([sys.executable,'-B',HERE/script,*flags,'--work',a.work,'--evidence',suite],

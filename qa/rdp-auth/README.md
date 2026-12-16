@@ -1,8 +1,8 @@
 # RDP: изолированное доказательство CredSSP, кадра и ввода (Windows x64)
 
 **Это headless QA, не функция Desktop и не отдельная поставка клиента.**
-`portico-rdp-auth-proof` на Rust/IronRDP компилирует тот же исходник TLS gate из
-`crates/portico-rdp`. Для этого стенда сохранены отдельные рабочая область и `Cargo.lock`.
+`ptsr-rdp-auth-proof` на Rust/IronRDP компилирует тот же исходник TLS gate из
+`crates/ptsr-rdp`. Для этого стенда сохранены отдельные рабочая область и `Cargo.lock`.
 Выполните `python tools/prepare-rdp-deps.py --download`, затем
 `python tools/prepare-rdp-deps.py --check` из корня проекта до сборки стенда.
 Он использует те же подготовленные `ironrdp-connector` и `iso7816`, что и основной клиент.
@@ -49,12 +49,12 @@ $manifest = 'qa/rdp-auth/Cargo.toml'
 New-Item -ItemType Directory -Force $out | Out-Null
 cargo build --locked --manifest-path $manifest --target-dir "$out/target"
 if ($LASTEXITCODE -ne 0) { throw 'QA client build failed' }
-python qa/rdp-auth/windows_proof.py --client "$out/target/debug/portico-rdp-auth-proof.exe" --sdk $sdk --gcc $gcc --runtime $runtime --work $out --output "$out/windows-proof.json"
+python qa/rdp-auth/windows_proof.py --client "$out/target/debug/ptsr-rdp-auth-proof.exe" --sdk $sdk --gcc $gcc --runtime $runtime --work $out --output "$out/windows-proof.json"
 if ($LASTEXITCODE -ne 0) { throw 'RDP proof failed' }
 ```
 
-Проверки общего workspace: `fmt -p portico-rdp -- --check`,
-`test --locked -p portico-rdp`, `clippy --locked -p portico-rdp --all-targets -- -D warnings`,
+Проверки общего workspace: `fmt -p ptsr-rdp -- --check`,
+`test --locked -p ptsr-rdp`, `clippy --locked -p ptsr-rdp --all-targets -- -D warnings`,
 `check --locked --workspace`. Для отдельного QA workspace укажите
 `--manifest-path qa/rdp-auth/Cargo.toml` для fmt, test и clippy; test/clippy
 запускались с `--locked` и целевым каталогом из примера.

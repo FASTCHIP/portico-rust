@@ -1,4 +1,4 @@
-"""Real Windows terminal workspace regression; only the launched Portico HWND is driven.
+"""Real Windows terminal workspace regression; only the launched PTSR HWND is driven.
 All PowerShell commands and files are synthetic and scoped to a disposable home. No global input.
 """
 import argparse
@@ -14,7 +14,7 @@ import time
 from PIL import Image
 
 HERE=Path(__file__).resolve().parent
-spec=importlib.util.spec_from_file_location('portico_window_qa',HERE/'windows-desktop-smoke.py')
+spec=importlib.util.spec_from_file_location('ptsr_window_qa',HERE/'windows-desktop-smoke.py')
 qa=importlib.util.module_from_spec(spec);spec.loader.exec_module(qa)
 
 def wait_file(path):
