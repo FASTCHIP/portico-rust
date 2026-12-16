@@ -32,8 +32,8 @@ if (process.argv[2] === '--synthetic-terminal') {
 }
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { Server, utils } = require(process.env.PORTICO_QA_SSH2 || 'ssh2');
-const nativePty = require(process.env.PORTICO_QA_NODE_PTY || 'node-pty');
+const { Server, utils } = require(process.env.PTSR_QA_SSH2 || 'ssh2');
+const nativePty = require(process.env.PTSR_QA_NODE_PTY || 'node-pty');
 const { OPEN_MODE: O, STATUS_CODE: S } = utils.sftp;
 // ssh2 1.17 drops a leading zero byte from the ed25519 public key it embeds in
 // a freshly generated private key, so ~1 key in 300 comes back unparseable
@@ -208,7 +208,7 @@ function makeSftp(sftp, connection) {
   const ok = (id) => sftp.status(id, S.OK);
   const fail = (id) => sftp.status(id, S.FAILURE);
   const missing = (id) => sftp.status(id, S.NO_SUCH_FILE);
-  const isStage = p => p.split('/').pop().startsWith('.portico-');
+  const isStage = p => p.split('/').pop().startsWith('.ptsr-');
   const attributes = (p) => {
     const m = meta.get(p) || { mode: dirs.has(p)?0o40755:0o100600, uid:1000, gid:1000, mtime:1700000000 };
     const mode = editFixture && p==='/link.txt' ? 0o120777 : m.mode;
@@ -337,10 +337,10 @@ function makeSftp(sftp, connection) {
     if(editFixture)editWrites++;
     return fail(id);
   });
-  sftp.on('CLOSE', (id, h) => {const item=get(h);if(!item || !handles.delete(h.toString('hex')))return fail(id);if(editFixture && item.flags!==undefined)editCloses++;if(item.p?.startsWith('/cancel/.portico-'))cancelStageCloses++;ok(id);});
+  sftp.on('CLOSE', (id, h) => {const item=get(h);if(!item || !handles.delete(h.toString('hex')))return fail(id);if(editFixture && item.flags!==undefined)editCloses++;if(item.p?.startsWith('/cancel/.ptsr-'))cancelStageCloses++;ok(id);});
   sftp.on('REMOVE', (id, p) => {
     // Prove the existing destination is never unlinked.
-    if (!p.split('/').pop().startsWith('.portico-')) {
+    if (!p.split('/').pop().startsWith('.ptsr-')) {
       removeRequests++;
       // Only the entry the user confirmed may leave the peer.
       if (!deletable.delete(p)) throw Error(`attempted to remove ${p}`);
@@ -689,7 +689,7 @@ process.stdin.on('data', chunk => {
     else if(editFixture && line==='save-reject')rejectRename=true;
     else if(editFixture && line==='save-refuse-meta')refuseSetstat=true;
     else if(editFixture && line==='edit-info'){const m=meta.get('/edit.conf')||{mode:0,uid:-1,gid:-1,mtime:0};process.stdout.write(`${(m.mode&0o7777).toString(8)} ${m.uid} ${m.gid} ${files.has('/edit.conf')?files.get('/edit.conf').length:-1} ${m.mtime}\n`);}
-    else if(editFixture && line==='stage-list')process.stdout.write(`${[...files.keys()].filter(p=>p.split('/').pop().startsWith('.portico-')).length}\n`);
+    else if(editFixture && line==='stage-list')process.stdout.write(`${[...files.keys()].filter(p=>p.split('/').pop().startsWith('.ptsr-')).length}\n`);
     else if(editFixture && line.startsWith('mutate-after '))mutateAt=Number(line.slice(13));
     else if(editFixture && process.argv.includes('--multi-editor') && /^multi-hex \/(edit\.conf|empty\.txt|other\.yaml)$/.test(line))process.stdout.write(files.get(line.slice(10)).toString('hex')+'\n');
     else if(editFixture && line==='edit-hex')process.stdout.write(`${files.get('/edit.conf').toString('hex')}\n`);

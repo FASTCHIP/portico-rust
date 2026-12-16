@@ -53,7 +53,7 @@ pub enum KeyError {
     DuplicateId,
     DuplicateFingerprint,
     UnknownId,
-    /// A stored record is not a valid `portico-keys;1` document.
+    /// A stored record is not a valid `ptsr-keys;1` document.
     BadDocument,
 }
 
@@ -68,7 +68,7 @@ impl fmt::Display for KeyError {
             Self::DuplicateId => "key id is already used",
             Self::DuplicateFingerprint => "this key is already in the list",
             Self::UnknownId => "no such key in the list",
-            Self::BadDocument => "stored key list is not a valid portico-keys;1 record",
+            Self::BadDocument => "stored key list is not a valid ptsr-keys;1 record",
         };
         f.write_str(text)
     }
@@ -298,7 +298,7 @@ pub const MAX_KEYS: usize = 128;
 pub const MAX_KEY_RECORD: usize = 65536;
 
 /// First line of every stored record. Changing it invalidates old readers.
-const RECORD_HEADER: &str = "portico-keys;1";
+const RECORD_HEADER: &str = "ptsr-keys;1";
 fn record_id(text: &str) -> Result<u64, KeyError> {
     if text.starts_with('0') || !text.bytes().all(|c| c.is_ascii_digit()) {
         return Err(KeyError::BadDocument);
@@ -332,7 +332,7 @@ impl Algorithm {
 }
 
 impl KeyList {
-    /// Serializes the list into the `portico-keys;1` record.
+    /// Serializes the list into the `ptsr-keys;1` record.
     ///
     /// LF line endings, tab separated fields. Every field is validated by
     /// [`KeyList::add`] to be free of control characters and tabs, so the
@@ -364,7 +364,7 @@ impl KeyList {
         out
     }
 
-    /// Parses a `portico-keys;1` record.
+    /// Parses a `ptsr-keys;1` record.
     ///
     /// Strict by design: a structural problem is [`KeyError::BadDocument`], and
     /// every entry goes through [`KeyList::add`], so an invalid label, comment,
@@ -741,8 +741,8 @@ mod tests {
 
     #[test]
     fn empty_list_encodes_header_only_and_parses_back() {
-        assert_eq!(KeyList::new().encode(), "portico-keys;1\n");
-        let back = KeyList::parse("portico-keys;1\n").expect("header only is valid");
+        assert_eq!(KeyList::new().encode(), "ptsr-keys;1\n");
+        let back = KeyList::parse("ptsr-keys;1\n").expect("header only is valid");
         assert!(back.is_empty());
         assert!(
             KeyList::parse("")
@@ -776,40 +776,40 @@ mod tests {
 
     #[test]
     fn header_and_line_structure_are_checked() {
-        assert_eq!(bad("portico-keys;2\n"), KeyError::BadDocument);
-        assert_eq!(bad("portico-keys;1\r\n"), KeyError::BadDocument);
-        assert_eq!(bad("portico-keys;1\nX\t1\n"), KeyError::BadDocument);
-        assert_eq!(bad("portico-keys;1\n\n"), KeyError::BadDocument);
+        assert_eq!(bad("ptsr-keys;2\n"), KeyError::BadDocument);
+        assert_eq!(bad("ptsr-keys;1\r\n"), KeyError::BadDocument);
+        assert_eq!(bad("ptsr-keys;1\nX\t1\n"), KeyError::BadDocument);
+        assert_eq!(bad("ptsr-keys;1\n\n"), KeyError::BadDocument);
         assert_eq!(
             bad("E\t1\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tk\t\t/k\n"),
             KeyError::BadDocument
         );
-        assert_eq!(bad("portico-keys;1\nde\t1\n"), KeyError::BadDocument);
+        assert_eq!(bad("ptsr-keys;1\nde\t1\n"), KeyError::BadDocument);
     }
 
     #[test]
     fn entry_fields_are_checked() {
         let line = |id: &str, algo: &str, tail: &str| {
-            format!("portico-keys;1\nE\t{id}\t{algo}\t{FP_A}\tk\t\t/k{tail}\n")
+            format!("ptsr-keys;1\nE\t{id}\t{algo}\t{FP_A}\tk\t\t/k{tail}\n")
         };
         assert_eq!(bad(&line("x", "ed25519", "")), KeyError::BadDocument);
         assert_eq!(bad(&line("1", "dsa-1024", "")), KeyError::BadDocument);
         assert_eq!(bad(&line("1", "ed25519", "\textra")), KeyError::BadDocument);
         assert_eq!(
-            bad("portico-keys;1\nE\t1\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tk\n"),
+            bad("ptsr-keys;1\nE\t1\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tk\n"),
             KeyError::BadDocument,
             "short line is refused, not padded"
         );
         assert_eq!(
             bad(&format!(
-                "portico-keys;1\nE\t1\ted25519\t{FP_A}\tla\tbel\t\t/k\n"
+                "ptsr-keys;1\nE\t1\ted25519\t{FP_A}\tla\tbel\t\t/k\n"
             )),
             KeyError::BadDocument,
             "a tab inside the label is indistinguishable from a field break"
         );
         assert_eq!(
             bad(&format!(
-                "portico-keys;1\nE\t1\ted25519\t{}\tk\t\t/k\n",
+                "ptsr-keys;1\nE\t1\ted25519\t{}\tk\t\t/k\n",
                 "A".repeat(42)
             )),
             KeyError::BadFingerprint,
@@ -817,7 +817,7 @@ mod tests {
         );
         assert_eq!(
             bad(&format!(
-                "portico-keys;1\nE\t1\ted25519\t{FP_A}\tk\t\trelative\n"
+                "ptsr-keys;1\nE\t1\ted25519\t{FP_A}\tk\t\trelative\n"
             )),
             KeyError::BadPath
         );
@@ -825,7 +825,7 @@ mod tests {
 
     #[test]
     fn catalog_ids_are_canonical_and_non_zero() {
-        let row = |id: &str| format!("portico-keys;1\nE\t{id}\ted25519\t{FP_A}\tkey\t\t/file\n");
+        let row = |id: &str| format!("ptsr-keys;1\nE\t{id}\ted25519\t{FP_A}\tkey\t\t/file\n");
         for id in ["+1", "01", "0", "18446744073709551616"] {
             assert_eq!(bad(&row(id)), KeyError::BadDocument);
             assert_eq!(
@@ -856,30 +856,30 @@ mod tests {
     #[test]
     fn duplicates_are_refused() {
         let twice = format!(
-            "portico-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nE\t1\ted25519\t{FP_B}\tb\t\t/b\n"
+            "ptsr-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nE\t1\ted25519\t{FP_B}\tb\t\t/b\n"
         );
         assert_eq!(bad(&twice), KeyError::DuplicateId);
         let same_key = format!(
-            "portico-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nE\t2\ted25519\t{FP_A}\tb\t\t/b\n"
+            "ptsr-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nE\t2\ted25519\t{FP_A}\tb\t\t/b\n"
         );
         assert_eq!(bad(&same_key), KeyError::DuplicateFingerprint);
     }
 
     #[test]
     fn default_line_rules() {
-        assert_eq!(bad("portico-keys;1\nD\t9\n"), KeyError::UnknownId);
-        let twice = format!("portico-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nD\t1\nD\t1\n");
+        assert_eq!(bad("ptsr-keys;1\nD\t9\n"), KeyError::UnknownId);
+        let twice = format!("ptsr-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nD\t1\nD\t1\n");
         assert_eq!(bad(&twice), KeyError::BadDocument);
-        let early = format!("portico-keys;1\nD\t1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\n");
+        let early = format!("ptsr-keys;1\nD\t1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\n");
         assert_eq!(bad(&early), KeyError::BadDocument);
-        let no_newline = format!("portico-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nD\t1");
+        let no_newline = format!("ptsr-keys;1\nE\t1\ted25519\t{FP_A}\ta\t\t/a\nD\t1");
         let list = KeyList::parse(&no_newline).expect("missing final newline is accepted");
         assert_eq!(list.default_id(), Some(1));
     }
 
     #[test]
     fn limits_are_enforced() {
-        let mut doc = String::from("portico-keys;1\n");
+        let mut doc = String::from("ptsr-keys;1\n");
         for n in 0..MAX_KEYS as u64 + 1 {
             doc.push_str(&format!(
                 "E\t{}\ted25519\t{}\tk{n}\t\t/k{n}\n",
@@ -892,7 +892,7 @@ mod tests {
             KeyError::BadDocument,
             "129 entries must not load"
         );
-        let huge = format!("portico-keys;1\n{}\n", "a".repeat(MAX_KEY_RECORD));
+        let huge = format!("ptsr-keys;1\n{}\n", "a".repeat(MAX_KEY_RECORD));
         assert_eq!(bad(&huge), KeyError::BadDocument);
     }
 

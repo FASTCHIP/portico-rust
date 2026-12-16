@@ -74,7 +74,7 @@ impl PtsrApp {
                 Dialog::About => {
                     ui.heading(t("О приложении", "About PTSR"));
                     ui.strong(ptsr_model::build_label());
-                    ui.label(t("ПТСР · Персональный Терминал Сессий и Ресурсов", "Personal Terminal Suite for Remote Access"));
+                    ui.label(t("ПТСР · Персональный Терминал Сессий и Ресурсов", "Personal Terminal for Sessions and Resources"));
                     ui.label(t("PTSR — всё под контролем. Почти.", "Keep calm and reconnect."));
                     ui.label(t("Автор PTSR: fastchip · MIT", "PTSR author: fastchip · MIT"));
                     ui.collapsing(t("Лицензия PTSR", "PTSR license"), |ui| {

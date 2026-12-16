@@ -39,7 +39,7 @@ impl Fixture {
     }
     fn start_args(args: &[&str]) -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let node = std::env::var_os("PORTICO_QA_NODE")
+        let node = std::env::var_os("PTSR_QA_NODE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 let known = PathBuf::from("C:/Program Files/nodejs/node.exe");
@@ -1133,7 +1133,7 @@ async fn tree_upload_root_uses_one_separator_for_publish_and_verification() {
             sftp.download(&path, &downloads.0, &name).await.unwrap();
             assert_eq!(std::fs::read(downloads.0.join(name)).unwrap(), data);
         }
-        assert!(!status.contains(".portico-"));
+        assert!(!status.contains(".ptsr-"));
     }
     sftp.close().await.unwrap();
     session.close().await.unwrap();

@@ -15,7 +15,7 @@
 `sha256: 9e144c48e9d9acb43ebd5085001b83e6b6843e60e1dff3ddcb702fe40c7bd4e4`
 
 The file is shipped unmodified and embedded with `include_bytes!` from
-`crates/portico-desktop/src/ui_fonts.rs`, so nothing is read from the system at
+`crates/ptsr-desktop/src/ui_fonts.rs`, so nothing is read from the system at
 runtime and no Windows font file is redistributed. Weight selection passes
 `wght` 300/400/700 as a variation coordinate (`FontTweak::coords`), which makes
 `epaint`/`harfrust` instance the real outlines at one and the same font size —

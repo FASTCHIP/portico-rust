@@ -58,19 +58,9 @@ fn check_read_only(path: &Path) {
     assert_eq!(opens(), before, "snapshot decrypted a password");
     assert_eq!(snapshot.accounts.len(), 1);
     assert_eq!(snapshot.profiles.len(), 1);
-    // Both file formats use metadata only even when both credential classes exist.
-    for (name, format) in [
-        (
-            "native-fixture.json",
-            crate::adapter::ExportFormat::NativeJson,
-        ),
-        (
-            "legacy-fixture.json",
-            crate::adapter::ExportFormat::PorticoJson,
-        ),
-    ] {
-        let file = path.join(name);
-        store.export_metadata_file(&file, format).unwrap();
+    {
+        let file = path.join("native-fixture.json");
+        store.export_metadata_file(&file).unwrap();
         let output = fs::read_to_string(&file).unwrap();
         for forbidden in [
             MARKER,
@@ -138,8 +128,7 @@ fn a_manual_macro_is_not_opened_for_startup_snapshot_or_metadata_export() {
     assert_eq!(s.snapshot().macros.len(), 1);
     assert_eq!(opens(), baseline);
     let dest = tmp.path().join("control.json");
-    s.export_metadata_file(&dest, crate::adapter::ExportFormat::PorticoJson)
-        .unwrap();
+    s.export_metadata_file(&dest).unwrap();
     assert!(!fs::read_to_string(dest).unwrap().contains("Short macro"));
     assert_eq!(opens(), baseline);
     s.use_macro(&m.id, |line| assert_eq!(line, "echo private-fixture-step"))

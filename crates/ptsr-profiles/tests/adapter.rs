@@ -6,11 +6,10 @@ use std::{
 use ptsr_model::{PasswordChange, ProfileDraft, Protocol};
 use ptsr_profiles::{
     Error, Store,
-    adapter::{ExportFormat, ImportFormat, preview_import_file},
+    adapter::{ImportFormat, preview_import_file},
 };
 use serde_json::{Value, json};
 
-const PINS: &str = "ssh-pins-v1.json";
 const KEY: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: &str = "never-retain-secret-marker";
 
@@ -86,93 +85,17 @@ fn imported_rdp_domain_user_can_save_a_manual_password_and_resolution_then_reope
     );
 }
 #[test]
-fn legacy_whitelist_is_independent_of_secret_options_and_selection_is_atomic() {
-    let tmp = fixture();
-    let root = tmp.path();
-    let session = json!({
-        "id": "legacy-id-ignored", "name": "Тест $(echo text)", "folder": "Группа\\Подгруппа",
-        "protocol": "ssh", "cfg": {"auth": "key", "host": "legacy.invalid", "port": "0022", "username": "DOMAIN\\%USERNAME%"}
-    });
-    let mut tainted = session.clone();
-    tainted["cfg"]["password"] = format!("enc2:{SECRET}").into();
-    tainted["cfg"]["privateKeyPath"] = format!("target/{SECRET}").into();
-    tainted["cfg"]["jump"] = json!({"host": "jump.invalid", "password": SECRET});
-    tainted["cfg"]["pin"] = SECRET.into();
-    tainted["cfg"]["rdpCardLogin"] = true.into();
-    tainted["macro"] = SECRET.into();
-    tainted["accountPick"] = SECRET.into();
-    let mut rdp = json!({"name":"desktop", "protocol":"rdp", "cfg":{"host":"rdp.invalid", "port":3389,"auth":"password", "rdpCardLogin":true,"password":SECRET}});
-    let bare = write(
-        root,
-        "bare.json",
-        &serde_json::to_vec(&json!([session])).unwrap(),
-    );
-    let bundle = |sessions: Vec<Value>| json!({"format":"portico-sessions-v1", "sessions":sessions, "folders":["Пустая"], "pins":[SECRET], "accounts":[SECRET]});
-    let full = write(
-        root,
-        "bundle.json",
-        &serde_json::to_vec(&bundle(vec![tainted, rdp.clone()])).unwrap(),
-    );
-    let pristine = fs::read(&full).unwrap();
-    let p0 = preview_import_file(&bare, ImportFormat::PorticoJson).unwrap();
-    let p = preview_import_file(&full, ImportFormat::PorticoJson).unwrap();
-    assert_eq!(p.rows()[0], p0.rows()[0]);
-    assert_eq!(
-        p.source_folders().iter().collect::<Vec<_>>(),
-        vec!["Пустая"]
-    );
-    assert_eq!(p.skipped(), 0);
-    assert_eq!(
-        serde_json::to_value(p.rows()).unwrap(),
-        json!([
-            {"name":"Тест $(echo text)","folder":"Группа/Подгруппа","protocol":"ssh","host":"legacy.invalid","port":22,"username":"DOMAIN\\%USERNAME%"},
-            {"name":"desktop","folder":"","protocol":"rdp","host":"rdp.invalid","port":3389,"username":""}
-        ])
-    );
-    assert!(!format!("{p:?}").contains(SECRET));
-    let store_path = root.join("store");
-    let mut store = Store::open(&store_path).unwrap();
-    assert_eq!(store.apply_import_preview(&p, &[], false).unwrap(), 0);
-    let db = store_path.join("profiles-v1.json");
-    assert!(!db.exists());
-    store.pin_ssh_key("legacy.invalid", 22, KEY).unwrap();
-    let pins_before = fs::read(store_path.join(PINS)).unwrap();
-    assert!(matches!(
-        store.apply_import_preview(&p, &[0, 2], true),
-        Err(Error::InvalidInput(_))
-    ));
-    assert!(!db.exists());
-    assert_eq!(store.apply_import_preview(&p, &[0, 0], false).unwrap(), 1);
-    let s = store.snapshot();
-    assert_eq!(s.profiles.len(), 1);
-    assert!(s.accounts.is_empty());
-    assert!(!s.profiles[0].has_password);
-    assert!(!s.folders.contains(&"Пустая".to_owned()));
-    assert_ne!(s.profiles[0].id, "legacy-id-ignored");
-    let stored = fs::read(&db).unwrap();
-    // Applying a captured preview should not re-read the input, even if it has changed.
-    assert_eq!(fs::read(&full).unwrap(), pristine);
-    rdp["cfg"]["host"] = "replacement.invalid".into();
-    fs::write(&full, serde_json::to_vec(&bundle(vec![rdp])).unwrap()).unwrap();
-    assert_eq!(store.apply_import_preview(&p, &[0], false).unwrap(), 0);
-    assert_eq!(fs::read(&db).unwrap(), stored);
-    assert_eq!(store.apply_import_preview(&p, &[1, 0], true).unwrap(), 1);
-    let final_snapshot = store.snapshot();
-    assert_eq!(final_snapshot.profiles[1].host, "rdp.invalid");
-    assert!(final_snapshot.profiles.iter().all(|r| !r.has_password));
-    assert!(final_snapshot.folders.contains(&"Пустая".to_owned()));
-    assert_eq!(fs::read(store_path.join(PINS)).unwrap(), pins_before);
-    assert!(
-        !String::from_utf8(fs::read(&db).unwrap())
-            .unwrap()
-            .contains(SECRET)
-    );
-    drop(store);
-    let mut store = Store::open(&store_path).unwrap();
-    assert_eq!(store.apply_import_preview(&p, &[0, 1], true).unwrap(), 0);
-    assert_eq!(store.snapshot(), final_snapshot);
+fn native_rejects_foreign_formats_and_embedded_secrets() {
+    let dir = fixture();
+    let path = dir.path().join("book.json");
+    for value in [
+        json!({"format":"foreign-sessions-v1","folders":[],"sessions":[]}),
+        json!({"format":"ptsr-sessions-v1","folders":[],"sessions":[{"name":"example","folder":"","host":"example.invalid","port":22,"username":"test","protocol":"ssh","password":"not-importable"}]}),
+    ] {
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(preview_import_file(&path, ImportFormat::NativeJson).is_err());
+    }
 }
-
 #[test]
 fn source_style_moba_bookmarks_only_across_encodings() {
     let tmp = fixture();
@@ -326,9 +249,7 @@ fn native_preview_preserves_only_the_selected_profiles_tags_after_restart() {
         .save_profiles(vec![draft(22, vec![]), draft(2222, tags.clone())])
         .unwrap();
     let file = root.join("book.json");
-    source
-        .export_metadata_file(&file, ExportFormat::NativeJson)
-        .unwrap();
+    source.export_metadata_file(&file).unwrap();
     let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert!(data["sessions"][0].get("tags").is_none());
     assert_eq!(data["sessions"][1]["tags"], json!(tags));
@@ -350,7 +271,7 @@ fn native_preview_preserves_only_the_selected_profiles_tags_after_restart() {
 }
 
 #[test]
-fn legacy_export_shape_matches_source_contract_and_native_shape_is_unchanged() {
+fn native_export_is_metadata_only_and_round_trips() {
     let tmp = fixture();
     let root = tmp.path();
     let store_path = root.join("store");
@@ -376,47 +297,20 @@ fn legacy_export_shape_matches_source_contract_and_native_shape_is_unchanged() {
         )
         .unwrap();
     store.pin_ssh_key("host.invalid", 22, KEY).unwrap();
-    let targets = [
-        (
-            ExportFormat::NativeJson,
-            ImportFormat::NativeJson,
-            "native.json",
-        ),
-        (
-            ExportFormat::PorticoJson,
-            ImportFormat::PorticoJson,
-            "legacy.json",
-        ),
-    ];
-    for (export, import, name) in targets {
-        let file = root.join(name);
-        store.export_metadata_file(&file, export).unwrap();
-        let bytes = fs::read(&file).unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
-        match export {
-            ExportFormat::NativeJson => assert_eq!(
-                value,
-                serde_json::to_value(store.export_metadata().unwrap()).unwrap()
-            ),
-            // Fixed independently of the Rust parser: profileIpc requires format/folders/sessions;
-            // profiles.ts metadata requires a valid ID and a cfg.auth enum value.
-            ExportFormat::PorticoJson => assert_eq!(
-                value,
-                json!({
-                    "format":"portico-sessions-v1", "folders":["Empty/Child"], "sessions":[{
-                        "id":"sess-export-0","name":"Display","folder":"One/Two","protocol":"rdp",
-                        "cfg":{"host":"host.invalid","port":3390,"username":"some-user","auth":"password"}
-                    }]
-                })
-            ),
-        }
-        let text = std::str::from_utf8(&bytes).unwrap();
-        assert!(!text.contains(&row.id) && !text.contains(KEY));
-        assert!(store.export_metadata_file(&file, export).is_err());
-        assert_eq!(fs::read(&file).unwrap(), bytes);
-        let preview = preview_import_file(&file, import).unwrap();
-        assert_eq!(store.apply_import_preview(&preview, &[0], true).unwrap(), 0);
-    }
+    let file = root.join("native.json");
+    store.export_metadata_file(&file).unwrap();
+    let bytes = fs::read(&file).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        value,
+        serde_json::to_value(store.export_metadata().unwrap()).unwrap()
+    );
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(!text.contains(&row.id) && !text.contains(KEY));
+    assert!(store.export_metadata_file(&file).is_err());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    let preview = preview_import_file(&file, ImportFormat::NativeJson).unwrap();
+    assert_eq!(store.apply_import_preview(&preview, &[0], true).unwrap(), 0);
 }
 
 #[test]
@@ -425,10 +319,11 @@ fn selected_file_boundary_is_bounded_and_rejects_live_names_and_bad_json() {
     let root = tmp.path();
     let path = write(root, "bounded.json", b"[]");
     let mut padding = vec![b' '; 16 * 1024 * 1024];
-    padding[..2].copy_from_slice(b"[]");
+    let empty = br#"{"format":"ptsr-sessions-v1","folders":[],"sessions":[]}"#;
+    padding[..empty.len()].copy_from_slice(empty);
     fs::write(&path, &padding).unwrap();
     assert!(
-        preview_import_file(&path, ImportFormat::PorticoJson)
+        preview_import_file(&path, ImportFormat::NativeJson)
             .unwrap()
             .rows()
             .is_empty()
@@ -440,18 +335,18 @@ fn selected_file_boundary_is_bounded_and_rejects_live_names_and_bad_json() {
         .set_len(16 * 1024 * 1024 + 1)
         .unwrap();
     assert!(matches!(
-        preview_import_file(&path, ImportFormat::PorticoJson),
+        preview_import_file(&path, ImportFormat::NativeJson),
         Err(Error::Limit)
     ));
-    assert!(preview_import_file(root, ImportFormat::PorticoJson).is_err());
-    assert!(preview_import_file(Path::new("relative.json"), ImportFormat::PorticoJson).is_err());
+    assert!(preview_import_file(root, ImportFormat::NativeJson).is_err());
+    assert!(preview_import_file(Path::new("relative.json"), ImportFormat::NativeJson).is_err());
     let working = write(root, "profiles-v1.json", b"[]");
     assert!(matches!(
-        preview_import_file(&working, ImportFormat::PorticoJson),
+        preview_import_file(&working, ImportFormat::NativeJson),
         Err(Error::InvalidInput(_))
     ));
     for raw in [
-        r#"{"format":"portico-sessions-v1","folders":[],"sessions":[] }{}"#,
+        r#"{"format":"ptsr-sessions-v1","folders":[],"sessions":[] }{}"#,
         r#"{"version":1,"rows":[],"folders":[],"accounts":[]}"#,
         r#"[{"name":"Bad","protocol":"ssh","cfg":{"host":"host.invalid","port":0}}]"#,
         r#"[{"name":"Bad","protocol":"ssh","cfg":{"host":"host.invalid","port":22,"username":"x\nscript"}}]"#,
@@ -460,7 +355,7 @@ fn selected_file_boundary_is_bounded_and_rejects_live_names_and_bad_json() {
         fs::write(&path, raw).unwrap();
         assert!(
             matches!(
-                preview_import_file(&path, ImportFormat::PorticoJson),
+                preview_import_file(&path, ImportFormat::NativeJson),
                 Err(Error::InvalidInput(_))
             ),
             "accepted malformed fixture: {raw}"

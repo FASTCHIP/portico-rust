@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{Error, Result, vault::Credential};
 
 pub(crate) const MAX_ROWS: usize = 25_000;
-pub(crate) const EXPORT_FORMAT: &str = "portico-rust-sessions-v1";
+pub(crate) const EXPORT_FORMAT: &str = "ptsr-sessions-v1";
 
 fn nullable<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -249,7 +249,7 @@ impl SessionFields {
     pub fn password_binding(&self, id: &str, gateway: Option<&ptsr_model::GatewayRef>) -> Vec<u8> {
         if let Some(g) = gateway {
             return serde_json::to_vec(&(
-                "portico.profile.jump.v1",
+                "ptsr.profile.jump.v1",
                 id,
                 g,
                 self.protocol,
@@ -261,7 +261,7 @@ impl SessionFields {
         }
         // Metadata only; domain separator and exact destination prevent ciphertext transplant.
         serde_json::to_vec(&(
-            "portico.profile.password.v1",
+            "ptsr.profile.password.v1",
             id,
             self.protocol,
             &self.host,
@@ -311,7 +311,7 @@ impl Profile {
 }
 
 pub(crate) fn account_binding(meta: &AccountMeta) -> Vec<u8> {
-    serde_json::to_vec(&("portico.account.password.v1", &meta.id, &meta.username))
+    serde_json::to_vec(&("ptsr.account.password.v1", &meta.id, &meta.username))
         .expect("serializing a string tuple cannot fail")
 }
 

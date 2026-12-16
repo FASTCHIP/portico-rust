@@ -15,7 +15,7 @@ const KEY: [u8; 32] = [
     202, 214, 221, 66, 44, 115, 69, 63, 143, 231, 217, 210, 34, 84, 186, 94, 242, 47, 105, 100,
     157, 4, 205, 105, 12, 161, 160, 99, 74, 230, 33, 233,
 ];
-const DIR: &str = ".portico-tools-3.8a";
+const DIR: &str = ".ptsr-tools-3.8a";
 const TERMS: [&str; 5] = [
     "terminfo/s/screen",
     "terminfo/s/screen-256color",
@@ -192,7 +192,7 @@ async fn install(
     SystemRandom::new()
         .fill(&mut nonce)
         .map_err(|_| invalid())?;
-    let stage = format!("{home}/.portico-stage-{:032x}", u128::from_le_bytes(nonce));
+    let stage = format!("{home}/.ptsr-stage-{:032x}", u128::from_le_bytes(nonce));
     let mut dirs = Vec::new();
     let mut owned = Vec::new();
     let result = async {

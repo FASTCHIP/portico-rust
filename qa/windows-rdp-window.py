@@ -433,7 +433,7 @@ def run_input(w, io, peer, evidence, initial, record, args, home, session_start)
 
 
 def seed_home(args, home, clean, peer):
-    (home/'PORTICO-QA-OWNED').write_bytes(b'Portico RDP window fixture\n')
+    (home/'PTSR-QA-OWNED').write_bytes(b'PTSR RDP window fixture\n')
     payload = f'{peer.user}\n{peer.good}\n{peer.wrong}\n'.encode('ascii')
     child = sp.run([args.seed, home, str(peer.port)], cwd=home, env=clean, input=payload, capture_output=True,
                    timeout=15, creationflags=sp.CREATE_NO_WINDOW)

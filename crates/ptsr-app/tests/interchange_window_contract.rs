@@ -2,7 +2,7 @@ use ptsr_app::start;
 use ptsr_model::{
     Command, Event,
     command_queue::CommandSender,
-    interchange::{Destination, Operation, ResultEvent, Source},
+    interchange::{Operation, ResultEvent, Source},
 };
 use std::{path::Path, sync::mpsc::Receiver, time::Duration};
 fn send(tx: &CommandSender, op: Operation) {
@@ -19,8 +19,15 @@ fn read(rx: &Receiver<Event>) -> ResultEvent {
     }
 }
 fn source(path: &Path, names: &[&str]) {
-    let rows=names.iter().map(|name|serde_json::json!({"id":"never-reuse", "name": name, "folder":"Imported", "protocol":"ssh", "cfg":{"host":"127.0.0.1","port":22,"username":"synthetic","password":"secret-must-not-leak","privateKey":"another-secret","auth":"password"}})).collect::<Vec<_>>();
-    std::fs::write(path,serde_json::to_vec(&serde_json::json!({"format":"portico-sessions-v1","sessions":rows,"folders":["Extra"]})).unwrap()).unwrap();
+    let rows=names.iter().map(|name|serde_json::json!({"name":name,"folder":"Imported","protocol":"ssh","host":"127.0.0.1","port":22,"username":"synthetic"})).collect::<Vec<_>>();
+    std::fs::write(
+        path,
+        serde_json::to_vec(
+            &serde_json::json!({"format":"ptsr-sessions-v1","sessions":rows,"folders":["Extra"]}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
 }
 #[test]
 fn selection_is_explicit_frozen_one_use_and_export_is_metadata_only() {
@@ -35,7 +42,7 @@ fn selection_is_explicit_frozen_one_use_and_export_is_metadata_only() {
         Operation::Preview {
             request: 1,
             path: input.clone(),
-            format: Source::PorticoJson,
+            format: Source::NativeJson,
         },
     );
     let p = read(&rx);
@@ -81,7 +88,6 @@ fn selection_is_explicit_frozen_one_use_and_export_is_metadata_only() {
         Operation::Export {
             request: 3,
             path: out.clone(),
-            format: Destination::PorticoJson,
         },
     );
     assert!(matches!(read(&rx), ResultEvent::Exported { request: 3 }));
@@ -102,7 +108,6 @@ fn selection_is_explicit_frozen_one_use_and_export_is_metadata_only() {
         Operation::Export {
             request: 4,
             path: out.clone(),
-            format: Destination::NativeJson,
         },
     );
     assert!(matches!(read(&rx), ResultEvent::Rejected { .. }));
@@ -112,7 +117,7 @@ fn selection_is_explicit_frozen_one_use_and_export_is_metadata_only() {
         Operation::Preview {
             request: 5,
             path: out,
-            format: Source::PorticoJson,
+            format: Source::NativeJson,
         },
     );
     assert!(matches!(read(&rx), ResultEvent::Preview { .. }));
@@ -131,7 +136,7 @@ fn selection_is_explicit_frozen_one_use_and_export_is_metadata_only() {
         Operation::Preview {
             request: 6,
             path: input,
-            format: Source::PorticoJson,
+            format: Source::NativeJson,
         },
     );
     assert!(matches!(read(&rx), ResultEvent::Preview { request: 6, .. }));

@@ -20,8 +20,8 @@ use ptsr_model::rdp::clipboard::{
     capabilities, format_data_request, format_list, monitor_ready,
 };
 
-const PEER_ADDR: &str = "PORTICO_CLIP_PEER_ADDR";
-const PEER_MODE: &str = "PORTICO_CLIP_PEER_MODE";
+const PEER_ADDR: &str = "PTSR_CLIP_PEER_ADDR";
+const PEER_MODE: &str = "PTSR_CLIP_PEER_MODE";
 const PEER_TEST: &str = "peer_process_acts_as_the_remote_end";
 
 const PARENT_TEXT: &str = "текст из PTSR\nвторая строка";

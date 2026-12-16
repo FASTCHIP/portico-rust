@@ -2822,7 +2822,7 @@ mod tests {
         assert_eq!(files.len(), 1);
         let text = std::fs::read_to_string(&files[0]).unwrap();
         assert_eq!(
-            text, "portico-journal;1\nS\nO 15\nI 10\n",
+            text, "ptsr-journal;1\nS\nO 15\nI 10\n",
             "only counts, never content"
         );
         assert!(!text.contains("secret"));
@@ -3658,7 +3658,7 @@ mod tests {
             }
             assert!(ws.tab(pane).unwrap().ended() && !ws.recording(pane));
             assert!(ws.start_journal(pane).is_err());
-            let expected = "portico-journal;1\nS\nX disconnect\n";
+            let expected = "ptsr-journal;1\nS\nX disconnect\n";
             assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
             ws.event(Event::Bytes {
                 pane,
@@ -3690,7 +3690,7 @@ mod tests {
             .map(|e| e.unwrap().path())
             .collect();
         let text = std::fs::read_to_string(&files[0]).unwrap();
-        assert_eq!(text, "portico-journal;1\nS\nO 1\nX disconnect\n");
+        assert_eq!(text, "ptsr-journal;1\nS\nO 1\nX disconnect\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

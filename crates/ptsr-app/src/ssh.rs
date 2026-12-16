@@ -2126,12 +2126,12 @@ mod tests {
         assert!(offered_key(&store).is_none(), "no record offers nothing");
         store
                     .save_keys(
-                        "portico-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\thome-relative\n",
+                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\thome-relative\n",
                     )
                     .unwrap_err();
         store
                     .save_keys(
-                        "portico-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\n",
+                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\n",
                     )
                     .unwrap();
         assert_eq!(
@@ -2141,7 +2141,7 @@ mod tests {
         );
         store
                     .save_keys(
-                        "portico-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\nE\t2\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tother\t\t/home/user/.ssh/other\n",
+                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\nE\t2\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tother\t\t/home/user/.ssh/other\n",
                     )
                     .unwrap();
         assert!(
@@ -2150,7 +2150,7 @@ mod tests {
         );
         store
                     .save_keys(
-                        "portico-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\nE\t2\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tother\t\t/home/user/.ssh/other\nD\t2\n",
+                        "ptsr-keys;1\nE\t1\ted25519\te2zq7NBcN4pFMjFGGOlQd0FgF0GFA0GF0AEB0D0B0AX\twork\t\t/home/user/.ssh/id_ed25519\nE\t2\ted25519\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tother\t\t/home/user/.ssh/other\nD\t2\n",
                     )
                     .unwrap();
         assert_eq!(offered_key(&store).map(|e| e.id), Some(2));

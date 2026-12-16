@@ -11,7 +11,7 @@
 //! File layout, LF terminated, ASCII only:
 //!
 //! ```text
-//! portico-journal;1
+//! ptsr-journal;1
 //! S
 //! O 128
 //! I 12
@@ -23,7 +23,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 /// First line of every journal file. Changing it invalidates old readers.
-const HEADER: &[u8] = b"portico-journal;1\n";
+const HEADER: &[u8] = b"ptsr-journal;1\n";
 
 /// Writer for a separate, content-free session journal file.
 ///
@@ -221,7 +221,7 @@ mod tests {
         journal.input(12);
         journal.stop("user");
         assert!(!journal.is_open());
-        assert_eq!(read(&path), "portico-journal;1\nS\nO 128\nI 12\nX user\n");
+        assert_eq!(read(&path), "ptsr-journal;1\nS\nO 128\nI 12\nX user\n");
         assert_eq!(journal.entries(), 4);
     }
 
@@ -235,7 +235,7 @@ mod tests {
         journal.input(2);
         assert!(!journal.is_open());
         journal.output(3);
-        assert_eq!(read(&path), "portico-journal;1\nS\nO 1\nI 2\nX limit\n");
+        assert_eq!(read(&path), "ptsr-journal;1\nS\nO 1\nI 2\nX limit\n");
     }
 
     #[test]
@@ -245,7 +245,7 @@ mod tests {
         let mut journal = open_journal(&path, 2);
         journal.started();
         journal.stop("user");
-        assert_eq!(read(&path), "portico-journal;1\nS\nX user\n");
+        assert_eq!(read(&path), "ptsr-journal;1\nS\nX user\n");
     }
 
     #[test]
@@ -282,6 +282,6 @@ mod tests {
         journal.output(7);
         journal.input(9);
         journal.stop("user");
-        assert_eq!(read(&path), "portico-journal;1\nS\nX disconnect\n");
+        assert_eq!(read(&path), "ptsr-journal;1\nS\nX disconnect\n");
     }
 }

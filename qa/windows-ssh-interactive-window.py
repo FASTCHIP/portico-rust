@@ -180,7 +180,7 @@ def see(h, w, label, seconds=12):
 
 
 def seed_profile(seed, home, env, port):
-    (home / 'PORTICO-QA-OWNED').write_bytes(b'Portico SSH interactive QA\n')
+    (home / 'PTSR-QA-OWNED').write_bytes(b'PTSR SSH interactive QA\n')
     require(sp.run([str(seed), str(home), str(port)], cwd=home, env=env,
                    stdin=sp.DEVNULL, capture_output=True, timeout=15,
                    creationflags=sp.CREATE_NO_WINDOW).returncode == 0, 'isolated seed failed')

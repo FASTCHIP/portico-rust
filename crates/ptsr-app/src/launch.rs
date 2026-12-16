@@ -37,34 +37,13 @@ enum Action {
     Help,
     Version,
 }
-fn profile_home(base: &Path, current: &str, legacy: &str) -> Result<PathBuf> {
-    let new = base.join(current).join("profile");
-    let old = base.join(legacy).join("profile");
-    if !new.try_exists()? && old.try_exists()? {
-        return Ok(old);
-    }
-    Ok(new)
-}
-#[test]
-fn old_profile_is_used_until_a_new_profile_exists() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path();
-    let pick = || profile_home(base, "PTSR", "Portico-Rust").unwrap();
-    let new = base.join("PTSR/profile");
-    assert_eq!(pick(), new);
-    let old = base.join("Portico-Rust/profile");
-    std::fs::create_dir_all(&old).unwrap();
-    assert_eq!(pick(), old);
-    std::fs::create_dir_all(&new).unwrap();
-    assert_eq!(pick(), new);
-}
 fn default_home() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = PathBuf::from(
             std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow!("LOCALAPPDATA is not set"))?,
         );
-        profile_home(&base, "PTSR", "Portico-Rust")
+        Ok(base.join("PTSR/profile"))
     }
     #[cfg(not(windows))]
     {
@@ -72,7 +51,7 @@ fn default_home() -> Result<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .ok_or_else(|| anyhow!("No user data directory"))?;
-        profile_home(&base, "ptsr", "portico-rust")
+        Ok(base.join("ptsr/profile"))
     }
 }
 fn validate_local_absolute(path: &Path, label: &str) -> Result<()> {

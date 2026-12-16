@@ -7,7 +7,7 @@ spec=importlib.util.spec_from_file_location('jump_gui_helpers',HERE/'windows-app
 def run(a,r):
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4));checks=r['checks'];out=a.evidence
     with tempfile.TemporaryDirectory(dir=a.work,prefix='jump-window-') as name:
-        h=Path(name);env=sm.child_env(h);(h/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n');db=h/'profile/profiles-v1.json';pinpath=h/'profile/ssh-pins-v1.json'
+        h=Path(name);env=sm.child_env(h);(h/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n');db=h/'profile/profiles-v1.json';pinpath=h/'profile/ssh-pins-v1.json'
         def start(w):
             row=w.choose(lambda n:n.startswith('▣') and 'QA Target' in n);w.click(row['name']);w.click(w.choose(lambda n:n.startswith('▷') and 'Connect' in n)['name'])
         def see(w,s):return w.choose(lambda n:n==s)

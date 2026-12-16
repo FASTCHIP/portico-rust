@@ -178,12 +178,12 @@ mod tests {
         let saved = SavedForwards::load("");
         assert!(saved.readable());
         assert_eq!(saved.list().len(), 0);
-        assert_eq!(saved.text().as_deref(), Some("portico-forward;1\n"));
+        assert_eq!(saved.text().as_deref(), Some("ptsr-forward;1\n"));
     }
 
     #[test]
     fn valid_text_round_trips_through_text() {
-        let text = "portico-forward;1\nfwd-1 local my%20rule 1 2222 22 10.0.0.5\nfwd-2 socks proxy 0 1080 0\n";
+        let text = "ptsr-forward;1\nfwd-1 local my%20rule 1 2222 22 10.0.0.5\nfwd-2 socks proxy 0 1080 0\n";
         let saved = SavedForwards::load(text);
         assert!(saved.readable());
         assert_eq!(saved.list().len(), 2);

@@ -5,7 +5,7 @@
 
 use super::*;
 
-const MAGIC: &str = "portico-layout;1;";
+const MAGIC: &str = "ptsr-layout;1;";
 const MAX_GROUPS: usize = 16;
 const MAX_GROUP_PANES: usize = 4;
 const MAX_PANE_INDEX: usize = 31;
@@ -710,7 +710,7 @@ mod tests {
     fn restore_ignores_corrupt_record_and_open_panes() {
         let (mut ws, _commands) = workspace();
         ws.snapshot.profiles.push(profile("p1", "Fixture"));
-        ws.restore_layout("portico-layout;9\n2;0;0;p1");
+        ws.restore_layout("ptsr-layout;9\n2;0;0;p1");
         assert!(ws.tabs.is_empty() && ws.groups.is_empty());
         ws.local();
         assert_eq!(ws.tabs.len(), 1);
@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn layout_disk_unrecognized_text_does_not_arm_saving_on_later_edits() {
-        for data in ["foreign", "portico-layout;1;0\n1;0;0,1;"] {
+        for data in ["foreign", "ptsr-layout;1;0\n1;0;0,1;"] {
             let (mut ws, commands) = workspace();
             ws.event(Event::Layout(data.into()));
             assert!(!ws.notice.is_empty());

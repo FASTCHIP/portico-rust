@@ -21,7 +21,7 @@ fn main() -> Result<()> {
             && ["HOME", "USERPROFILE"]
                 .iter()
                 .all(|key| std::env::var_os(key).is_some_and(|p| p == root.as_os_str()))
-            && std::fs::read(root.join("PORTICO-QA-OWNED"))? == b"Portico RDP window fixture\n"
+            && std::fs::read(root.join("PTSR-QA-OWNED"))? == b"PTSR RDP window fixture\n"
             && !root.join("profile").exists(),
         "refusing an existing profile or non-QA home"
     );

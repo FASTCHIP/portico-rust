@@ -20,7 +20,7 @@ def sizes(status,connection):
 
 def exercise(a,gate):
     with tempfile.TemporaryDirectory(dir=a.work,prefix='terminal-split-ssh-') as name:
-        home=Path(name).resolve();env=qa.child_env(home);(home/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n')
+        home=Path(name).resolve();env=qa.child_env(home);(home/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n')
         with qa.Peer(a.node,env,home) as peer:
             subprocess.run([a.seed,str(home),str(peer.port)],cwd=home,env=env,check=True,capture_output=True,timeout=10)
             with qa.Window(a.exe,home,env) as w:

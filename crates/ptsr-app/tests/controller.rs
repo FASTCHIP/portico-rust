@@ -100,7 +100,7 @@ fn key_catalog_acknowledges_only_durable_edits_and_reloads_after_restart() {
     };
     assert_eq!(read(&app).as_deref(), Some(""));
     let text = format!(
-        "portico-keys;1\nE\t1\ted25519\t{}\tОфис\tкомментарий\tC:/Тест/ключ\nD\t1\n",
+        "ptsr-keys;1\nE\t1\ted25519\t{}\tОфис\tкомментарий\tC:/Тест/ключ\nD\t1\n",
         "A".repeat(43)
     );
     app.send(Command::SaveKeys(text.clone()));
@@ -456,11 +456,11 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
                     });
                     app.send(Command::Input {
                         pane,
-                        bytes: b"Write-Output ('PorticoAppProof' + (21*11))\r".to_vec(),
+                        bytes: b"Write-Output ('PTSRAppProof' + (21*11))\r".to_vec(),
                     });
                     sent = true;
                 }
-                if sent && drawn.contains(&format!("PorticoAppProof{}", 21 * 11)) {
+                if sent && drawn.contains(&format!("PTSRAppProof{}", 21 * 11)) {
                     passed = true;
                 }
             }
@@ -3126,7 +3126,7 @@ fn sftp_transfer_cancel_frees_the_slot_and_leaves_the_pane_alive() {
     });
     let leftovers = server.status()["files"].to_string();
     assert!(
-        !leftovers.contains("/cancel/.portico-"),
+        !leftovers.contains("/cancel/.ptsr-"),
         "a cancelled upload left its stage behind: {leftovers}"
     );
     // A cancelled transfer must never finish later: the abandoned request is
@@ -3741,8 +3741,8 @@ fn pin_limit_never_returns_a_plausible_prefix_on_list_or_refused_revoke() {
 fn forward_disk_external_change_blocks_even_a_second_save_until_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("forwards-v1.txt");
-    let original = "portico-forward;1\nrule-a socks proxy 0 1080 0\n";
-    let changed = "portico-forward;1\nrule-a socks proxy 1 1080 0\n";
+    let original = "ptsr-forward;1\nrule-a socks proxy 0 1080 0\n";
+    let changed = "ptsr-forward;1\nrule-a socks proxy 1 1080 0\n";
     std::fs::write(&file, original).unwrap();
     let mut app = App::new(tmp.path());
     assert!(
@@ -3751,7 +3751,7 @@ fn forward_disk_external_change_blocks_even_a_second_save_until_restart() {
     assert!(matches!(app.event(), Event::Keys(_)));
     std::fs::write(&file, changed).unwrap();
     for _ in 0..2 {
-        app.send(Command::SaveForwards("portico-forward;1\n".into()));
+        app.send(Command::SaveForwards("ptsr-forward;1\n".into()));
         app.send(Command::ListRdpPins);
         assert!(matches!(app.event(), Event::Notice(_)));
         assert!(matches!(app.event(), Event::ForwardsUnavailable));
@@ -3778,7 +3778,7 @@ fn forward_disk_unreadable_is_not_an_empty_editable_list() {
             Event::ForwardsUnavailable
         ));
         assert!(matches!(app.event(), Event::Keys(_)));
-        app.send(Command::SaveForwards("portico-forward;1\n".into()));
+        app.send(Command::SaveForwards("ptsr-forward;1\n".into()));
         app.send(Command::ListRdpPins);
         assert!(matches!(app.event(), Event::Notice(_)));
         assert!(matches!(app.event(), Event::ForwardsUnavailable));
@@ -3790,8 +3790,8 @@ fn forward_disk_unreadable_is_not_an_empty_editable_list() {
 
 #[test]
 fn layout_disk_edit_or_deletion_is_not_consent_to_overwrite() {
-    let record = "portico-layout;1;0";
-    let other = "portico-layout;1;0\n1;0;0;";
+    let record = "ptsr-layout;1;0";
+    let other = "ptsr-layout;1;0\n1;0;0;";
     for initial in [None, Some(record)] {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("layout-v1.txt");
@@ -3829,13 +3829,13 @@ fn layout_disk_only_confirmed_writes_advance_the_expected_bytes() {
     let file = tmp.path().join("layout-v1.txt");
     let mut app = App::new(tmp.path());
     app.until(|e| matches!(e, Event::Keys(_)));
-    let record = "portico-layout;1;0";
-    for input in [record, "portico-layout;1;0\n1;0;0;"] {
+    let record = "ptsr-layout;1;0";
+    for input in [record, "ptsr-layout;1;0\n1;0;0;"] {
         app.send(Command::SaveLayout(input.into()));
         assert!(matches!(app.event(), Event::LayoutSaved(true)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), input);
     }
-    let edited = "portico-layout;1;0\n1;0;0;\n";
+    let edited = "ptsr-layout;1;0\n1;0;0;\n";
     std::fs::write(&file, edited).unwrap();
     app.send(Command::SaveLayout(record.into()));
     assert!(matches!(app.event(), Event::Notice(_)));
@@ -3855,7 +3855,7 @@ fn layout_disk_unknown_at_start_never_arms_autosave() {
         assert!(matches!(app.event(), Event::Notice(_)));
         assert!(matches!(app.event(), Event::Forwards(_)));
         assert!(matches!(app.event(), Event::Keys(_)));
-        app.send(Command::SaveLayout("portico-layout;1;0".into()));
+        app.send(Command::SaveLayout("ptsr-layout;1;0".into()));
         assert!(matches!(app.event(), Event::Notice(_)));
         assert!(matches!(app.event(), Event::LayoutSaved(false)));
         assert_eq!(std::fs::read(file).unwrap(), bytes);
@@ -3867,7 +3867,7 @@ fn layout_disk_unknown_at_start_never_arms_autosave() {
 fn layout_ack_follows_disk_result_and_does_not_restore_tabs_again() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path());
-    let record = "portico-layout;1;0\n1;0;0;";
+    let record = "ptsr-layout;1;0\n1;0;0;";
     app.until(|e| matches!(e, Event::Layout(s) if s.is_empty()));
     for (input, saved) in [(record, true), ("bad\tinput", false)] {
         app.send(Command::SaveLayout(input.into()));
@@ -3900,7 +3900,7 @@ fn layout_ack_follows_disk_result_and_does_not_restore_tabs_again() {
 #[test]
 fn forward_ack_reports_the_persisted_list_after_success_and_refusal() {
     let tmp = tempfile::tempdir().unwrap();
-    let record = "portico-forward;1\nrule-a socks proxy 0 1080 0\n";
+    let record = "ptsr-forward;1\nrule-a socks proxy 0 1080 0\n";
     let mut app = App::new(tmp.path());
     let read =
         |app: &App| match app.until(|ev| matches!(ev, Event::Forwards(_) | Event::RdpPins(_))) {

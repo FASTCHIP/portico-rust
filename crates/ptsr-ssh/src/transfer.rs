@@ -192,7 +192,7 @@ fn join(dir: &str, name: &str) -> Result<String> {
 }
 
 fn upload_stage(dir: &str, nonce: u64) -> Result<String> {
-    join(dir, &format!(".portico-{nonce:016x}.part"))
+    join(dir, &format!(".ptsr-tx-{nonce:016x}.part"))
 }
 
 // Use exactly the same parents during preflight and transfer, including `/`.

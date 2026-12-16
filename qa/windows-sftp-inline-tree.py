@@ -12,7 +12,7 @@ def toggle(w,folder,mark):
 def run(a,r):
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4));checks=r['checks']
     with tempfile.TemporaryDirectory(dir=a.work,prefix='sftp-tree-') as name:
-        h=Path(name);env=sm.child_env(h);(h/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n')
+        h=Path(name);env=sm.child_env(h);(h/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n')
         with sm.Peer(a.node,env,h,'--inline-tree') as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             with sm.Window(a.exe,h,env) as w:

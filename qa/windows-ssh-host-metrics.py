@@ -8,7 +8,7 @@ spec=importlib.util.spec_from_file_location('owned_tree_helpers',HERE/'windows-a
 def run(a,r):
     checks=r['checks'];ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(dir=a.work,prefix='host-metrics-') as name:
-        h=Path(name);env=sm.child_env(h);(h/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n')
+        h=Path(name);env=sm.child_env(h);(h/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n')
         with sm.Peer(a.node,env,h,'--metrics') as peer:
             subprocess.run([a.seed,h,str(peer.port)],cwd=h,env=env,check=True,capture_output=True,timeout=10)
             def stats():peer.proc.stdin.write(b'metric-stats\n');peer.proc.stdin.flush();return json.loads(peer.line())

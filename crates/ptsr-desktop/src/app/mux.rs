@@ -67,7 +67,7 @@ fn draw(ui: &mut Ui, m: &mut Panel, lang: Language, server: &str) -> (Option<Req
                 engine.label()
             ),
             Some(Request::Deploy { arch }) => {
-                format!("PTSR Tools · Linux {arch} · SFTP → ~/.portico-tools-3.8a/")
+                format!("PTSR Tools · Linux {arch} · SFTP → ~/.ptsr-tools-3.8a/")
             }
             _ => return (None, false),
         };

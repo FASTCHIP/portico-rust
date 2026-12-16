@@ -7,7 +7,7 @@ use std::{
 };
 const MAX: usize = 256 * 1024;
 #[cfg(windows)]
-const BINDING: &[u8] = b"Portico.EditorRecovery.v1";
+const BINDING: &[u8] = b"PTSR.EditorRecovery.v1";
 fn seal(bytes: &[u8]) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {

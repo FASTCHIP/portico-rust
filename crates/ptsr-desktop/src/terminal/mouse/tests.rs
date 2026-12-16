@@ -6,7 +6,7 @@ pub(super) fn read_clipboard() -> Result<String, arboard::Error> {
     if let Some(s) = SAMPLE.with(|s| s.take()) {
         return Ok(s);
     }
-    if std::env::var_os("PORTICO_QA_MOUSE_CANARY").is_some() {
+    if std::env::var_os("PTSR_QA_MOUSE_CANARY").is_some() {
         return arboard::Clipboard::new().and_then(|mut c| c.get_text());
     }
     panic!("unexpected or duplicate clipboard read")
@@ -228,7 +228,7 @@ fn paste_boundaries_control_and_confirmation_are_local() {
 #[ignore = "requires qa/windows-private-mouse-clipboard.py"]
 fn right_click_reads_only_private_native_clipboard() {
     let expected =
-        std::env::var("PORTICO_QA_MOUSE_CANARY").expect("private window-station runner only");
+        std::env::var("PTSR_QA_MOUSE_CANARY").expect("private window-station runner only");
     let mut h = Harness::new();
     let p = h.cell_at(1., 1.);
     h.frame(vec![Event::PointerMoved(p)], true);

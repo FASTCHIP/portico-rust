@@ -2,9 +2,9 @@
 use super::*;
 use ptsr_model::mux::{Engine, Inventory, Package, Target, valid_name};
 mod tools;
-const PROBE: &str = r#"printf 'PORTICO/1\n'; uname -s; uname -m; id -un; id -u; command -v tmux >/dev/null 2>&1 && echo tmux; command -v screen >/dev/null 2>&1 && echo screen; if command -v apt-get >/dev/null 2>&1; then echo apt; elif command -v dnf >/dev/null 2>&1; then echo dnf; fi; test -x "$HOME/.portico-tools-3.8a/tmux" && echo portable; echo END"#;
+const PROBE: &str = r#"printf 'PTSR/1\n'; uname -s; uname -m; id -un; id -u; command -v tmux >/dev/null 2>&1 && echo tmux; command -v screen >/dev/null 2>&1 && echo screen; if command -v apt-get >/dev/null 2>&1; then echo apt; elif command -v dnf >/dev/null 2>&1; then echo dnf; fi; test -x "$HOME/.ptsr-tools-3.8a/tmux" && echo portable; echo END"#;
 const PORTABLE: &str =
-    r#"env TERMINFO="$HOME/.portico-tools-3.8a/terminfo" "$HOME/.portico-tools-3.8a/tmux" -L ptsr"#;
+    r#"env TERMINFO="$HOME/.ptsr-tools-3.8a/terminfo" "$HOME/.ptsr-tools-3.8a/tmux" -L ptsr"#;
 const LIST: &str =
     "list-sessions -F '#{session_id} #{session_created} #{session_attached} #{session_name}'";
 fn invalid() -> Error {
@@ -19,7 +19,7 @@ fn program(e: Engine) -> &'static str {
 }
 fn metadata(text: &str) -> Result<Inventory> {
     let mut fields = text.lines();
-    if fields.next() != Some("PORTICO/1") {
+    if fields.next() != Some("PTSR/1") {
         return Err(invalid());
     }
     let os = fields.next().ok_or_else(invalid)?;
@@ -312,9 +312,9 @@ mod tests {
     #[test]
     fn probe_denied_is_not_absence() {
         assert!(metadata("").is_err());
-        assert!(metadata("PORTICO/1\nLinux\nx86_64\nadmin\n1000\n").is_err());
+        assert!(metadata("PTSR/1\nLinux\nx86_64\nadmin\n1000\n").is_err());
         assert_eq!(
-            metadata("PORTICO/1\nLinux\nx86_64\nuser\n1000\napt\nEND\n")
+            metadata("PTSR/1\nLinux\nx86_64\nuser\n1000\napt\nEND\n")
                 .unwrap()
                 .package,
             Package::Apt

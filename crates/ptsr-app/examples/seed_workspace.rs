@@ -14,7 +14,7 @@ fn main() -> Result<()> {
     if port == 0
         || a.next().is_some()
         || !root.is_absolute()
-        || std::fs::read(root.join("PORTICO-QA-OWNED"))? != b"Portico desktop fixture\n"
+        || std::fs::read(root.join("PTSR-QA-OWNED"))? != b"PTSR desktop fixture\n"
         || root.join("profile").exists()
     {
         bail!("Refusing a nonempty or unmarked QA directory");

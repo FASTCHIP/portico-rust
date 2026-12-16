@@ -41,9 +41,9 @@
 под результаты. Перед запуском задайте пути к своим тестовым инструментам в переменных окружения.
 
 ```powershell
-$sdk = $env:PORTICO_QA_FREERDP_SDK
-$gcc = $env:PORTICO_QA_GCC
-$runtime = $env:PORTICO_QA_FREERDP_RUNTIME
+$sdk = $env:PTSR_QA_FREERDP_SDK
+$gcc = $env:PTSR_QA_GCC
+$runtime = $env:PTSR_QA_FREERDP_RUNTIME
 $out = 'artifacts/full-port/rdp-integration'
 $manifest = 'qa/rdp-auth/Cargo.toml'
 New-Item -ItemType Directory -Force $out | Out-Null

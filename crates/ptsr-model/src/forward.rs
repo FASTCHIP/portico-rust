@@ -8,7 +8,7 @@
 //! percent-encoded for `%20` (space) and `%25` (`%`) only:
 //!
 //! ```text
-//! portico-forward;1
+//! ptsr-forward;1
 //! fwd-1 local my%20rule 1 2222 22 10.0.0.5
 //! fwd-2 socks proxy 0 1080 0
 //! ```
@@ -19,7 +19,7 @@ pub const MAX_RULES: usize = 64;
 /// Byte budget of the complete file, including header, escapes and newlines.
 pub const MAX_FORWARD_RECORD: usize = 8192;
 
-const HEADER: &str = "portico-forward;1";
+const HEADER: &str = "ptsr-forward;1";
 const ID_MAX: usize = 32;
 const NAME_MAX: usize = 64;
 const HOST_MAX: usize = 255;
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn empty_list_roundtrips() {
         let list = ForwardList::new();
-        assert_eq!(list.render(), "portico-forward;1\n");
+        assert_eq!(list.render(), "ptsr-forward;1\n");
         assert_eq!(ForwardList::parse(&list.render()), Ok(ForwardList::new()));
     }
 
@@ -496,18 +496,18 @@ mod tests {
     #[test]
     fn bad_header_and_bad_line_numbers() {
         assert_eq!(
-            ForwardList::parse("portico-forward;2\n"),
+            ForwardList::parse("ptsr-forward;2\n"),
             Err(ForwardError::BadLine(1))
         );
         assert_eq!(ForwardList::parse(""), Err(ForwardError::BadLine(1)));
-        let text = "portico-forward;1\nfwd-1 local db 1 2222 22 host\nfwd-2 local db 1 2222 host\n";
+        let text = "ptsr-forward;1\nfwd-1 local db 1 2222 22 host\nfwd-2 local db 1 2222 host\n";
         assert_eq!(ForwardList::parse(text), Err(ForwardError::BadLine(3)));
     }
 
     #[test]
     fn unknown_kind_rejected() {
         assert_eq!(
-            ForwardList::parse("portico-forward;1\nfwd-1 dynamic db 1 2222 22 host\n"),
+            ForwardList::parse("ptsr-forward;1\nfwd-1 dynamic db 1 2222 22 host\n"),
             Err(ForwardError::BadKind)
         );
         assert_eq!(
@@ -565,13 +565,13 @@ mod tests {
 
     #[test]
     fn parse_rejects_duplicate_and_unencodable_percent() {
-        let text = "portico-forward;1\nfwd-1 socks p 0 1080 0 \nfwd-1 socks p 0 1081 0 \n";
+        let text = "ptsr-forward;1\nfwd-1 socks p 0 1080 0 \nfwd-1 socks p 0 1081 0 \n";
         assert_eq!(
             ForwardList::parse(text),
             Err(ForwardError::DuplicateId("fwd-1".to_string()))
         );
         assert_eq!(
-            ForwardList::parse("portico-forward;1\nfwd-1 socks p%zz 0 1080 \n"),
+            ForwardList::parse("ptsr-forward;1\nfwd-1 socks p%zz 0 1080 \n"),
             Err(ForwardError::BadLine(2))
         );
     }

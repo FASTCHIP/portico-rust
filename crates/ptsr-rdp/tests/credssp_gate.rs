@@ -21,8 +21,8 @@ const HYBRID_CONFIRM: [u8; 19] = [3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8,
 const TIMEOUT: Duration = Duration::from_secs(5);
 const PIN_FILE: &str = "server-cert.der";
 const USER: &str = "operator17";
-const DOMAIN: &str = "PORTICO";
-const PASSWORD: &str = "Portico!17-test";
+const DOMAIN: &str = "PTSR";
+const PASSWORD: &str = "PTSR!17-test";
 const SERVER_CHALLENGE: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
 const REJECTION: u32 = 0xc000_006d;
 

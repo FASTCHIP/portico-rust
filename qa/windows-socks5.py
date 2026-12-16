@@ -48,7 +48,7 @@ def run(a, r):
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(dir=a.work, prefix='socks5-window-') as name:
         h = Path(name); env = sm.child_env(h)
-        (h/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n')
+        (h/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n')
         service = socket.socket(); service.bind(('127.0.0.1', 0)); service.listen(1)
         service.settimeout(25); service_port = service.getsockname()[1]
         answer = ('socks-window:%s\n' % os.urandom(8).hex()).encode()

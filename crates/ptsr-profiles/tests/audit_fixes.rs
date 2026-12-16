@@ -1,11 +1,11 @@
 use ptsr_model::{
     PasswordChange, ProfileDraft, Protocol, SessionIcon, Settings,
-    interchange::{Destination, Source},
+    interchange::Source,
     rdp::{Depth, Options, Resolution},
 };
 use ptsr_profiles::{
     Store,
-    adapter::{ExportFormat, ImportFormat, preview_import_file},
+    adapter::{ImportFormat, preview_import_file},
 };
 use std::fs;
 #[test]
@@ -46,10 +46,8 @@ fn default_format_reopens_in_empty_store_with_all_rdp_options() {
     )
     .unwrap();
     let p = h.path().join("book.json");
-    assert_eq!(Destination::default(), Destination::NativeJson);
     assert_eq!(Source::default(), Source::NativeJson);
-    src.export_metadata_file(&p, ExportFormat::NativeJson)
-        .unwrap();
+    src.export_metadata_file(&p).unwrap();
     let prev = preview_import_file(&p, ImportFormat::NativeJson).unwrap();
     let target = h.path().join("target");
     let mut dest = Store::open(&target).unwrap();

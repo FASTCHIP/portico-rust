@@ -257,17 +257,17 @@ fn start(save_as: Option<&str>, folder: bool) -> std::io::Result<Child> {
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition 'public sealed class PTSROwner : System.Windows.Forms.IWin32Window { public PTSROwner(System.IntPtr hwnd) { Handle = hwnd; } public System.IntPtr Handle { get; private set; } }' -ReferencedAssemblies System.Windows.Forms
-$p = Get-Process -Id ([int]$env:PORTICO_PICK_OWNER)
+$p = Get-Process -Id ([int]$env:PTSR_PICK_OWNER)
 if ($p.MainWindowHandle -eq [IntPtr]::Zero) { exit 3 }
 $owner = New-Object PTSROwner -ArgumentList $p.MainWindowHandle
-if ($env:PORTICO_PICK_FOLDER -eq '1') {
+if ($env:PTSR_PICK_FOLDER -eq '1') {
     $dialog = New-Object Windows.Forms.FolderBrowserDialog
     $dialog.Description = 'Choose the local folder this RDP profile may redirect'
     $dialog.ShowNewFolderButton = $false
-    if ($env:PORTICO_PICK_NAME -ne '') { $dialog.SelectedPath = $env:PORTICO_PICK_NAME }
-} elseif ($env:PORTICO_PICK_SAVE -eq '1') {
+    if ($env:PTSR_PICK_NAME -ne '') { $dialog.SelectedPath = $env:PTSR_PICK_NAME }
+} elseif ($env:PTSR_PICK_SAVE -eq '1') {
     $dialog = New-Object Windows.Forms.SaveFileDialog
-    $dialog.FileName = $env:PORTICO_PICK_NAME
+    $dialog.FileName = $env:PTSR_PICK_NAME
     $dialog.OverwritePrompt = $true
     $dialog.AddExtension = $false
 } else {
@@ -282,7 +282,7 @@ try {
     }
     if ($dialog.ShowDialog($owner) -eq [Windows.Forms.DialogResult]::OK) {
         $chosen = $dialog.FileName
-        if ($env:PORTICO_PICK_FOLDER -eq '1') { $chosen = $dialog.SelectedPath }
+        if ($env:PTSR_PICK_FOLDER -eq '1') { $chosen = $dialog.SelectedPath }
         $bytes = [Text.Encoding]::Unicode.GetBytes($chosen)
         $stdout = [Console]::OpenStandardOutput()
         $stdout.Write($bytes, 0, $bytes.Length)
@@ -300,13 +300,10 @@ try {
                 "-Command",
                 SCRIPT,
             ])
-            .env("PORTICO_PICK_OWNER", std::process::id().to_string())
-            .env(
-                "PORTICO_PICK_SAVE",
-                if save_as.is_some() { "1" } else { "0" },
-            )
-            .env("PORTICO_PICK_FOLDER", if folder { "1" } else { "0" })
-            .env("PORTICO_PICK_NAME", save_as.unwrap_or_default())
+            .env("PTSR_PICK_OWNER", std::process::id().to_string())
+            .env("PTSR_PICK_SAVE", if save_as.is_some() { "1" } else { "0" })
+            .env("PTSR_PICK_FOLDER", if folder { "1" } else { "0" })
+            .env("PTSR_PICK_NAME", save_as.unwrap_or_default())
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -3,7 +3,7 @@ use crate::picker::Selection;
 use eframe::egui::{self, Button, ComboBox, Id, RichText, ScrollArea};
 use ptsr_model::{
     Language, Protocol,
-    interchange::{Destination, Operation, ResultEvent, Row, Source},
+    interchange::{Operation, ResultEvent, Row, Source},
 };
 use std::path::PathBuf;
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -31,7 +31,6 @@ struct Form {
     direction: Direction,
     file: Selection,
     source: Source,
-    destination: Destination,
     phase: Phase,
     error: Option<String>,
 }
@@ -56,7 +55,6 @@ impl Exchange {
                 direction: dir,
                 file: Selection::default(),
                 source: Source::default(),
-                destination: Destination::default(),
                 phase: Phase::ChooseFile,
                 error: None,
             });
@@ -129,7 +127,6 @@ impl Exchange {
                         Some(Operation::Export {
                             request: next,
                             path,
-                            format: f.destination,
                         })
                     }
                 }
@@ -249,31 +246,15 @@ impl Form {
                     &mut self.source,
                     &[
                         (Source::NativeJson, "PTSR JSON"),
-                        (
-                            Source::PorticoJson,
-                            t("Portico JSON (совместимость)", "Portico JSON (legacy)"),
-                        ),
                         (Source::MobaBookmarks, "MobaXterm Bookmarks (.ini)"),
                         (Source::PuttyReg, "PuTTY (.reg)"),
                     ],
                 ),
-                Direction::Export => select_format(
-                    ui,
-                    "export-format",
-                    &mut self.destination,
-                    &[
-                        (Destination::NativeJson, "PTSR JSON"),
-                        (
-                            Destination::PorticoJson,
-                            t("Portico JSON (совместимость)", "Portico JSON (legacy)"),
-                        ),
-                    ],
-                ),
+                Direction::Export => {
+                    ui.label("PTSR JSON");
+                }
             }
         });
-        if !importing && self.destination == Destination::PorticoJson {
-            ui.label(t("Формат совместимости не переносит значки, разрешение, глубину цвета, эффекты и строгую проверку имени RDP. Для переноса в PTSR выберите PTSR JSON.","Legacy format omits icons, resolution, color depth, effects and strict RDP name checking. Use PTSR JSON to retain these settings."));
-        }
         let label = if importing {
             ui.small(t(
                 "Будет прочитан только выбранный файл. Соединения открываться не будут.",
@@ -450,11 +431,7 @@ mod tests {
     fn failed_export_is_retryable_and_late_success_does_not_replace_error() {
         let mut x = Exchange::default();
         x.open(Direction::Export);
-        let Some(Operation::Export {
-            request,
-            format: Destination::NativeJson,
-            ..
-        }) = x.action(Action::Start("target".into()))
+        let Some(Operation::Export { request, .. }) = x.action(Action::Start("target".into()))
         else {
             panic!()
         };

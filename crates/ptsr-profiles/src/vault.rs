@@ -7,7 +7,7 @@ use crate::{Error, Result};
 const MAX_PASSWORD: usize = 65_536;
 const MAX_ATTESTATION: usize = 4096;
 #[cfg(windows)]
-const ATTESTATION_MARKER: &[u8] = b"portico:verified-credential:v2";
+const ATTESTATION_MARKER: &[u8] = b"ptsr:verified-credential:v2";
 
 #[cfg(all(test, windows))]
 thread_local! {
@@ -76,7 +76,7 @@ impl Credential {
     fn attestation_entropy(&self, binding: &[u8]) -> Vec<u8> {
         // DPAPI additional entropy binds the fixed marker to these exact bytes.
         // This distinct entropy domain cannot collide with the password's JSON tuple.
-        let mut entropy = b"portico.credential.attestation.v2\0".to_vec();
+        let mut entropy = b"ptsr.credential.attestation.v2\0".to_vec();
         entropy.extend_from_slice(&(binding.len() as u64).to_le_bytes());
         entropy.extend_from_slice(binding);
         entropy.extend_from_slice(&self.dpapi);

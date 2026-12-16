@@ -36,7 +36,7 @@ class FS(p.SFTPServerInterface):
     def __init__(self,server,state):super().__init__(server);self.s=state
     def name(self,path):
         if path=='/'+TARGET:return TARGET
-        if re.fullmatch(r'/\.portico-[a-zA-Z0-9-]+\.part',path):return path[1:]
+        if re.fullmatch(r'/\.ptsr-[a-zA-Z0-9-]+\.part',path):return path[1:]
         return None
     def lstat(self,path):
         n=self.name(path);return self.s.attrs(n) if n else self.s.deny('unexpected lstat path')

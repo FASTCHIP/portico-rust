@@ -13,20 +13,12 @@ use zeroize::Zeroizing;
 use crate::{Error, MetadataExport, Result, Store, data::*};
 
 const MAX_FILE: u64 = 16 * 1024 * 1024;
-const LEGACY_FORMAT: &str = "portico-sessions-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportFormat {
     NativeJson,
-    PorticoJson,
     MobaBookmarks,
     PuttyReg,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportFormat {
-    NativeJson,
-    PorticoJson,
 }
 
 /// These fields are display data, not commands or shell arguments.
@@ -196,7 +188,6 @@ pub fn preview_import_file(path: &Path, format: ImportFormat) -> Result<ImportPr
             }
             Ok(out)
         }
-        ImportFormat::PorticoJson => ptsr(json),
         ImportFormat::MobaBookmarks => moba(&text_file(&bytes, true)?),
         ImportFormat::PuttyReg => putty(&text_file(&bytes, false)?),
     }
@@ -232,135 +223,18 @@ impl Store {
     }
 
     /// Write portable metadata to the explicitly selected new file. Never overwrite an existing file.
-    pub fn export_metadata_file(&self, path: &Path, format: ExportFormat) -> Result<()> {
+    pub fn export_metadata_file(&self, path: &Path) -> Result<()> {
         selected_path(path)?;
         let native = self.export_metadata()?;
         let root = path.parent().ok_or(Error::InvalidInput("export path"))?;
         let file = path.file_name().ok_or(Error::InvalidInput("export path"))?;
-        match format {
-            ExportFormat::NativeJson => crate::storage::replace(root, file, &native, false)?,
-            ExportFormat::PorticoJson => {
-                let export = LegacyExport {
-                    format: LEGACY_FORMAT,
-                    folders: &native.folders,
-                    sessions: native
-                        .sessions
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| LegacyRow {
-                            id: format!("sess-export-{i}"),
-                            name: &f.name,
-                            folder: &f.folder,
-                            protocol: f.protocol,
-                            cfg: LegacyTarget {
-                                host: &f.host,
-                                port: f.port,
-                                username: &f.username,
-                                auth: "password", // Required by legacy metadata validator; no password.
-                            },
-                        })
-                        .collect(),
-                };
-                crate::storage::replace(root, file, &export, false)?
-            }
-        };
+        crate::storage::replace(root, file, &native, false)?;
         Ok(())
     }
 }
 
-#[derive(Serialize)]
-struct LegacyExport<'a> {
-    format: &'static str,
-    folders: &'a BTreeSet<String>,
-    sessions: Vec<LegacyRow<'a>>,
-}
-
-#[derive(Serialize)]
-struct LegacyRow<'a> {
-    id: String,
-    name: &'a str,
-    folder: &'a str,
-    protocol: ProtocolKey,
-    cfg: LegacyTarget<'a>,
-}
-
-#[derive(Serialize)]
-struct LegacyTarget<'a> {
-    host: &'a str,
-    port: u16,
-    username: &'a str,
-    auth: &'static str,
-}
-
 fn decode_json<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::InvalidInput("session JSON"))
-}
-
-#[derive(Deserialize)]
-struct SessionList {
-    format: String,
-    folders: Vec<String>,
-    sessions: Vec<Session>,
-}
-
-#[derive(Deserialize)]
-struct Session {
-    name: String,
-    folder: Option<String>,
-    protocol: ProtocolKey,
-    cfg: Target,
-}
-
-#[derive(Deserialize)]
-struct Target {
-    host: String,
-    port: Port,
-    username: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Port {
-    Number(u16),
-    Text(String),
-}
-
-fn ptsr(bytes: &[u8]) -> Result<ImportPreview> {
-    let mut out = ImportPreview::default();
-    let rows: Vec<Session> = if bytes.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'[') {
-        decode_json(bytes)?
-    } else {
-        let doc: SessionList = decode_json(bytes)?;
-        if doc.format != LEGACY_FORMAT {
-            return Err(Error::InvalidInput("import format"));
-        }
-        if doc.folders.len() > MAX_ROWS {
-            return Err(Error::Limit);
-        }
-        for folder in doc.folders {
-            out.add_folder(&folder)?;
-        }
-        doc.sessions
-    };
-    for row in rows {
-        let port = match row.cfg.port {
-            Port::Number(port) => port,
-            Port::Text(text) => decimal_port(&text).ok_or(Error::InvalidInput("port"))?,
-        };
-        out.push(SessionFields {
-            icon: None,
-            resolution: Default::default(),
-            rdp_options: Default::default(),
-            name: row.name.trim().into(),
-            folder: folder_path(row.folder.as_deref().unwrap_or(""))?,
-            protocol: row.protocol,
-            host: row.cfg.host.trim().into(),
-            port,
-            username: row.cfg.username.unwrap_or_default(),
-            tags: Vec::new(),
-        })?;
-    }
-    Ok(out)
 }
 
 fn decimal_port(s: &str) -> Option<u16> {

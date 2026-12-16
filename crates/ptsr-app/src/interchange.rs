@@ -3,9 +3,9 @@ use crate::routing::{Bus, SharedStore, guard};
 use anyhow::{Result, bail};
 use ptsr_model::{
     Event,
-    interchange::{Destination, Operation, ResultEvent as Outcome, Row, Source},
+    interchange::{Operation, ResultEvent as Outcome, Row, Source},
 };
-use ptsr_profiles::adapter::{self, ExportFormat, ImportFormat, ImportPreview};
+use ptsr_profiles::adapter::{self, ImportFormat, ImportPreview};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -104,7 +104,6 @@ impl Importer {
                     let _bound = permit;
                     let mode = match format {
                         Source::NativeJson => ImportFormat::NativeJson,
-                        Source::PorticoJson => ImportFormat::PorticoJson,
                         Source::MobaBookmarks => ImportFormat::MobaBookmarks,
                         Source::PuttyReg => ImportFormat::PuttyReg,
                     };
@@ -183,11 +182,7 @@ impl Importer {
                 bus.send(Event::Snapshot(snap))?;
                 bus.send(Event::Interchange(Outcome::Applied { request, added }))
             }
-            Operation::Export {
-                request,
-                path,
-                format,
-            } => {
+            Operation::Export { request, path } => {
                 if let Err(e) = self.begin(request) {
                     return error(bus, request, e);
                 }
@@ -198,11 +193,7 @@ impl Importer {
                         "Требуется новый локальный файл / Select a new local file",
                     );
                 }
-                let format = match format {
-                    Destination::NativeJson => ExportFormat::NativeJson,
-                    Destination::PorticoJson => ExportFormat::PorticoJson,
-                };
-                let res = guard(store)?.export_metadata_file(&path, format);
+                let res = guard(store)?.export_metadata_file(&path);
                 {
                     let mut c = guard(&self.cache)?;
                     c.current = None;

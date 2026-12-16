@@ -48,7 +48,7 @@ impl Part {
     pub fn create(remote: String, dst: PathBuf, version: String) -> Result<Self> {
         let dir = dst.parent().ok_or(Error::InvalidBasename)?;
         let file = tempfile::Builder::new()
-            .prefix(".portico-")
+            .prefix(".ptsr-")
             .rand_bytes(24)
             .suffix(".part")
             .make_in(dir, |path| {
@@ -139,7 +139,7 @@ impl Drop for Part {
 /// Stable version key in the in-memory registry, not the physical filename.
 pub(crate) fn stage_name(identity: &str, basename: &str, mtime: u32, size: u64) -> String {
     let hash = stage_hash(identity, basename);
-    format!(".portico-{hash:016x}.{mtime}.{size}.part")
+    format!(".ptsr-{hash:016x}.{mtime}.{size}.part")
 }
 
 /// Compare two *registry keys* after a successful publish. The caller has
@@ -148,7 +148,7 @@ pub(crate) fn stale_stage(name: &str, identity: &str, basename: &str, keep: &str
     if name == keep || !name.ends_with(".part") {
         return false;
     }
-    let prefix = format!(".portico-{:016x}.", stage_hash(identity, basename));
+    let prefix = format!(".ptsr-{:016x}.", stage_hash(identity, basename));
     name.len() > prefix.len() + ".part".len() && name.starts_with(&prefix)
 }
 
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn eviction_and_disconnect_only_remove_owned_files() {
         let dir = tempfile::tempdir().unwrap();
-        let other = dir.path().join(".portico-user.part");
+        let other = dir.path().join(".ptsr-user.part");
         std::fs::write(&other, b"mine").unwrap();
         let mut pending = super::Pending::default();
         for i in 0..=super::CAP {
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn stage_name_has_the_expected_shape() {
         let expected = format!(
-            ".portico-{}.1700000000.4096.part",
+            ".ptsr-{}.1700000000.4096.part",
             hex(&key(REMOTE, "notes.txt"))
         );
         assert_eq!(stage_name(REMOTE, "notes.txt", 1700000000, 4096), expected);
@@ -284,7 +284,7 @@ mod tests {
         assert_ne!(base, newer);
         assert_ne!(base, larger);
         let hash = |name: &str| {
-            name.strip_prefix(".portico-")
+            name.strip_prefix(".ptsr-")
                 .and_then(|rest| rest.split('.').next())
                 .map(str::to_owned)
         };
@@ -342,6 +342,6 @@ mod tests {
         assert!(stale_stage(&older, REMOTE, "notes.txt", &keep));
         assert!(!stale_stage(&other, REMOTE, "notes.txt", &keep));
         assert!(!stale_stage("notes.txt", REMOTE, "notes.txt", &keep));
-        assert!(!stale_stage(".portico-", REMOTE, "notes.txt", &keep));
+        assert!(!stale_stage(".ptsr-", REMOTE, "notes.txt", &keep));
     }
 }

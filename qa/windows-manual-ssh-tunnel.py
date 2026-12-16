@@ -15,7 +15,7 @@ import socket,threading,hashlib,os,re
 def run(a,r):
     checks=r['checks'];ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(dir=a.work,prefix='manual-forward-') as name, socket.socket() as dest:
-        h=Path(name);env=sm.child_env(h);(h/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n');dest.bind(('127.0.0.1',0));dest.listen(1);port=dest.getsockname()[1];closed=threading.Event();payload=os.urandom(96)
+        h=Path(name);env=sm.child_env(h);(h/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n');dest.bind(('127.0.0.1',0));dest.listen(1);port=dest.getsockname()[1];closed=threading.Event();payload=os.urandom(96)
         def service():
             dest.settimeout(20)
             with dest.accept()[0] as c:

@@ -3,17 +3,10 @@ use crate::Protocol;
 use std::path::PathBuf;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum Source {
-    PorticoJson,
     #[default]
     NativeJson,
     MobaBookmarks,
     PuttyReg,
-}
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
-pub enum Destination {
-    PorticoJson,
-    #[default]
-    NativeJson,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
@@ -41,7 +34,6 @@ pub enum Operation {
     Export {
         request: u64,
         path: PathBuf,
-        format: Destination,
     },
 }
 #[derive(Debug)]

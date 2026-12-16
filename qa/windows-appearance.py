@@ -44,7 +44,7 @@ def measure_focus(w,out):
 def run(args,report):
     user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4));out=args.evidence
     with tempfile.TemporaryDirectory(dir=args.work,prefix='appearance-') as name:
-        h=Path(name);env=sm.child_env(h);(h/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n');db=h/'profile/profiles-v1.json';settings=lambda:json.loads(db.read_text('utf8'))['settings'];samples=report['samples'];lang=RU
+        h=Path(name);env=sm.child_env(h);(h/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n');db=h/'profile/profiles-v1.json';settings=lambda:json.loads(db.read_text('utf8'))['settings'];samples=report['samples'];lang=RU
         with sm.Peer(args.node.resolve(),env,h) as peer:
             subprocess.run([args.seed.resolve(),h,str(peer.port)],cwd=h,env=env,check=True,timeout=10,capture_output=True)
             with sm.Window(args.exe.resolve(),h,env) as w:

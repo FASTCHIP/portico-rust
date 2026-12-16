@@ -10,7 +10,7 @@ BEGIN
   BEGIN
    VALUE "ProductName", "PTSR"
    VALUE "CompanyName", "FASTCHIP"
-   VALUE "FileDescription", "Personal Terminal Suite for Remote Access"
+   VALUE "FileDescription", "Personal Terminal for Sessions and Resources"
    VALUE "InternalName", "ptsr"
    VALUE "OriginalFilename", "PTSR.exe"
    VALUE "ProductVersion", "0.1.0-alpha.1"

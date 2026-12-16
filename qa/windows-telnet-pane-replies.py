@@ -39,7 +39,7 @@ def exercise(exe,work,gate):
     with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as server, tempfile.TemporaryDirectory(dir=work,prefix='telnet-dsr-') as name,contextlib.ExitStack() as stack:
         server.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1);server.bind(('127.0.0.1',0));server.listen(2);server.settimeout(4)
         home=Path(name).resolve();env=qa.child_env(home);title='QA Telnet local';file=home/'metadata.json';macro='QA explicit wire step'
-        file.write_text(json.dumps({'format':'portico-rust-sessions-v1','folders':[],'sessions':[{'name':title,'folder':'','protocol':'telnet','host':'127.0.0.1','port':server.getsockname()[1],'username':''}]}),encoding='utf-8')
+        file.write_text(json.dumps({'format':'ptsr-sessions-v1','folders':[],'sessions':[{'name':title,'folder':'','protocol':'telnet','host':'127.0.0.1','port':server.getsockname()[1],'username':''}]}),encoding='utf-8')
         with qa.Window(exe,home,env) as w:
             w.click('Язык: Русский');formats.preview(w,'PTSR JSON',file,title);formats.apply(w,title,1);quiet(server)
             row=w.choose(lambda n:n.startswith('▣') and title in n);w.click(row['name']);w.click('▷ Connect');w.choose(lambda n:n=='Connect without encryption');quiet(server);w.click('Cancel');quiet(server)

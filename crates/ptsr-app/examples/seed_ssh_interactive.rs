@@ -15,7 +15,7 @@ fn main() -> Result<()> {
     if port == 0
         || args.next().is_some()
         || !home.is_absolute()
-        || std::fs::read(home.join("PORTICO-QA-OWNED"))? != b"Portico SSH interactive QA\n"
+        || std::fs::read(home.join("PTSR-QA-OWNED"))? != b"PTSR SSH interactive QA\n"
         || home.join("profile").exists()
     {
         bail!("Refusing an existing profile or an unmarked QA home");

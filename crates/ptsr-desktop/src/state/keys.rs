@@ -170,7 +170,7 @@ mod tests {
         assert!(keys.loaded());
         assert!(keys.readable());
         assert!(keys.list().is_empty());
-        assert_eq!(keys.text().as_deref(), Some("portico-keys;1\n"));
+        assert_eq!(keys.text().as_deref(), Some("ptsr-keys;1\n"));
     }
 
     #[test]
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn a_valid_record_loads_with_its_default() {
-        let doc = format!("portico-keys;1\nE\t7\ted25519\t{FP_A}\twork\t\t/home/u/.ssh/id\nD\t7\n");
+        let doc = format!("ptsr-keys;1\nE\t7\ted25519\t{FP_A}\twork\t\t/home/u/.ssh/id\nD\t7\n");
         let keys = SavedKeys::load(Some(&doc));
         assert!(keys.readable());
         assert_eq!(keys.list().len(), 1);

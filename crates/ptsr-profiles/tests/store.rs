@@ -8,7 +8,7 @@ fn key_catalog_roundtrips_unicode_and_refuses_a_stale_save() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("keys-v1.txt");
     let text = format!(
-        "portico-keys;1\nE\t1\ted25519\t{}\tОфис\tтолько тест\tC:/Ключи/пример\nD\t1\n",
+        "ptsr-keys;1\nE\t1\ted25519\t{}\tОфис\tтолько тест\tC:/Ключи/пример\nD\t1\n",
         "A".repeat(43)
     );
     {
@@ -31,14 +31,14 @@ fn key_catalog_never_turns_foreign_or_unreadable_data_into_a_blank_list() {
     for input in [
         b"".to_vec(),
         b"foreign".to_vec(),
-        b"portico-keys;1\r\n".to_vec(),
+        b"ptsr-keys;1\r\n".to_vec(),
         vec![0xff],
         vec![65; 65537],
     ] {
         fs::write(&path, &input).unwrap();
         let mut store = Store::open(tmp.path()).unwrap();
         assert!(store.keys().is_none());
-        assert!(store.save_keys("portico-keys;1\n").is_err());
+        assert!(store.save_keys("ptsr-keys;1\n").is_err());
         assert_eq!(fs::read(&path).unwrap(), input);
     }
 }
@@ -47,12 +47,7 @@ fn key_catalog_never_turns_foreign_or_unreadable_data_into_a_blank_list() {
 fn key_catalog_rejects_malformed_new_records() {
     let tmp = tempfile::tempdir().unwrap();
     let mut store = Store::open(tmp.path()).unwrap();
-    for text in [
-        "",
-        "foreign",
-        "portico-keys;1\nD\t8\n",
-        "portico-keys;1\n\n",
-    ] {
+    for text in ["", "foreign", "ptsr-keys;1\nD\t8\n", "ptsr-keys;1\n\n"] {
         assert!(store.save_keys(text).is_err());
     }
     assert!(!tmp.path().join("keys-v1.txt").exists());
@@ -365,7 +360,6 @@ fn jump_profile_survives_restart_and_refuses_unsafe_graph_changes() {
 #[test]
 fn jump_credential_is_bound_to_route_and_export_refuses_before_writing() {
     use ptsr_model::{GatewayRef, SecretText};
-    use ptsr_profiles::adapter::ExportFormat;
     let tmp = fixture();
     let mut s = Store::open(tmp.path()).unwrap();
     let mut gateway = draft();
@@ -385,14 +379,9 @@ fn jump_credential_is_bound_to_route_and_export_refuses_before_writing() {
         s.save_profile(direct, PasswordChange::Keep),
         Err(Error::ConsentRequired)
     ));
-    for (name, fmt) in [
-        ("native.json", ExportFormat::NativeJson),
-        ("legacy.json", ExportFormat::PorticoJson),
-    ] {
-        let path = tmp.path().join(name);
-        assert!(s.export_metadata_file(&path, fmt).is_err());
-        assert!(!path.exists());
-    }
+    let path = tmp.path().join("native.json");
+    assert!(s.export_metadata_file(&path).is_err());
+    assert!(!path.exists());
     drop(s);
     let path = tmp.path().join(DB);
     let mut db: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1198,7 +1187,7 @@ fn layout_round_trips_atomically_and_survives_restart() {
     let dir = fixture();
     let mut store = Store::open(dir.path()).unwrap();
     assert_eq!(store.layout(), "");
-    let record = "portico-layout;0\n2;1;0,1;p1";
+    let record = "ptsr-layout;0\n2;1;0,1;p1";
     store.save_layout(record).unwrap();
     assert_eq!(store.layout(), record);
     let path = dir.path().join("layout-v1.txt");
@@ -1214,9 +1203,9 @@ fn layout_round_trips_atomically_and_survives_restart() {
     let mut reopened = Store::open(dir.path()).unwrap();
     assert_eq!(reopened.layout(), record);
     // A second save replaces the record instead of appending to it.
-    reopened.save_layout("portico-layout;0").unwrap();
-    assert_eq!(reopened.layout(), "portico-layout;0");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "portico-layout;0");
+    reopened.save_layout("ptsr-layout;0").unwrap();
+    assert_eq!(reopened.layout(), "ptsr-layout;0");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ptsr-layout;0");
 }
 
 #[test]
@@ -1224,11 +1213,7 @@ fn layout_rejects_control_bytes_and_oversize_records() {
     let dir = fixture();
     let mut store = Store::open(dir.path()).unwrap();
     let oversize = "a".repeat(4097);
-    for bad in [
-        "portico-layout;0\u{7}",
-        "portico-layout;\t1",
-        oversize.as_str(),
-    ] {
+    for bad in ["ptsr-layout;0\u{7}", "ptsr-layout;\t1", oversize.as_str()] {
         assert!(
             matches!(store.save_layout(bad), Err(Error::InvalidInput("layout"))),
             "{bad:?}"
@@ -1246,7 +1231,7 @@ fn layout_rejects_control_bytes_and_oversize_records() {
 fn forward_size_limit_is_for_the_whole_record_and_survives_restart() {
     let dir = fixture();
     let mut store = Store::open(dir.path()).unwrap();
-    let mut exact = String::from("portico-forward;1\nr1 socks proxy 1 1080 0\n");
+    let mut exact = String::from("ptsr-forward;1\nr1 socks proxy 1 1080 0\n");
     exact.push_str(&"\n".repeat(8192 - exact.len()));
     store.save_forwards_checked(&exact, "").unwrap();
     let too_large = format!("{exact}\n");
@@ -1265,13 +1250,13 @@ fn forward_disk_checked_write_distinguishes_absence_and_exact_bytes() {
     let dir = fixture();
     let mut store = Store::open(dir.path()).unwrap();
     let file = dir.path().join("forwards-v1.txt");
-    let empty = "portico-forward;1\n";
-    let rule = "portico-forward;1\nrule-a socks proxy 1 1080 0\n";
+    let empty = "ptsr-forward;1\n";
+    let rule = "ptsr-forward;1\nrule-a socks proxy 1 1080 0\n";
     assert_eq!(store.forward_record().as_deref(), Some(""));
     store.save_forwards_checked(empty, "").unwrap();
     store.save_forwards_checked(rule, empty).unwrap();
     assert_eq!(store.forward_record().as_deref(), Some(rule));
-    for bad in ["", "foreign", "portico-forward;1\nbad\n"] {
+    for bad in ["", "foreign", "ptsr-forward;1\nbad\n"] {
         assert!(matches!(
             store.save_forwards_checked(bad, rule),
             Err(Error::InvalidInput("forwards"))
@@ -1304,7 +1289,7 @@ fn forwards_round_trip_atomically_and_survive_restart() {
     let mut store = Store::open(dir.path()).unwrap();
     assert_eq!(store.forwards(), "");
     let record =
-        "portico-forward;1\nfwd-1 local my%20rule 1 2222 22 10.0.0.5\nfwd-2 socks proxy 0 1080 0\n";
+        "ptsr-forward;1\nfwd-1 local my%20rule 1 2222 22 10.0.0.5\nfwd-2 socks proxy 0 1080 0\n";
     store.save_forwards(record).unwrap();
     assert_eq!(store.forwards(), record);
     let path = dir.path().join("forwards-v1.txt");
@@ -1320,9 +1305,9 @@ fn forwards_round_trip_atomically_and_survive_restart() {
     let mut reopened = Store::open(dir.path()).unwrap();
     assert_eq!(reopened.forwards(), record);
     // A second save replaces the record instead of appending to it.
-    reopened.save_forwards("portico-forward;1\n").unwrap();
-    assert_eq!(reopened.forwards(), "portico-forward;1\n");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "portico-forward;1\n");
+    reopened.save_forwards("ptsr-forward;1\n").unwrap();
+    assert_eq!(reopened.forwards(), "ptsr-forward;1\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ptsr-forward;1\n");
 }
 
 #[test]
@@ -1332,8 +1317,8 @@ fn forwards_reject_bad_records_and_ignore_foreign_files() {
     let path = dir.path().join("forwards-v1.txt");
     let oversize = "a".repeat(8193);
     for bad in [
-        "portico-forward;1\nfwd-1 local a\u{7}b 1 2222 22 host\n",
-        "portico-forward;1\nfwd-1 local a\tb 1 2222 22 host\n",
+        "ptsr-forward;1\nfwd-1 local a\u{7}b 1 2222 22 host\n",
+        "ptsr-forward;1\nfwd-1 local a\tb 1 2222 22 host\n",
         oversize.as_str(),
     ] {
         assert!(

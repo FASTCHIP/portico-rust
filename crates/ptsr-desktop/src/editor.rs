@@ -89,7 +89,7 @@ fn save_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut f = tempfile::Builder::new()
-        .prefix(".portico-draft-")
+        .prefix(".ptsr-draft-")
         .tempfile_in(dir)?;
     f.write_all(bytes)?;
     f.as_file().sync_all()?;

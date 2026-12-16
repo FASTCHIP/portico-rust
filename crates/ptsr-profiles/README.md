@@ -5,26 +5,26 @@
 ```rust
 use ptsr_profiles::{
     Store,
-    adapter::{ExportFormat, ImportFormat, preview_import_file},
+    adapter::{ImportFormat, preview_import_file},
 };
 
 // The caller obtains both absolute paths from explicit user file selections.
-let preview = preview_import_file(chosen_open_path, ImportFormat::PorticoJson)?;
+let preview = preview_import_file(chosen_open_path, ImportFormat::NativeJson)?;
 // Display preview.rows() as plain text; the user selects zero-based row indices.
 // The last parameter separately authorizes source folder declarations (including empty folders).
 let added = store.apply_import_preview(&preview, selected_indices, false)?;
-store.export_metadata_file(chosen_new_save_path, ExportFormat::PorticoJson)?;
+store.export_metadata_file(chosen_new_save_path)?;
 ```
 
 - `preview_import_file` is read-only and has no default profile or registry lookup. It accepts a selected regular file, caps file reads at 16 MiB, rejects private-store filenames and final-component symlinks/reparse points, and returns only `name`, `folder`, `protocol`, `host`, `port`, and `username` per row. `source_folders()` and `skipped()` are separate from the rows. Preview data is inert; the caller must render metadata as text rather than markup or commands. There is no UI/IPC wiring in this crate.
 - `apply_import_preview` uses the captured preview; it does not re-read the input. All indices must be valid before any store change. Duplicate selections and identical six-field records add at most one row, including across restart. Existing profiles, credentials and pins are not replaced. New rows get local IDs and no passwords. Empty selections without folder opt-in are no-ops.
-- `export_metadata_file` supports `NativeJson` (`portico-rust-sessions-v1`, same DTO as the existing `Store::export_metadata`) and `PorticoJson` (`portico-sessions-v1`). The new file is installed atomically without overwriting existing files. The compatibility format emits synthetic IDs and the literal `cfg.auth: "password"` solely because the original reader requires them; no password or authentication options are exported.
+- `export_metadata_file` writes only `ptsr-sessions-v1` metadata.
 
 ## Compatibility boundaries
 
-Source contract: local Git tag `v0.1.0-19.ru.preview`, commit `ca126ee3da1b32e48e8b14905302d60cd2400933`: `electron/profileIpc.ts` (bundle/bare-array routing), `electron/profiles.ts` (nested cfg and dedup tuple), `electron/mobaBookmarks.ts` (bookmark fields, mappings and encodings), `electron/putty.ts` (SSH-only session metadata and session-name decoding). The Electron files are unchanged.
 
-- PTSR: a UTF-8 bare session array or the `{format, folders, sessions}` bundle. Nested `cfg` contributes only `host`, `port` and `username`. Ports use JSON integers or decimal strings; unlike JavaScript number coercion exotic string spellings such as hex are rejected. The Rust host, folder, and control-character policies still apply. The private Electron database, accounts, jump hosts, macros, credentials, auth settings, keys and pins are not import formats/fields.
+
+
 - MobaXterm: only `[Bookmarks]` and `[Bookmarks_N]` from a selected `.ini`/`.mxtsessions`. Supports UTF-8 (optional BOM), BOM-marked UTF-16LE and Windows-1251 fallback. A bookmark is `#icon#kind%host%port%user…`: `0`/`7` → SSH, `1` → Telnet, `4` → RDP. Invalid/unsupported bookmark rows are counted, not imported. `SubRep` gives logical folder metadata, and the total size of copied folder strings has a separate cap to prevent short files from creating huge previews. Password/credential/macro sections and suffix fields aren't interpreted.
 - PuTTY: optional selected `.reg` file only (`Windows Registry Editor Version 5.00` or `REGEDIT4`, UTF-8 or BOM-marked UTF-16LE). Reads only session sections under the HKCU PuTTY Sessions key, SSH rows (`HostName`, optional `PortNumber` DWORD, `UserName`, `Protocol`); decodes PuTTY’s percent-encoded **session name** and `.reg` string escapes, not variables or commands. No registry calls, registration, non-SSH protocols, Windows ANSI decoding, or generalized registry parser. In particular host-key, key-file, password and proxy settings are ignored.
 

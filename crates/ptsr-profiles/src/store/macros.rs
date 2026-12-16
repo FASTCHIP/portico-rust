@@ -16,7 +16,7 @@ struct Book {
     items: Vec<Row>,
 }
 fn binding(meta: &MacroMeta) -> Vec<u8> {
-    serde_json::to_vec(&("portico.manual-macro.v1", &meta.id, &meta.name, meta.steps))
+    serde_json::to_vec(&("ptsr.manual-macro.v1", &meta.id, &meta.name, meta.steps))
         .expect("primitive tuple")
 }
 pub(super) struct Shelf {

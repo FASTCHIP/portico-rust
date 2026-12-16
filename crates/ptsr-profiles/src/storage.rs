@@ -101,7 +101,7 @@ pub(crate) fn replace<T: Serialize>(
     let mut bytes = Bounded::default();
     serde_json::to_writer(&mut bytes, data).map_err(|_| Error::Limit)?;
     let mut temp = tempfile::Builder::new()
-        .prefix(".portico-")
+        .prefix(".ptsr-")
         .tempfile_in(root)?;
     temp.write_all(&bytes.0)?;
     temp.as_file().sync_all()?;
@@ -134,7 +134,7 @@ pub(crate) fn replace_bytes(
         return Err(Error::Limit);
     }
     let mut temp = tempfile::Builder::new()
-        .prefix(".portico-")
+        .prefix(".ptsr-")
         .tempfile_in(root)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;

@@ -66,7 +66,7 @@ fn restored_telnet_needs_consent_for_the_same_pane_and_destination() {
         profile.username.clear();
         profile.has_password = false;
         tx.send(Event::Snapshot(book.clone())).unwrap();
-        let layout = "portico-layout;1;0\n2;1;0,1;ssh-1";
+        let layout = "ptsr-layout;1;0\n2;1;0,1;ssh-1";
         tx.send(Event::Layout(layout.into())).unwrap();
         frame(&mut app, &ctx, 0.1, vec![]);
         let rendered = frame(&mut app, &ctx, 0.2, vec![]);
@@ -3712,7 +3712,7 @@ fn sync_busy_blocks_the_target_but_not_its_neighbour() {
 // Short visible names, but enough escaped bytes and destination text to
 // exercise the limit on the complete record, independently of the row cap.
 fn forward_size_record(bytes: usize) -> String {
-    let mut text = String::from("portico-forward;1\n");
+    let mut text = String::from("ptsr-forward;1\n");
     let fixed = "r00 local a%25b 1 1234 22 \n";
     let padding = bytes - text.len() - 32 * fixed.len();
     for i in 0..32 {
@@ -3794,7 +3794,7 @@ fn forward_size_scroll_to_last_rule_keeps_the_form_fixed_and_deletes_only_that_r
     frame(&mut app, &ctx, 0., vec![]);
     app.pick_profile("ssh-1", true);
     let pane = app.ws.active.unwrap();
-    let mut text = String::from("portico-forward;1\n");
+    let mut text = String::from("ptsr-forward;1\n");
     for i in 0..64 {
         text.push_str(&format!("r{i:02} socks proxy{i:02} 0 1080 0\n"));
     }
@@ -3858,7 +3858,7 @@ fn forward_disk_conflict_clears_auto_start_and_renders_a_locked_list() {
     let pane = app.ws.active.unwrap();
     while commands.try_recv().is_ok() {}
     app.ws.event(Event::Forwards(
-        "portico-forward;1\nrule-a socks proxy 1 1080 0\n".into(),
+        "ptsr-forward;1\nrule-a socks proxy 1 1080 0\n".into(),
     ));
     app.ws.forwards_edit(ForwardsEdit::Remove("rule-a".into()));
     assert!(matches!(commands.try_recv(), Ok(Command::SaveForwards(_))));
@@ -3899,7 +3899,7 @@ fn forward_ack_busy_and_delay_keep_the_last_confirmed_autostart() {
     let mut app = PtsrApp::new(tx, rx);
     app.ws
         .event(Event::Snapshot(fixture().0.ws.snapshot.clone()));
-    let saved = "portico-forward;1\nrule-a socks proxy 1 1080 0\n";
+    let saved = "ptsr-forward;1\nrule-a socks proxy 1 1080 0\n";
     app.ws.event(Event::Forwards(saved.into()));
     assert!(app.ws.send(Command::AddFolder("busy".into())));
     app.ws.forwards_edit(ForwardsEdit::Remove("rule-a".into()));
@@ -4884,7 +4884,7 @@ fn saved_forward_rules_autostart_one_rule_per_kind_on_connect() {
     // Two local rules and one socks rule are all marked auto-start; the
     // transport runs one tunnel of each kind, so only the first local rule
     // may be started.
-    let text = "portico-forward;1\nrule-a local a 1 2201 2201 127.0.0.1\nrule-b local b 1 2202 2202 127.0.0.1\nrule-c socks c 1 1080 0\n";
+    let text = "ptsr-forward;1\nrule-a local a 1 2201 2201 127.0.0.1\nrule-b local b 1 2202 2202 127.0.0.1\nrule-c socks c 1 1080 0\n";
     app.ws.event(Event::Forwards(text.to_string()));
     app.ws.event(Event::State {
         pane,

@@ -59,7 +59,7 @@ def check(args, log, save):
     args.work.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=args.work, prefix='formats-ptsr-') as name:
         home = Path(name).resolve()
-        (home / 'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n')
+        (home / 'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n')
         exe = home / 'PTSR.exe'
         with zipfile.ZipFile(archive) as z:
             assert z.namelist().count('PTSR.exe') == 1
@@ -121,9 +121,9 @@ def check(args, log, save):
                 assert rows['QA PuTTY']['password'] is None
                 assert rows['QA PuTTY']['fields']==dict(name='QA PuTTY',folder='',protocol='ssh',host='127.0.0.1',port=peer.port,username=r'QA\%USERNAME%')
                 gate('utf16le_putty_ssh_only_literal_username')
-                out=home/'native-export.json';choose_format(w,'Export','PTSR JSON')
+                out=home/'native-export.json';w.click('Export');w.choose(lambda name:name=='PTSR JSON')
                 w.set_field('Absolute local path',str(out));w.click('Save new file');w.choose(lambda n:n=='Metadata exported');w.click('Done')
-                meta=json.loads(out.read_text('utf-8'));assert set(meta)=={'format','folders','sessions'} and meta['format']=='portico-rust-sessions-v1'
+                meta=json.loads(out.read_text('utf-8'));assert set(meta)=={'format','folders','sessions'} and meta['format']=='ptsr-sessions-v1'
                 assert sorted(meta['sessions'],key=lambda r:r['name'])==sorted((r['fields'] for r in rows.values()),key=lambda r:r['name'])
                 assert all(set(r)==fields for r in meta['sessions']) and forbidden not in out.read_text('utf-8')
                 gate('native_export_six_metadata_fields_only')

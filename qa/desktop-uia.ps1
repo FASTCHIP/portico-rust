@@ -86,7 +86,7 @@ if(-not [PTSRQAPost]::PostMessageW($handle,0x0202,[IntPtr]0,$pos)){throw 'Up fai
 }
 # One helper belongs to one target, never to the desktop. Every request revalidates the PID,
 # HWND and current UIA nodes; only assembly loading is reused. No global input or UI cache.
-if($Request -ne 'PORTICO_QA_STREAM') { Invoke-OwnedRequest $Request; exit 0 }
+if($Request -ne 'PTSR_QA_STREAM') { Invoke-OwnedRequest $Request; exit 0 }
 while($null -ne ($line=[Console]::ReadLine())) {
  try { if($line.Length -gt 65536) { throw 'QA message too long' }; Invoke-OwnedRequest $line }
  catch { [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{qa_error=$_.Exception.Message})); [Console]::Out.Flush();exit 2 }

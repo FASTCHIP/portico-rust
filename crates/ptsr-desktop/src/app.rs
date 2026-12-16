@@ -871,7 +871,7 @@ impl PtsrApp {
                     ui.label(
                         RichText::new(t(
                             "ПТСР · Персональный Терминал Сессий и Ресурсов",
-                            "Personal Terminal Suite for Remote Access",
+                            "Personal Terminal for Sessions and Resources",
                         ))
                         .color(rgb(p.muted)),
                     );

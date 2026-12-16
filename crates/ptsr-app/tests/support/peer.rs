@@ -17,7 +17,7 @@ impl Peer {
         Self::new_flags(port, &[])
     }
     pub fn new_flags(port: Option<u16>, flags: &[&str]) -> Self {
-        let node = std::env::var_os("PORTICO_QA_NODE")
+        let node = std::env::var_os("PTSR_QA_NODE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 if cfg!(windows) {
@@ -43,8 +43,8 @@ impl Peer {
             "TEMP",
             "TMP",
             "PATH",
-            "PORTICO_QA_SSH2",
-            "PORTICO_QA_NODE_PTY",
+            "PTSR_QA_SSH2",
+            "PTSR_QA_NODE_PTY",
         ] {
             if let Some(v) = std::env::var_os(k) {
                 cmd.env(k, v);

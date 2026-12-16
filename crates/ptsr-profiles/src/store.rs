@@ -667,7 +667,7 @@ impl Store {
 
     /// The persisted key-list record.
     ///
-    /// `Some(text)` is a record this process read: a valid `portico-keys;1`
+    /// `Some(text)` is a record this process read: a valid `ptsr-keys;1`
     /// document, or an empty string when the file does not exist yet. `None`
     /// means the file exists but is foreign, oversized or not UTF-8 — the UI
     /// then treats the list as read-only, because writing would destroy a file

@@ -50,7 +50,7 @@ class Window:
         if not self.owned():raise RuntimeError('refusing stale window handle')
         if getattr(self,'_uia',None) is None:
             ps=Path(self.env['SYSTEMROOT'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
-            args=[str(ps),'-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(HERE/'desktop-uia.ps1'),'-TargetPid',str(self.p.pid),'-HwndValue',str(self.hw),'-Request','PORTICO_QA_STREAM']
+            args=[str(ps),'-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(HERE/'desktop-uia.ps1'),'-TargetPid',str(self.p.pid),'-HwndValue',str(self.hw),'-Request','PTSR_QA_STREAM']
             self._uia=subprocess.Popen(args,env=self.env,cwd=self.env['HOME'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
             self._replies=queue.Queue()
             def read_answers(proc,replies):
@@ -140,13 +140,13 @@ def exercise_interchange(win,home,db,peer,gate):
     src=home/'pick-ptsr.json';out=home/'save-ptsr.json';sentinel='never-copy-fixture-value'
     def source(names):
         rows=[{'id':'not-native-'+str(i),'name':n,'folder':'Imported QA','protocol':'ssh','cfg':{'host':'127.0.0.1','port':peer.port,'username':'synthetic','password':sentinel,'privateKey':sentinel,'auth':'password'},'fingerprint':sentinel} for i,n in enumerate(names)]
-        src.write_text(json.dumps({'format':'portico-sessions-v1','sessions':rows,'folders':['Unselected empty folder']}),encoding='utf-8')
+        src.write_text(json.dumps({'format':'ptsr-sessions-v1','sessions':rows,'folders':['Unselected empty folder']}),encoding='utf-8')
     source(['Preview Keep','Preview Skip']);win.click('Import');win.set_field('Absolute local path',str(src));win.click('Preview file');win.choose(lambda n:n=='Preview Keep')
     controls=win.command('list');assert not any(sentinel in r['name'] for r in controls);apply_controls=[r for r in controls if r['name']=='Import selected' and r['type']=='ControlType.Button'];assert apply_controls and all(not r['enabled'] for r in apply_controls);assert peer.status()['connections']==0
     source(['Changed on disk']);win.click('Preview Keep');win.click('Import selected');win.choose(lambda n:n=='Added: 1');win.click('Done')
     def stored():return json.loads(db.read_text('utf-8'))
     row=next(x for x in stored()['profiles'] if x['fields']['name']=='Preview Keep');assert row['password'] is None and all(x['fields']['name'] not in ('Preview Skip','Changed on disk') for x in stored()['profiles']);assert 'Unselected empty folder' not in stored()['folders'];assert not (db.parent/'ssh-pins-v1.json').exists();gate('frozen_selected_import_no_secrets_or_trust')
-    win.click('Export');win.set_field('Absolute local path',str(out));win.click('Save new file');win.choose(lambda n:n=='Metadata exported');win.click('Done');ex=json.loads(out.read_text('utf-8'));assert ex['format']=='portico-sessions-v1';assert sorted(x['name'] for x in ex['sessions'])==['Preview Keep','QA Loopback'];assert all(k not in out.read_text('utf-8') for k in (sentinel,'fixture-only','privateKey','SHA256:'));before=sha(out)
+    win.click('Export');win.set_field('Absolute local path',str(out));win.click('Save new file');win.choose(lambda n:n=='Metadata exported');win.click('Done');ex=json.loads(out.read_text('utf-8'));assert ex['format']=='ptsr-sessions-v1';assert sorted(x['name'] for x in ex['sessions'])==['Preview Keep','QA Loopback'];assert all(k not in out.read_text('utf-8') for k in (sentinel,'fixture-only','privateKey','SHA256:'));before=sha(out)
     win.click('Export');win.set_field('Absolute local path',str(out));win.click('Save new file');win.choose(lambda n:n=='Export failed');win.click('Cancel');assert sha(out)==before;gate('metadata_export_existing_file_preserved')
     win.click('Import');win.set_field('Absolute local path',str(out));win.click('Preview file');win.choose(lambda n:n=='Preview Keep');win.click('Select all');win.click('Import selected');win.choose(lambda n:n=='Added: 0');win.click('Done');assert peer.status()['connections']==0;gate('repeat_import_no_duplicates_no_connections')
 
@@ -154,7 +154,7 @@ def verify(args,report):
     args.evidence.mkdir(parents=True,exist_ok=False)
     args.work.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.work,prefix='window-') as name:
-        home=Path(name).resolve();env=child_env(home);(home/'PORTICO-QA-OWNED').write_bytes(b'Portico desktop fixture\n');db=home/'profile/profiles-v1.json'
+        home=Path(name).resolve();env=child_env(home);(home/'PTSR-QA-OWNED').write_bytes(b'PTSR desktop fixture\n');db=home/'profile/profiles-v1.json'
         def settings():return json.loads(db.read_text('utf-8'))['settings']
         def gate(name,details=True):report['checks'][name]=details
         with Peer(args.node.resolve(),env,home) as peer:

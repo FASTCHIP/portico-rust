@@ -11,7 +11,7 @@ fn main() -> Result<()> {
         || a.next().is_some()
         || port == 0
         || home.join("profile").exists()
-        || std::fs::read(home.join("PORTICO-QA-OWNED"))? != b"Portico desktop fixture\n"
+        || std::fs::read(home.join("PTSR-QA-OWNED"))? != b"PTSR desktop fixture\n"
     {
         bail!("not a new marked QA directory")
     }
